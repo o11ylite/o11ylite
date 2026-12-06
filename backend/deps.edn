@@ -67,7 +67,7 @@
   metosin/malli {:mvn/version "0.20.4"}
 
   ;; Serialization
-  com.taoensso/nippy {:mvn/version "3.9.0"}
+  com.taoensso/nippy {:mvn/version "3.10.0"}
 
   ;; Utility for time
   tick/tick {:mvn/version "1.0.3"}
