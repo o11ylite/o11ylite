@@ -11,7 +11,7 @@
 java = "openjdk-25"
 
 # Backend build and test CLI; backend/Makefile drives everything through it.
-clojure = "1.12.7.1681"
+clojure = "1.12.8.1686"
 
 # Runs backend/Makefile. The CI image is deliberately without a toolchain, and
 # mise's conda backend ships a prebuilt make, so this needs no compiler.
