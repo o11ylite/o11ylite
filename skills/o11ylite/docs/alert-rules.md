@@ -2,7 +2,7 @@
 
 Manage alert rules — scheduled query evaluations that detect anomalous conditions.
 
-O11ylite handles **rule evaluation only**. It runs queries on a schedule, determines whether the condition is met, and dispatches Alertmanager-compatible webhooks on state changes. Notification routing, silencing, grouping, and escalation are the responsibility of an external system (e.g., Alertmanager, PagerDuty, Opsgenie) that receives those webhooks.
+O11ylite handles **rule evaluation only**. It runs queries on a schedule, determines whether the condition is met, and dispatches Alertmanager-compatible webhooks: once when an alert instance fires or resolves, and again on a fixed interval while it is firing (see "Webhook delivery" below). Notification routing, silencing, grouping, and escalation are the responsibility of an external system (e.g., Alertmanager, PagerDuty, Opsgenie) that receives those webhooks.
 
 Alert rules use **Inertia page routes** — see SKILL.md for the read/write protocol.
 
@@ -40,6 +40,14 @@ An absence rule can only fire for a group it has previously observed *present* �
 - An **ungrouped** absence rule (no `group_by`) has its single empty-fingerprint instance tracked from creation, so it fires the first time results come back empty — no warm-up. Use this for *"did this query return nothing at all?"*
 
 If you want an alert that fires when a query returns nothing, **drop `group_by` and use an ungrouped absence rule.** (The rule form shows a hint to this effect when you combine `no_result` with a group-by.)
+
+### Webhook delivery
+
+Alertmanager resolves an alert it has not heard about within its `resolve_timeout` (5 minutes by default), so a firing alert is re-sent every `O11YLITE_ALERT_RESEND_INTERVAL_MS` (default 60000) and once when O11ylite starts. Every send carries the same `labels` and `startsAt` — the start of the current firing episode — and an `endsAt` of `now + 4 × max(resend interval, rule eval_interval_ms)`, so a sustained alert stays firing in Alertmanager without changing `resolve_timeout`.
+
+A resolved alert is sent with `endsAt` set to the time it resolved and re-sent for 15 minutes, so a lost request cannot leave it firing. An instance that fires again after resolving gets a fresh `startsAt`.
+
+A rule that is disabled, and an instance that is dismissed, are not re-sent; Alertmanager resolves them once the last `endsAt` passes.
 
 ### Aggregation window (metrics mode)
 
