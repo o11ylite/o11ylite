@@ -103,7 +103,13 @@
     :env-var     "O11YLITE_WEBHOOK_URL"
     :default     nil
     :parser      identity
-    :description "Webhook URL for alert notifications (Alertmanager-compatible)."}])
+    :description "Webhook URL for alert notifications (Alertmanager-compatible)."}
+
+   {:key         :alert-resend-interval-ms
+    :env-var     "O11YLITE_ALERT_RESEND_INTERVAL_MS"
+    :default     60000
+    :parser      #(Long/parseLong %)
+    :description "How often firing alerts are re-sent to the webhook (ms). Alertmanager resolves an alert it has not heard about within its resolve_timeout, so this must stay well under 5 minutes."}])
 
 ;; ---------------------------------------------------------
 ;; Generated Configuration Maps

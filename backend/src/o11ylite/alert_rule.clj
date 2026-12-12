@@ -8,12 +8,14 @@
 ;; - alert-rule.store: Database CRUD operations
 ;; - alert-rule.eval: Rule evaluation engine and cycle orchestration
 ;; - alert-rule.notify: Webhook notification dispatch
+;; - alert-rule.resend: Re-send pass for firing alerts and recent resolves
 ;; ---------------------------------------------------------
 
 (ns o11ylite.alert-rule
   (:require
     [o11ylite.alert-rule.eval :as eval]
     [o11ylite.alert-rule.instance-store :as instance-store]
+    [o11ylite.alert-rule.resend :as resend]
     [o11ylite.alert-rule.store :as store]))
 
 ;; ---------------------------------------------------------
@@ -37,6 +39,11 @@
 (def run-evaluation-cycle! eval/run-evaluation-cycle!)
 
 ;; ---------------------------------------------------------
+;; Re-exports from resend
+
+(def run-resend-cycle! resend/run-resend-cycle!)
+
+;; ---------------------------------------------------------
 ;; Rich Comment
 (comment
 
@@ -53,6 +60,9 @@
 
   ;; Run evaluation cycle (with no webhook URL)
   (run-evaluation-cycle! duckdb sqlite nil)
+
+  ;; Run a resend pass (with no webhook URL)
+  (run-resend-cycle! sqlite nil)
 
   ;; Evaluate a single rule (via eval namespace)
   ;; (eval/evaluate-rule! duckdb sqlite sample-rule)

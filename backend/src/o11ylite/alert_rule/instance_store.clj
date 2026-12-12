@@ -52,6 +52,21 @@
          {:builder-fn rs/as-unqualified-lower-maps})
        (mapv -parse-row)))
 
+(defn list-firing
+  "Firing instances of enabled rules, each with the rule fields a webhook
+   payload needs (name, description, eval_interval_ms). The resend pass
+   re-sends these so Alertmanager does not resolve a live alert."
+  [sqlite]
+  (->> (jdbc/execute!
+         sqlite
+         ["SELECT i.*, r.name, r.description, r.eval_interval_ms
+           FROM alert_instances i
+           JOIN alert_rules r ON r.id = i.rule_id
+           WHERE i.state = 'firing' AND r.enabled = 1
+           ORDER BY i.rule_id, i.first_seen"]
+         {:builder-fn rs/as-unqualified-lower-maps})
+       (mapv -parse-row)))
+
 (defn upsert!
   "Insert or update an instance. On conflict (rule_id, fingerprint),
    updates the mutable columns. first_seen is preserved across updates."
