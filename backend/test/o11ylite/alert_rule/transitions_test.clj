@@ -24,11 +24,11 @@
       (is (= :commit (:action o)))
       (is (= :firing (:next o)))
       (is (= :firing (:notify o)))))
-  (testing "match: still present -> update value, no notify"
+  (testing "match: still present -> update value and re-notify"
     (let [o (tr/step :on-match :firing true)]
       (is (= :commit (:action o)))
       (is (= :firing (:next o)))
-      (is (nil? (:notify o)))
+      (is (= :firing (:notify o)))
       (is (true? (:update-value? o)))))
   (testing "match: cleared -> resolve + delete + notify"
     (let [o (tr/step :on-match :firing false)]
@@ -66,8 +66,11 @@
       (is (= :commit (:action o)))
       (is (= :firing (:next o)))
       (is (= :firing (:notify o))))
-    (testing "firing group stays absent -> no-op (persists until reappearance/dismissal)"
-      (is (nil? (tr/step :on-absence :firing false))))))
+    (testing "firing group stays absent -> commits and re-notifies"
+      (let [o (tr/step :on-absence :firing false)]
+        (is (= :commit (:action o)))
+        (is (= :firing (:next o)))
+        (is (= :firing (:notify o)))))))
 
 ;; ---------------------------------------------------------
 ;; Exhaustive sweep: every (mode, stored, presence) key resolves to

@@ -22,6 +22,11 @@
 ;;   :update-value  -> refresh last_value/last_seen from the current row
 ;;   :then-delete   -> delete the row after persisting/notifying (match resolve)
 ;;
+;; Every firing -> firing transition notifies again. Alertmanager resolves an
+;; alert it has not heard about within its resolve_timeout (5 min by default),
+;; so each evaluation re-sends the still-firing instances; endsAt is pushed
+;; into the future by notify.clj. Resolved transitions notify once.
+;;
 ;; Transitions depend ONLY on current-tick presence, never on re-reading
 ;; historical data, so backfilled telemetry after an ingestion outage is
 ;; harmless. They are also immediate: a breach fires on the tick it
@@ -45,7 +50,7 @@
   "Mode-aware transition table. See namespace docstring for the shape."
   {:on-match
    {[:none   :present] {:next :firing   :notify :firing}
-    [:firing :present] {:next :firing   :update-value true}
+    [:firing :present] {:next :firing   :notify :firing :update-value true}
     [:firing :absent]  {:next :resolved :notify :resolved :then-delete true}
     [:none   :absent]  nil}
 
@@ -55,7 +60,7 @@
     [:ok     :present] {:next :ok}
     [:ok     :absent]  {:next :firing :notify :firing}
     [:firing :present] {:next :ok     :notify :resolved}
-    [:firing :absent]  nil}})
+    [:firing :absent]  {:next :firing :notify :firing}}})
 
 ;; ---------------------------------------------------------
 ;; Mode mapping
@@ -100,12 +105,20 @@
   (step :on-match :none true)
   ;; => {:action :commit :next :firing :notify :firing ...}
 
+  ;; Match rule, still breaching -> re-notify (keeps Alertmanager firing):
+  (step :on-match :firing true)
+  ;; => {:action :commit :next :firing :notify :firing ...}
+
   ;; Match rule, group clears -> resolve + delete:
   (step :on-match :firing false)
   ;; => {:action :commit :next :resolved :notify :resolved :delete? true ...}
 
   ;; Absence rule, expected group disappears:
   (step :on-absence :ok false)
+  ;; => {:action :commit :next :firing :notify :firing ...}
+
+  ;; Absence rule, still absent -> re-notify:
+  (step :on-absence :firing false)
   ;; => {:action :commit :next :firing :notify :firing ...}
 
   ;; Absence rule, empty from the first eval -> fires immediately:

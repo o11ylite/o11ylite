@@ -5,7 +5,8 @@
 ;; independent fire/resolve state per group, surface group labels and
 ;; breaching values, and batch all of a tick's transitions. We assert on
 ;; the notification batch returned by evaluate-rule! (the exact payload
-;; the webhook sends) plus the persisted instances.
+;; the webhook sends) plus the persisted instances. A still-firing group
+;; is re-notified every tick so Alertmanager does not resolve it.
 ;;
 ;; Each test gets a fresh system, so the only events in the store are the
 ;; ones the test ingests. The rule groups by service with no filter; one
@@ -97,15 +98,18 @@
       (testing "rule rollup is firing"
         (is (= :firing (:state result)))))))
 
-(deftest grouped-match-no-renotify-while-firing-test
-  (testing "a continuously-firing group does not re-notify each tick"
+(deftest grouped-match-renotifies-while-firing-test
+  (testing "a continuously-firing group is re-notified each tick"
     (h/ingest-sample-events! 2 {:service "svc-x"})
     (wait-for-events! 1)
-    (let [rule-id (create-rule! {})]
-      (let [r1 (eval-rule rule-id)]
-        (is (= 1 (count (instances rule-id))))
-        (is (= 1 (count (:notifications r1)))))
-      (let [r2 (eval-rule rule-id)]
-        (is (empty? (:notifications r2))
-            "still-firing must be silent")
-        (is (= 1 (count (instances rule-id))))))))
+    (let [rule-id (create-rule! {})
+          r1 (eval-rule rule-id)
+          r2 (eval-rule rule-id)]
+      (is (= 1 (count (instances rule-id))))
+      (is (= 1 (count (:notifications r1))))
+      (is (= 1 (count (:notifications r2)))
+          "still-firing must be re-sent")
+      (is (= "firing" (:status (first (:notifications r2)))))
+      (is (= (:started_at (first (:notifications r1)))
+             (:started_at (first (:notifications r2))))
+          "re-send keeps the same startsAt"))))
