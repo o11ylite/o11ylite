@@ -20,6 +20,10 @@
 ;; skipped entirely: no instance transitions, the rule keeps its previous
 ;; state, and the error is recorded in last_eval_error. A broken
 ;; evaluation is an operational problem, not an alert condition.
+;;
+;; Transitions that notify are POSTed as they happen. A resolve is also
+;; written to the resolved-notification ledger so that
+;; o11ylite.alert-rule.resend can re-deliver it.
 ;; ---------------------------------------------------------
 
 (ns o11ylite.alert-rule.eval
@@ -27,6 +31,7 @@
     [o11ylite.alert-rule.fingerprint :as fingerprint]
     [o11ylite.alert-rule.instance-store :as instance-store]
     [o11ylite.alert-rule.notify :as notify]
+    [o11ylite.alert-rule.resolved-store :as resolved-store]
     [o11ylite.alert-rule.store :as store]
     [o11ylite.alert-rule.transitions :as transitions]
     [o11ylite.store.events.query :as events.query]
@@ -163,7 +168,12 @@
    existing instance row or nil. `present` is {:labels :value} when the
    group appeared this tick, else nil. Persists the result and returns a
    notification map {:status ... :labels ... :value ... :fingerprint ...
-   :started_at ... :resolved_at ...} when the transition notifies, else nil."
+   :started_at ... :resolved_at ...} when the transition notifies, else nil.
+
+   started_at marks the start of the current firing episode: it is set when
+   an instance starts firing and kept only while it keeps firing. A row that
+   survived a resolve (absence rules keep theirs) therefore re-fires with a
+   fresh started_at rather than the stale one from the previous episode."
   [sqlite rule mode now fp stored present]
   (let [stored-state (if stored (keyword (:state stored)) :none)
         present? (some? present)
@@ -173,7 +183,9 @@
             labels (or (:labels present) (:labels stored) {})
             first-seen (or (:first_seen stored) now)
             started-at (if (= next-state :firing)
-                         (or (:started_at stored) now)
+                         (if (= stored-state :firing)
+                           (or (:started_at stored) now)
+                           now)
                          (:started_at stored))
             resolved-at (when (= next-state :resolved) now)
             last-value (if (:update-value? outcome)
@@ -197,7 +209,10 @@
            :value last-value
            :fingerprint fp
            :started_at started-at
-           :resolved_at resolved-at})))))
+           ;; An absence instance resolves to :ok rather than :resolved, so
+           ;; its row has no resolved_at; a resolved notification always
+           ;; carries the time it resolved.
+           :resolved_at (when (= notify :resolved) (or resolved-at now))})))))
 
 (defn- -rollup-state
   "Worst-wins rule-level state from the rule's instances: :firing if any
@@ -214,12 +229,6 @@
   "Cardinality cap. Once a rule holds this many instances, new
    fingerprints are not minted; a single meta-alert fires on the rule."
   500)
-
-(defn- -generator-url
-  "Deep link back to the rule in the UI. Absent a configured public base
-   URL, a relative path is the honest best we can do."
-  [rule-id]
-  (str "/alert-rules/" rule-id "/edit"))
 
 (defn- -meta-alert
   "Synthetic firing notification on the rule itself when the cardinality
@@ -277,20 +286,28 @@
 ;; ---------------------------------------------------------
 ;; Evaluation Cycle Orchestration
 
-(defn- -rule-ctx
-  "Rule-level context shared by every alert entry in a batch."
-  [{:keys [id name description]}]
-  {:id id
-   :name name
-   :description description
-   :rule-labels {}
-   :generator-url (-generator-url id)})
+(defn- -record-notifications!
+  "Mirror this tick's transitions into the resolved-notification ledger. A
+   resolve is kept so the resend pass can re-deliver it; a fire drops any
+   resolve still pending for the same instance, which would otherwise
+   resolve the new episode in Alertmanager."
+  [sqlite rule-id notifications]
+  (doseq [{:keys [status fingerprint labels value started_at resolved_at]} notifications]
+    (if (= status "resolved")
+      (resolved-store/record! sqlite {:rule_id rule-id
+                                      :fingerprint fingerprint
+                                      :labels labels
+                                      :value value
+                                      :started_at started_at
+                                      :resolved_at resolved_at})
+      (resolved-store/delete! sqlite rule-id fingerprint))))
 
 (defn- -evaluate-and-notify!
-  "Evaluate a single rule, persist its rollup state, and send one batched
-   webhook for all instance transitions this tick. On evaluation failure
-   (state is nil), preserves previous state and sends nothing."
-  [duckdb sqlite webhook-url rule]
+  "Evaluate a single rule, persist its rollup state, record its transitions
+   in the resolved-notification ledger, and send one batched webhook for
+   them. On evaluation failure (state is nil), preserves previous state and
+   sends nothing."
+  [duckdb sqlite webhook-url opts rule]
   (let [{:keys [id state]} rule
         prev-state (keyword state)]
     (span/with-span! [::evaluate-rule {:o11ylite.alert_rule.id id
@@ -301,21 +318,30 @@
                                            :o11ylite.alert_rule.error error}})
         ;; Update rule rollup state (records last_eval_at and error even on failure)
         (store/update-eval-result! sqlite id new-state error prev-state)
-        (notify/send-batch! webhook-url (-rule-ctx rule) notifications)))))
+        ;; Record before sending: a POST that fails or never lands is then
+        ;; re-delivered by the resend pass.
+        (when webhook-url
+          (-record-notifications! sqlite id notifications)
+          (notify/send-batch! webhook-url (notify/rule-ctx rule) notifications opts))))))
 
 (defn run-evaluation-cycle!
   "Evaluate all due alert rules and send notifications.
    Called by the scheduler on each tick.
 
+   `opts` carries `:resend-interval-ms`, which sets how far into the future
+   a firing entry's endsAt is pushed.
+
    Current implementation fetches all due rules and evaluates them
    sequentially within a single scheduler tick. Appropriate for
    small-to-moderate rule counts (< ~50 rules)."
-  [duckdb sqlite webhook-url]
-  (let [due-rules (store/get-enabled-due sqlite)]
-    (when (seq due-rules)
-      (span/with-span! [::evaluation-cycle {:o11ylite.alert_rule.rule_count (count due-rules)}]
-        (doseq [rule due-rules]
-          (-evaluate-and-notify! duckdb sqlite webhook-url rule))))))
+  ([duckdb sqlite webhook-url]
+   (run-evaluation-cycle! duckdb sqlite webhook-url {}))
+  ([duckdb sqlite webhook-url opts]
+   (let [due-rules (store/get-enabled-due sqlite)]
+     (when (seq due-rules)
+       (span/with-span! [::evaluation-cycle {:o11ylite.alert_rule.rule_count (count due-rules)}]
+         (doseq [rule due-rules]
+           (-evaluate-and-notify! duckdb sqlite webhook-url opts rule)))))))
 
 ;; ---------------------------------------------------------
 ;; Rich Comment

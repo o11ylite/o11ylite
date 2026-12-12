@@ -90,6 +90,14 @@
           (-run-job! running-jobs sqlite job-key handler)
           (mulog/log ::job-handler-not-found :o11ylite.scheduler.job_name job-key))))))
 
+(defn- -run-startup-jobs!
+  "Run every job flagged :run-on-startup? once, immediately. For work that
+   must not wait for the first scheduled tick."
+  [running-jobs sqlite registry]
+  (doseq [[job-key job-def] registry
+          :when (:run-on-startup? job-def)]
+    (-run-job! running-jobs sqlite job-key (:handler job-def))))
+
 (defn- -start-scheduler-loop!
   "Start the scheduler ticker loop."
   [running-jobs sqlite registry tick-interval-ms]
@@ -146,7 +154,8 @@
         catalog-gc-interval-minutes (app-config/get-setting-value app-config :telemetry-catalog-gc-interval-minutes)
         catalog-gc-deps {:sqlite sqlite
                          :duckdb-writer-events duckdb-writer-events}
-        webhook-url (app-config/get-setting-value app-config :webhook-url)]
+        webhook-url (app-config/get-setting-value app-config :webhook-url)
+        resend-interval-ms (app-config/get-setting-value app-config :alert-resend-interval-ms)]
     (cond->
       {;; Tiered compaction: runs small → medium → large tiers sequentially.
        ;; Small tier runs a single unbounded merge to compact all new small
@@ -194,7 +203,20 @@
         :description "Evaluate due alert rules and send webhook notifications"
         :handler (fn []
                    (alert-rule/run-evaluation-cycle!
-                     duckdb-reader sqlite webhook-url))}}
+                     duckdb-reader sqlite webhook-url
+                     {:resend-interval-ms resend-interval-ms}))}
+
+       ;; Alertmanager resolves an alert it has not heard about within its
+       ;; resolve_timeout, so firing alerts are re-sent on this interval and
+       ;; once at startup: a restart must not leave them to time out.
+       :alert-resend
+       {:interval-ms resend-interval-ms
+        :run-on-startup? true
+        :description "Re-send firing alerts and recent resolves to Alertmanager"
+        :handler (fn []
+                   (alert-rule/run-resend-cycle!
+                     sqlite webhook-url
+                     {:resend-interval-ms resend-interval-ms}))}}
 
       ;; Only register the inlined-data-flush job when data inlining is enabled.
       ;; When DATA_INLINING_ROW_LIMIT is 0, no data is ever inlined so flushing
@@ -218,11 +240,12 @@
   (-sync-jobs! sqlite registry)
 
   ;; Start scheduler loop
-  (let [running-jobs (atom #{})
-        ticker (-start-scheduler-loop! running-jobs sqlite registry tick-interval-ms)]
-    (mulog/log ::scheduler-started :o11ylite.scheduler.tick_interval_ms tick-interval-ms)
-    {:ticker ticker
-     :running-jobs running-jobs}))
+  (let [running-jobs (atom #{})]
+    (-run-startup-jobs! running-jobs sqlite registry)
+    (let [ticker (-start-scheduler-loop! running-jobs sqlite registry tick-interval-ms)]
+      (mulog/log ::scheduler-started :o11ylite.scheduler.tick_interval_ms tick-interval-ms)
+      {:ticker ticker
+       :running-jobs running-jobs})))
 
 (defmethod ig/halt-key! :scheduler/executor
   [_ {:keys [ticker]}]

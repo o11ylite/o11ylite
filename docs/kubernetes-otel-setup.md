@@ -499,6 +499,8 @@ O11yLite evaluates alert rules internally and sends notifications as HTTP POST w
 
 Configure the webhook URL by setting the `O11YLITE_WEBHOOK_URL` environment variable, or at runtime through the Settings page in the UI. Alert rules themselves are created and managed through the O11yLite UI.
 
+A firing alert is re-sent every `O11YLITE_ALERT_RESEND_INTERVAL_MS` (default 1 minute) with an `endsAt` in the future, so Alertmanager keeps it firing without any change to its `resolve_timeout`. A resolved alert is sent with its resolve time as `endsAt` and re-sent for 15 minutes, so one lost request cannot leave it firing.
+
 <details>
 <summary>Installing Alertmanager</summary>
 
