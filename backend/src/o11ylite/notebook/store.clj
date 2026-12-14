@@ -66,6 +66,11 @@
     sqlite
     ["DELETE FROM notebooks WHERE id = ?" id]))
 
+(defn notebook-exists?
+  "True when a notebook with this ID exists."
+  [sqlite id]
+  (boolean (jdbc/execute-one! sqlite ["SELECT 1 AS one FROM notebooks WHERE id = ?" id])))
+
 (defn get-notebook-by-id
   "Fetch a notebook by ID with its cells. Returns nil if not found."
   [sqlite id]
@@ -114,15 +119,17 @@
     id))
 
 (defn update-cell!
-  "Update a cell's content by ID."
-  [sqlite id {:keys [title description query_mode query pinned_from pinned_to]}]
-  (let [now (-now-ms)]
-    (jdbc/execute!
-      sqlite
-      ["UPDATE notebook_cells
-        SET title = ?, description = ?, query_mode = ?, query = ?, pinned_from = ?, pinned_to = ?, updated_at = ?
-        WHERE id = ?"
-       title description query_mode (-serialize-query query) pinned_from pinned_to now id])))
+  "Update a cell's content by ID within a notebook.
+   Returns true when the cell belonged to the notebook and was updated."
+  [sqlite notebook-id id {:keys [title description query_mode query pinned_from pinned_to]}]
+  (let [now (-now-ms)
+        result (jdbc/execute!
+                 sqlite
+                 ["UPDATE notebook_cells
+                   SET title = ?, description = ?, query_mode = ?, query = ?, pinned_from = ?, pinned_to = ?, updated_at = ?
+                   WHERE id = ? AND notebook_id = ?"
+                  title description query_mode (-serialize-query query) pinned_from pinned_to now id notebook-id])]
+    (pos? (or (::jdbc/update-count (first result)) 0))))
 
 (defn update-notebook-with-cells!
   "Update a notebook's metadata and replace every cell in one transaction.
@@ -136,48 +143,59 @@
       (create-cell! tx (:id cell) (assoc cell :notebook_id id)))))
 
 (defn delete-cell!
-  "Delete a cell by ID and renumber remaining cells so positions stay contiguous."
-  [sqlite id]
+  "Delete a cell by ID within a notebook and renumber remaining cells so
+   positions stay contiguous. Returns true when the cell was deleted."
+  [sqlite notebook-id id]
   (jdbc/with-transaction [tx sqlite]
-    (when-let [cell (jdbc/execute-one!
-                      tx
-                      ["SELECT notebook_id, position FROM notebook_cells WHERE id = ?" id]
-                      {:builder-fn rs/as-unqualified-lower-maps})]
-      (jdbc/execute!
-        tx
-        ["DELETE FROM notebook_cells WHERE id = ?" id])
-      (jdbc/execute!
-        tx
-        ["UPDATE notebook_cells SET position = position - 1, updated_at = ? WHERE notebook_id = ? AND position > ?"
-         (-now-ms) (:notebook_id cell) (:position cell)]))))
+    (if-let [cell (jdbc/execute-one!
+                    tx
+                    ["SELECT notebook_id, position FROM notebook_cells WHERE id = ? AND notebook_id = ?"
+                     id notebook-id]
+                    {:builder-fn rs/as-unqualified-lower-maps})]
+      (do
+        (jdbc/execute!
+          tx
+          ["DELETE FROM notebook_cells WHERE id = ? AND notebook_id = ?" id notebook-id])
+        (jdbc/execute!
+          tx
+          ["UPDATE notebook_cells SET position = position - 1, updated_at = ? WHERE notebook_id = ? AND position > ?"
+           (-now-ms) (:notebook_id cell) (:position cell)])
+        true)
+      false)))
 
 (defn move-cell!
   "Move a cell up or down within its notebook.
-   Direction is :up or :down. Swaps positions with the adjacent cell."
-  [sqlite cell-id direction]
+   Direction is :up or :down. Swaps positions with the adjacent cell.
+   Returns true when the cell belongs to the notebook."
+  [sqlite notebook-id cell-id direction]
   (jdbc/with-transaction [tx sqlite]
-    (when-let [cell (jdbc/execute-one!
-                      tx
-                      ["SELECT id, notebook_id, position FROM notebook_cells WHERE id = ?" cell-id]
-                      {:builder-fn rs/as-unqualified-lower-maps})]
-      (let [current-pos (:position cell)
-            notebook-id (:notebook_id cell)
-            neighbor-sql (case direction
-                           :up ["SELECT id, position FROM notebook_cells WHERE notebook_id = ? AND position < ? ORDER BY position DESC LIMIT 1" notebook-id current-pos]
-                           :down ["SELECT id, position FROM notebook_cells WHERE notebook_id = ? AND position > ? ORDER BY position ASC LIMIT 1" notebook-id current-pos])
-            neighbor (jdbc/execute-one!
-                       tx
-                       neighbor-sql
-                       {:builder-fn rs/as-unqualified-lower-maps})]
-        (when neighbor
-          (let [now (-now-ms)
-                neighbor-pos (:position neighbor)]
-            (jdbc/execute!
-              tx
-              ["UPDATE notebook_cells SET position = ?, updated_at = ? WHERE id = ?" neighbor-pos now cell-id])
-            (jdbc/execute!
-              tx
-              ["UPDATE notebook_cells SET position = ?, updated_at = ? WHERE id = ?" current-pos now (:id neighbor)])))))))
+    (if-let [cell (jdbc/execute-one!
+                    tx
+                    ["SELECT id, notebook_id, position FROM notebook_cells WHERE id = ? AND notebook_id = ?"
+                     cell-id notebook-id]
+                    {:builder-fn rs/as-unqualified-lower-maps})]
+      (do
+        (let [current-pos (:position cell)
+              neighbor-sql (case direction
+                             :up ["SELECT id, position FROM notebook_cells WHERE notebook_id = ? AND position < ? ORDER BY position DESC LIMIT 1" notebook-id current-pos]
+                             :down ["SELECT id, position FROM notebook_cells WHERE notebook_id = ? AND position > ? ORDER BY position ASC LIMIT 1" notebook-id current-pos])
+              neighbor (jdbc/execute-one!
+                         tx
+                         neighbor-sql
+                         {:builder-fn rs/as-unqualified-lower-maps})]
+          (when neighbor
+            (let [now (-now-ms)
+                  neighbor-pos (:position neighbor)]
+              (jdbc/execute!
+                tx
+                ["UPDATE notebook_cells SET position = ?, updated_at = ? WHERE id = ? AND notebook_id = ?"
+                 neighbor-pos now cell-id notebook-id])
+              (jdbc/execute!
+                tx
+                ["UPDATE notebook_cells SET position = ?, updated_at = ? WHERE id = ? AND notebook_id = ?"
+                 current-pos now (:id neighbor) notebook-id]))))
+        true)
+      false)))
 
 (defn touch-notebook!
   "Update a notebook's updated_at timestamp."
