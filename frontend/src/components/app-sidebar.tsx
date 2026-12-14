@@ -21,7 +21,6 @@ import {
   SidebarFooter,
   SidebarGroup,
   SidebarGroupContent,
-  SidebarGroupLabel,
   SidebarHeader,
   SidebarMenu,
   SidebarMenuButton,
@@ -45,20 +44,10 @@ type NavItem = {
   icon: LucideIcon
 }
 
-type NavGroup = {
-  label?: string
-  icon?: LucideIcon
-  items: NavItem[]
-}
-
-const navigation: NavGroup[] = [
-  {
-    items: [
-      { title: "Explore", url: "/explore", icon: Search },
-      { title: "Notebooks", url: "/notebooks", icon: BookText },
-      { title: "Alert Rules", url: "/alert-rules", icon: ShieldAlert },
-    ],
-  },
+const navigation: NavItem[] = [
+  { title: "Explore", url: "/explore", icon: Search },
+  { title: "Notebooks", url: "/notebooks", icon: BookText },
+  { title: "Alert Rules", url: "/alert-rules", icon: ShieldAlert },
 ]
 
 const systemItems = [
@@ -68,6 +57,10 @@ const systemItems = [
   { title: "Settings", url: "/system/settings", icon: Settings },
   { title: "About", url: "/system/about", icon: Info },
 ]
+
+function isActive(path: string, itemUrl: string): boolean {
+  return path === itemUrl || path.startsWith(itemUrl + "/")
+}
 
 export function AppSidebar({ ...props }: React.ComponentProps<typeof Sidebar>) {
   const { url, props: pageProps } = usePage()
@@ -79,9 +72,7 @@ export function AppSidebar({ ...props }: React.ComponentProps<typeof Sidebar>) {
   // item is visible, but only when entering that section. Staying controlled
   // by the stored value afterwards lets the user close the menu on system
   // pages too.
-  const isOnSystemRoute = systemItems.some(
-    (item) => url === item.url || url.startsWith(item.url + "/")
-  )
+  const isOnSystemRoute = systemItems.some((item) => isActive(url, item.url))
   const [systemOpen, setSystemOpen] = useLocalStorage(
     "o11ylite.sidebar.system-open",
     isOnSystemRoute
@@ -108,33 +99,24 @@ export function AppSidebar({ ...props }: React.ComponentProps<typeof Sidebar>) {
         </SidebarMenu>
       </SidebarHeader>
       <SidebarContent>
-        {navigation.map((group, index) => (
-          <SidebarGroup key={group.label ?? index}>
-            {group.label && (
-              <SidebarGroupLabel>
-                {group.icon && <group.icon className="mr-2 h-4 w-4" />}
-                {group.label}
-              </SidebarGroupLabel>
-            )}
-            <SidebarGroupContent>
-              <SidebarMenu>
-                {group.items.map((item) => (
-                  <SidebarMenuItem key={item.title}>
-                    <SidebarMenuButton
-                      render={<Link href={item.url} />}
-                      isActive={url === item.url || url.startsWith(item.url + "/")}
-                    >
-                      <item.icon />
-                      <span>{item.title}</span>
-                    </SidebarMenuButton>
-                  </SidebarMenuItem>
-                ))}
-              </SidebarMenu>
-            </SidebarGroupContent>
-          </SidebarGroup>
-        ))}
         <SidebarGroup>
-          <SidebarGroupLabel>System</SidebarGroupLabel>
+          <SidebarGroupContent>
+            <SidebarMenu>
+              {navigation.map((item) => (
+                <SidebarMenuItem key={item.title}>
+                  <SidebarMenuButton
+                    render={<Link href={item.url} />}
+                    isActive={isActive(url, item.url)}
+                  >
+                    <item.icon />
+                    <span>{item.title}</span>
+                  </SidebarMenuButton>
+                </SidebarMenuItem>
+              ))}
+            </SidebarMenu>
+          </SidebarGroupContent>
+        </SidebarGroup>
+        <SidebarGroup>
           <SidebarMenu>
             <Collapsible
               open={systemOpen}
@@ -155,7 +137,7 @@ export function AppSidebar({ ...props }: React.ComponentProps<typeof Sidebar>) {
                       <SidebarMenuSubItem key={item.title}>
                         <SidebarMenuSubButton
                           render={<Link href={item.url} />}
-                          isActive={url === item.url}
+                          isActive={isActive(url, item.url)}
                         >
                           <item.icon />
                           <span>{item.title}</span>
