@@ -30,11 +30,13 @@ export default function ApplicationLayout({
   title,
   showTimeRange = false,
   rightPanel,
+  fillViewport = false,
 }: {
   children: ReactNode
   title?: string | BreadcrumbEntry[]
   showTimeRange?: boolean
   rightPanel?: ReactNode
+  fillViewport?: boolean
 }) {
   const [rightPanelOpen, setRightPanelOpen] = useLocalStorage(
     "right_panel_open",
@@ -69,7 +71,9 @@ export default function ApplicationLayout({
   return (
     <SidebarProvider>
       <AppSidebar />
-      <SidebarInset className="min-w-0">
+      <SidebarInset
+        className={fillViewport ? "min-w-0 h-svh overflow-hidden" : "min-w-0"}
+      >
         <header className="flex h-16 shrink-0 items-center gap-2 border-b px-4">
           <SidebarTrigger className="-ml-1" />
           <Separator orientation="vertical" className="mr-2 h-4" />
@@ -115,7 +119,13 @@ export default function ApplicationLayout({
             {rightPanelTrigger}
           </div>
         </header>
-        <div className="flex flex-1 items-start">
+        <div
+          className={
+            fillViewport
+              ? "flex min-h-0 flex-1 items-stretch overflow-hidden"
+              : "flex flex-1 items-start"
+          }
+        >
           <main className="flex min-h-[600px] min-w-0 flex-1 flex-col gap-4 p-4 [&>*]:flex-1">
             {children}
           </main>

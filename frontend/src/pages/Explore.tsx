@@ -120,8 +120,13 @@ export default function Explore() {
   const showCountTimeline = isEventsMode && isTableWithoutAggregations
 
   return (
-    <ApplicationLayout title="Explore" showTimeRange rightPanel={rightPanel}>
-      <div className="flex flex-col h-full gap-3">
+    <ApplicationLayout
+      title="Explore"
+      showTimeRange
+      rightPanel={rightPanel}
+      fillViewport
+    >
+      <div className="flex flex-col h-full min-h-0 gap-3">
         <QueryBuilder
           initialState={state}
           onSubmit={handleSubmit}
