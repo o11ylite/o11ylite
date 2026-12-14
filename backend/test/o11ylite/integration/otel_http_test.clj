@@ -8,7 +8,9 @@
 (ns o11ylite.integration.otel-http-test
   (:require
     [clojure.test :refer [deftest is testing use-fixtures]]
+    [jsonista.core :as json]
     [next.jdbc :as jdbc]
+    [o11ylite.store.events.ingest :as events.ingest]
     [o11ylite.test-helpers :as h]
     [o11ylite.test-helpers.http :as http]
     [o11ylite.test-helpers.otlp :as otlp])
@@ -327,6 +329,34 @@
                                          "Content-Encoding" "gzip"}
                                :body (gzip-bytes (.getBytes metric-json "UTF-8"))})]
       (is (= 200 (:status response))))))
+
+(deftest otlp-error-response-test
+  (testing "persistence failure returns 503 instead of success"
+    (let [trace-json (h/->json
+                       {:resourceSpans
+                        [{:resource {:attributes [{:key "service.name"
+                                                   :value {:stringValue "fail-service"}}]}
+                          :scopeSpans
+                          [{:scope {:name "scope"}
+                            :spans [{:traceId "0af7651916cd43dd8448eb211c80319c"
+                                     :spanId "b7ad6b7169203331"
+                                     :name "span"
+                                     :startTimeUnixNano 1234567890000000000
+                                     :endTimeUnixNano 1234567891000000000}]}]}]})]
+      (with-redefs [events.ingest/ingest-events! (fn [& _] {:success false})]
+        (let [response (http/post "/v1/traces"
+                                  {:headers {"Content-Type" "application/json"}
+                                   :body trace-json})]
+          (is (= 503 (:status response)))
+          (is (= {"error" "Failed to persist trace events"}
+                 (json/read-value (:body response))))))))
+
+  (testing "malformed JSON error body is valid JSON"
+    (let [response (http/post "/v1/traces"
+                              {:headers {"Content-Type" "application/json"}
+                               :body "{not json"})]
+      (is (= 400 (:status response)))
+      (is (map? (json/read-value (:body response)))))))
 
 ;; ---------------------------------------------------------
 ;; Rich Comment

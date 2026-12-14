@@ -11,6 +11,7 @@
     [o11ylite.util.telemetry :as telemetry]
     [steffan-westcott.clj-otel.api.trace.span :as span])
   (:import
+    [io.grpc Status]
     [io.grpc.stub StreamObserver]
     [io.opentelemetry.proto.collector.metrics.v1
      MetricsServiceGrpc$MetricsServiceImplBase
@@ -28,7 +29,9 @@
       {:attributes {:o11ylite.otlp_receiver.data_point_count (count data-points)
                     :o11ylite.otlp_receiver.metadata_count (count metrics-metadata)}})
     (if (or (seq data-points) (seq metrics-metadata))
-      (let [{:keys [rejected-count error-message]} (metrics.ingest/ingest-metrics! metric-batcher blocked-fields sqlite normalizer data-points metrics-metadata)]
+      (let [{:keys [success rejected-count error-message]} (metrics.ingest/ingest-metrics! metric-batcher blocked-fields sqlite normalizer data-points metrics-metadata)]
+        (when-not success
+          (throw (.asRuntimeException (.withDescription Status/UNAVAILABLE "Failed to persist metric data points"))))
         {:rejected-data-point-count (or rejected-count 0)
          :error-message (or error-message "")})
       {})))
@@ -53,6 +56,8 @@
               response (metric-proto/metric-response->proto (or response-map {}))]
           (.onNext response-observer response)
           (.onCompleted response-observer))
+        (catch io.grpc.StatusRuntimeException e
+          (.onError response-observer e))
         (catch Exception e
           (telemetry/report-error! ::metric-export-error e)
           (.onError response-observer e))))))
