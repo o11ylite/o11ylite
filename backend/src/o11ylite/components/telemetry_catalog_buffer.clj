@@ -24,9 +24,9 @@
 ;;     the same (service, metric/field) pairs.
 ;;   - No delivery promise: producers never block and never learn whether
 ;;     their put! succeeded.
-;;   - Best-effort sweep: on SQLite error we log, reset the accumulator,
-;;     and move on. Re-adding the failed batch would risk unbounded growth
-;;     if SQLite is persistently broken.
+;;   - Best-effort sweep: on SQLite error we log and keep the accumulator
+;;     so the next sweep retries the failed batch. Distinct tracked keys are
+;;     bounded by the service/field/metric cardinality.
 ;;   - Cache hydration at startup means the first sweep writes almost
 ;;     nothing beyond last_seen_at bumps — expected.
 ;; ---------------------------------------------------------
@@ -165,7 +165,6 @@
   [sqlite accumulator cache]
   (let [{:keys [metrics event-fields services]} @accumulator
         now (-now-ms)]
-    (vreset! accumulator (-empty-accumulator))
     (try
       (let [metric-deltas (-diff-metrics (:metrics @cache) metrics)
             field-deltas (-diff-event-fields (:event-fields @cache) event-fields)
@@ -191,6 +190,7 @@
                         (-> c
                             (update :metrics into metrics)
                             (update :event-fields -merge-event-fields-into-cache event-fields))))
+        (vreset! accumulator (-empty-accumulator))
         (span/add-span-data!
           {:attributes {:o11ylite.catalog_buffer.service_count (count services)
                         :o11ylite.catalog_buffer.metric_row_count (count metric-rows)

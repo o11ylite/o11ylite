@@ -119,6 +119,19 @@
               (:last_seen_at svc-a-row-before))
           "service_metadata.last_seen_at should advance"))))
 
+(deftest catalog-buffer-failed-sweep-retries-test
+  (testing "observations survive a failed sweep and persist on retry"
+    (let [buf (catalog-buf)
+          svc "svc-retry-test"
+          field "attr.retry.field"]
+      (catalog-buffer/track-events! buf [{:service svc field "value"}])
+      (with-redefs [catalog/upsert-service-event-fields!
+                    (fn [& _] (throw (ex-info "simulated failure" {})))]
+        (is (true? (catalog-buffer/sweep! buf))))
+      (is (not (some #{field} (catalog/get-service-event-fields (sqlite) svc))))
+      (is (true? (catalog-buffer/sweep! buf)))
+      (is (some #{field} (catalog/get-service-event-fields (sqlite) svc))))))
+
 ;; ---------------------------------------------------------
 ;; Rich Comment
 (comment
