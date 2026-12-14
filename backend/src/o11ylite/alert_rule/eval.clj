@@ -20,6 +20,9 @@
 ;; skipped entirely: no instance transitions, the rule keeps its previous
 ;; state, and the error is recorded in last_eval_error. A broken
 ;; evaluation is an operational problem, not an alert condition.
+;;
+;; Notifications are transition-driven, except that firing -> firing also
+;; notifies on every tick so Alertmanager keeps hearing from a live alert.
 ;; ---------------------------------------------------------
 
 (ns o11ylite.alert-rule.eval
@@ -163,7 +166,12 @@
    existing instance row or nil. `present` is {:labels :value} when the
    group appeared this tick, else nil. Persists the result and returns a
    notification map {:status ... :labels ... :value ... :fingerprint ...
-   :started_at ... :resolved_at ...} when the transition notifies, else nil."
+   :started_at ... :resolved_at ...} when the transition notifies, else nil.
+
+   started_at marks the start of the current firing episode: it is set when
+   an instance starts firing and kept only while it keeps firing. A row that
+   survived a resolve (absence rules keep theirs) therefore re-fires with a
+   fresh started_at rather than the stale one from the previous episode."
   [sqlite rule mode now fp stored present]
   (let [stored-state (if stored (keyword (:state stored)) :none)
         present? (some? present)
@@ -173,7 +181,9 @@
             labels (or (:labels present) (:labels stored) {})
             first-seen (or (:first_seen stored) now)
             started-at (if (= next-state :firing)
-                         (or (:started_at stored) now)
+                         (if (= stored-state :firing)
+                           (or (:started_at stored) now)
+                           now)
                          (:started_at stored))
             resolved-at (when (= next-state :resolved) now)
             last-value (if (:update-value? outcome)
@@ -197,7 +207,10 @@
            :value last-value
            :fingerprint fp
            :started_at started-at
-           :resolved_at resolved-at})))))
+           ;; An absence instance resolves to :ok rather than :resolved, so
+           ;; its row has no resolved_at; a resolved notification always
+           ;; carries the time it resolved.
+           :resolved_at (when (= notify :resolved) (or resolved-at now))})))))
 
 (defn- -rollup-state
   "Worst-wins rule-level state from the rule's instances: :firing if any
@@ -214,12 +227,6 @@
   "Cardinality cap. Once a rule holds this many instances, new
    fingerprints are not minted; a single meta-alert fires on the rule."
   500)
-
-(defn- -generator-url
-  "Deep link back to the rule in the UI. Absent a configured public base
-   URL, a relative path is the honest best we can do."
-  [rule-id]
-  (str "/alert-rules/" rule-id "/edit"))
 
 (defn- -meta-alert
   "Synthetic firing notification on the rule itself when the cardinality
@@ -277,19 +284,11 @@
 ;; ---------------------------------------------------------
 ;; Evaluation Cycle Orchestration
 
-(defn- -rule-ctx
-  "Rule-level context shared by every alert entry in a batch."
-  [{:keys [id name description]}]
-  {:id id
-   :name name
-   :description description
-   :rule-labels {}
-   :generator-url (-generator-url id)})
-
 (defn- -evaluate-and-notify!
   "Evaluate a single rule, persist its rollup state, and send one batched
-   webhook for all instance transitions this tick. On evaluation failure
-   (state is nil), preserves previous state and sends nothing."
+   webhook for all notifications this tick (transitions plus still-firing
+   instances). On evaluation failure (state is nil), preserves previous
+   state and sends nothing."
   [duckdb sqlite webhook-url rule]
   (let [{:keys [id state]} rule
         prev-state (keyword state)]
@@ -301,7 +300,7 @@
                                            :o11ylite.alert_rule.error error}})
         ;; Update rule rollup state (records last_eval_at and error even on failure)
         (store/update-eval-result! sqlite id new-state error prev-state)
-        (notify/send-batch! webhook-url (-rule-ctx rule) notifications)))))
+        (notify/send-batch! webhook-url (notify/rule-ctx rule) notifications)))))
 
 (defn run-evaluation-cycle!
   "Evaluate all due alert rules and send notifications.
