@@ -113,6 +113,10 @@
   "Default values as a map, generated from app-config-defs."
   (into {} (map (juxt :key :default)) app-config-defs))
 
+(def ^:private app-config-defs-by-key
+  "Setting definitions keyed by setting keyword."
+  (into {} (map (juxt :key identity)) app-config-defs))
+
 ;; ---------------------------------------------------------
 ;; Private Helpers
 ;; ---------------------------------------------------------
@@ -201,6 +205,24 @@
   defaults, environment variable names, and descriptions."
   []
   (mapv #(select-keys % list-config-keys) app-config-defs))
+
+(defn known-setting?
+  "True when setting-key names a registered app setting."
+  [setting-key]
+  (contains? app-config-defs-by-key (keyword setting-key)))
+
+(defn parse-setting-value
+  "Parse and validate a submitted setting value with the setting's parser.
+   Returns {:ok value} or {:error message}."
+  [setting-key raw-value]
+  (let [{:keys [parser]} (get app-config-defs-by-key (when setting-key (keyword setting-key)))]
+    (cond
+      (nil? parser) {:error "Unknown setting"}
+      (nil? raw-value) {:error "Value is required"}
+      :else
+      (try
+        {:ok (parser (if (string? raw-value) raw-value (str raw-value)))}
+        (catch Exception _ {:error "Invalid value"})))))
 
 ;; ---------------------------------------------------------
 ;; Rich Comment

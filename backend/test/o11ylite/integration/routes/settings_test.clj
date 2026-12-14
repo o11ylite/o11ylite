@@ -139,4 +139,16 @@
         (is (= "default" (:source retention)))
         ;; Other override unaffected
         (is (= "https://example.com/hook" (:value webhook)))
-        (is (= "kv" (:source webhook)))))))
+        (is (= "kv" (:source webhook)))))
+
+    (testing "unknown keys and unparseable values are rejected"
+      (let [unknown (h/post-mutation "/system/settings" session
+                                     {:key "not-a-setting" :value "x"})
+            invalid (h/post-mutation "/system/settings" session
+                                     {:key "data-retention-days" :value "not-a-number"})]
+        (is (= 303 (h/status unknown)))
+        (is (= 303 (h/status invalid))))
+      (let [{:keys [app_settings]} (-settings-props)
+            retention (-find-setting app_settings "data-retention-days")]
+        (is (= 30 (:value retention)))
+        (is (= "default" (:source retention)))))))

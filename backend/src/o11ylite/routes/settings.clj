@@ -85,10 +85,15 @@
         (-> (rr/redirect "/system/settings" :see-other)
             (assoc :flash {:error "Runtime configuration is disabled."}))
         (let [{setting-key :key setting-value :value} (:body request)
-              {:keys [sqlite]} app-config]
-          (kv/set-value! sqlite (keyword setting-key) setting-value)
-          (-> (rr/redirect "/system/settings" :see-other)
-              (assoc :flash {:message (str (name (keyword setting-key)) " updated.")})))))))
+              {:keys [sqlite]} app-config
+              {:keys [ok error]} (app-config/parse-setting-value setting-key setting-value)]
+          (if error
+            (-> (rr/redirect "/system/settings" :see-other)
+                (assoc :flash {:error (str "Invalid setting update: " error)}))
+            (do
+              (kv/set-value! sqlite (keyword setting-key) ok)
+              (-> (rr/redirect "/system/settings" :see-other)
+                  (assoc :flash {:message (str setting-key " updated.")})))))))))
 
 (defn- -make-reset-handler
   "DELETE /system/settings/:key — Reset a setting to default by removing KV override."
@@ -100,9 +105,13 @@
             (assoc :flash {:error "Runtime configuration is disabled."}))
         (let [setting-key (get-in request [:path-params :key])
               {:keys [sqlite]} app-config]
-          (kv/delete-value! sqlite (keyword setting-key))
-          (-> (rr/redirect "/system/settings" :see-other)
-              (assoc :flash {:message (str setting-key " reset to default.")})))))))
+          (if (app-config/known-setting? setting-key)
+            (do
+              (kv/delete-value! sqlite (keyword setting-key))
+              (-> (rr/redirect "/system/settings" :see-other)
+                  (assoc :flash {:message (str setting-key " reset to default.")})))
+            (-> (rr/redirect "/system/settings" :see-other)
+                (assoc :flash {:error "Invalid setting reset: Unknown setting"}))))))))
 
 ;; ---------------------------------------------------------
 ;; Routes
