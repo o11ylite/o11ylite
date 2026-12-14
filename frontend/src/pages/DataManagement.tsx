@@ -53,7 +53,10 @@ export default function DataManagement() {
         <Tabs defaultValue="events">
           <TabsList>
             <TabsTrigger value="events">Events ({event_fields.length})</TabsTrigger>
-            <TabsTrigger value="metrics">Metrics</TabsTrigger>
+            <TabsTrigger value="metrics">Metrics ({metrics.length})</TabsTrigger>
+            <TabsTrigger value="metric-attributes">
+              Metric Attributes ({metric_attributes.length})
+            </TabsTrigger>
             <TabsTrigger value="services">Services ({services.length})</TabsTrigger>
           </TabsList>
 
@@ -62,20 +65,11 @@ export default function DataManagement() {
           </TabsContent>
 
           <TabsContent value="metrics">
-            <Tabs defaultValue="catalog">
-              <TabsList>
-                <TabsTrigger value="catalog">Metrics ({metrics.length})</TabsTrigger>
-                <TabsTrigger value="attributes">Metric Attributes ({metric_attributes.length})</TabsTrigger>
-              </TabsList>
+            <MetricsListTab metrics={metrics} />
+          </TabsContent>
 
-              <TabsContent value="catalog">
-                <MetricsListTab metrics={metrics} />
-              </TabsContent>
-
-              <TabsContent value="attributes">
-                <MetricAttributesTab attributes={metric_attributes} />
-              </TabsContent>
-            </Tabs>
+          <TabsContent value="metric-attributes">
+            <MetricAttributesTab attributes={metric_attributes} />
           </TabsContent>
 
           <TabsContent value="services">
