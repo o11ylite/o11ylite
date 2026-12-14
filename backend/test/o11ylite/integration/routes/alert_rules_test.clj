@@ -113,7 +113,15 @@
                                            :alert_on "no_result"})]
       (is (= 303 (h/status response)))
       (let [rule (->> (-list-rules) (filter #(= "Absence Alert" (:name %))) first)]
-        (is (= "no_result" (:alert_on rule)))))))
+        (is (= "no_result" (:alert_on rule))))))
+
+  (testing "POST /alert-rules with enabled=false persists a disabled rule"
+    (let [session (h/csrf-session)
+          response (-create-rule! session {:name "Disabled Alert"
+                                           :enabled false})]
+      (is (= 303 (h/status response)))
+      (let [rule (->> (-list-rules) (filter #(= "Disabled Alert" (:name %))) first)]
+        (is (false? (:enabled rule)))))))
 
 ;; ---------------------------------------------------------
 ;; Edit Page

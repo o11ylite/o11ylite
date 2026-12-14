@@ -42,19 +42,21 @@
 
 (defn create!
   "Insert a new alert rule.
-   id should be a string representation of the snowflake ID."
-  [sqlite id {:keys [name description query_mode query
+   id should be a string representation of the snowflake ID.
+   enabled defaults to true when omitted."
+  [sqlite id {:keys [name description enabled query_mode query
                      eval_window_ms eval_interval_ms alert_on alert_target]}]
   (let [now (-now-ms)
-        alert-on (or alert_on "result")]
+        alert-on (or alert_on "result")
+        enabled (if (false? enabled) 0 1)]
     (jdbc/execute!
       sqlite
       ["INSERT INTO alert_rules
         (id, name, description, enabled, query_mode, query,
          eval_window_ms, eval_interval_ms, alert_on, alert_target,
          state, created_at, updated_at)
-        VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, ?, 'ok', ?, ?)"
-       id name description query_mode (-serialize-query query)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ok', ?, ?)"
+       id name description enabled query_mode (-serialize-query query)
        eval_window_ms eval_interval_ms alert-on alert_target now now])
     id))
 
