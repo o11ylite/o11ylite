@@ -28,9 +28,17 @@ export function HavingSection({
   refs: RefOption[]
   onChange: (having: SimpleHaving | undefined) => void
 }) {
+  const currentValue = having?.value
   const [localValue, setLocalValue] = useState<string>(
-    having?.value?.toString() ?? ""
+    currentValue?.toString() ?? ""
   )
+  const [prevValue, setPrevValue] = useState(currentValue)
+
+  // Keep the input in sync when the saved query or parent state changes.
+  if (prevValue !== currentValue) {
+    setPrevValue(currentValue)
+    setLocalValue(currentValue?.toString() ?? "")
+  }
 
   const addHaving = () => {
     if (refs.length === 0) return
