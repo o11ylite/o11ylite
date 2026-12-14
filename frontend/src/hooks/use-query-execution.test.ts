@@ -1,6 +1,6 @@
 import { describe, it, expect } from "vitest"
 
-import { buildMetricsPayload } from "./use-query-execution"
+import { buildEventsPayload, buildMetricsPayload } from "./use-query-execution"
 import type { QueryBuilderState } from "@/types"
 
 const baseMetricsState: QueryBuilderState = {
@@ -61,5 +61,45 @@ describe("buildMetricsPayload", () => {
         formulas: [{ id: "F1", expr: "1 + 2" }],
       })
     ).toBeNull()
+  })
+})
+
+describe("buildEventsPayload", () => {
+  const baseEventsState: QueryBuilderState = {
+    mode: "events",
+    filters: [],
+    aggregations: [],
+    groupBy: [],
+    metrics: [],
+    formulas: [],
+    visualization: { type: "table" },
+  }
+
+  it("omits render-only table visualization fields from the request", () => {
+    const payload = buildEventsPayload({
+      ...baseEventsState,
+      visualization: {
+        type: "table",
+        displayed_fields: ["timestamp", "service"],
+        sort: { field: "timestamp", order: "desc" },
+      },
+    })
+    expect(payload!.visualization).toEqual({
+      type: "table",
+      sort: { field: "timestamp", order: "desc" },
+    })
+  })
+
+  it("omits render-only time series fields from the request", () => {
+    const payload = buildEventsPayload({
+      ...baseEventsState,
+      aggregations: [{ id: "A", field: "*", function: "count" }],
+      visualization: {
+        type: "time_series",
+        overlay: true,
+        render_as: "bar",
+      },
+    })
+    expect(payload!.visualization).toEqual({ type: "time_series" })
   })
 })

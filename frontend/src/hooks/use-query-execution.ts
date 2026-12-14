@@ -46,6 +46,19 @@ async function fetchMetricsQuery(query: MetricsQuery): Promise<QueryResponse> {
 // Payload builders
 // ============================================================================
 
+/** Keep only the visualization fields the events query API uses. */
+function eventsQueryVisualization(viz: QueryBuilderState["visualization"]) {
+  if (viz.type === "table") {
+    return viz.sort ? { type: "table" as const, sort: viz.sort } : { type: "table" as const }
+  }
+  if (viz.type === "time_series") {
+    return viz.bucket_ms != null
+      ? { type: "time_series" as const, bucket_ms: viz.bucket_ms }
+      : { type: "time_series" as const }
+  }
+  return viz
+}
+
 /** Builds the events query payload (without time_range). */
 export function buildEventsPayload(state: QueryBuilderState) {
   if (state.mode !== "events") return null
@@ -56,7 +69,7 @@ export function buildEventsPayload(state: QueryBuilderState) {
     group_by: state.groupBy.length > 0 ? state.groupBy : undefined,
     ...(state.having ? { having: state.having } : {}),
     limit: state.limit ?? 100,
-    visualization: state.visualization,
+    visualization: eventsQueryVisualization(state.visualization),
   }
 }
 
