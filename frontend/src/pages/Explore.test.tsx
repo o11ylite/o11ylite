@@ -281,6 +281,24 @@ describe("Explore", () => {
       expect(requestBody!.visualization).toEqual({ type: "table" })
     })
 
+    it("shows an error when the auxiliary count timeline request fails", async () => {
+      server.use(
+        http.post("/api/query/events", async ({ request }) => {
+          const body = (await request.json()) as EventsQuery
+          if (body.visualization?.type === "time_series") {
+            return HttpResponse.json({ error: "boom" }, { status: 500 })
+          }
+          return HttpResponse.json(mockQueryResponse)
+        }),
+      )
+
+      renderExplore()
+
+      await waitFor(() => {
+        expect(screen.getByText(/Couldn’t load event count/)).toBeInTheDocument()
+      })
+    })
+
     it("fires an auxiliary count(*) time_series request in table-without-aggregations mode", async () => {
       // Capture every events request — the page fires two: the main
       // table query and the auxiliary count-over-time histogram. We

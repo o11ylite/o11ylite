@@ -86,15 +86,6 @@ export function EventCountTimeline({
 
   // Reserve the same vertical space whether loading, errored, or empty so
   // the page doesn't reflow when the chart populates.
-  if (isLoading || !data) {
-    return (
-      <div
-        className={`${CHART_HEIGHT_CLASS} rounded-lg border bg-muted/10`}
-        aria-label="Event count over time"
-        aria-busy={isLoading || undefined}
-      />
-    )
-  }
   if (error instanceof Error) {
     return (
       <div
@@ -102,6 +93,15 @@ export function EventCountTimeline({
       >
         Couldn’t load event count: {error.message}
       </div>
+    )
+  }
+  if (isLoading || !data) {
+    return (
+      <div
+        className={`${CHART_HEIGHT_CLASS} rounded-lg border bg-muted/10`}
+        aria-label="Event count over time"
+        aria-busy={isLoading || undefined}
+      />
     )
   }
 
