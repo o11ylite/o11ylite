@@ -3,7 +3,9 @@ import react from "@vitejs/plugin-react"
 import { defineConfig } from "vite"
 
 const hostname = process.env.O11YLITE_DEV_HOSTNAME || 'o11ylite.localhost'
+const httpsPort = parseInt(process.env.DEV_HTTPS_PORT || '443')
 const vitePort = parseInt(process.env.VITE_PORT || '5173')
+const originHost = httpsPort === 443 ? hostname : `${hostname}:${httpsPort}`
 
 // https://vite.dev/config/
 export default defineConfig({
@@ -26,7 +28,7 @@ export default defineConfig({
   server: {
     host: '127.0.0.1', // Need to match my dev Caddyfile
     port: vitePort,
-    origin: `https://${hostname}`,
+    origin: `https://${originHost}`,
     cors: true,
     hmr: {
       // HMR websocket goes through Caddy
