@@ -8,6 +8,7 @@
 (ns o11ylite.integration.api.event-query-test
   (:require
     [clojure.test :refer [deftest is testing use-fixtures]]
+    [o11ylite.store.events.query-cursor :as query-cursor]
     [o11ylite.test-helpers :as h]
     [tick.core :as t]))
 
@@ -297,6 +298,72 @@
       (is (= 200 (:status page3)))
       (is (= "sort-test-ccc" (get-in page3 [:data :rows 0 :service])))
       (is (false? (get-in page3 [:data :has_more]))))))
+
+(deftest events-query-pagination-edge-cases-test
+  (testing "pagination includes all rows with equal explicit sort values"
+    (let [now-ms (current-epoch-ms)
+          service-name "pagination-tie-test"]
+      (h/ingest-sample-events! 3 {:service service-name})
+      (let [query (fn [cursor]
+                    (get-in (h/post-json
+                              "/api/query/events"
+                              (cond-> {:time_range {:start (- now-ms 3600000)
+                                                    :end (+ now-ms 60000)}
+                                       :filter {:field "service" :op "=" :value service-name}
+                                       :limit 2
+                                       :visualization {:type "table"
+                                                       :sort {:field "service" :order "asc"}}}
+                                cursor (assoc :cursor cursor)))
+                            [:body :data]))
+            page1 (query nil)
+            page2 (query (:next_cursor page1))
+            ids (concat (map :id (:rows page1)) (map :id (:rows page2)))]
+        (is (= 3 (count ids)))
+        (is (= 3 (count (set ids)))))))
+
+  (testing "pagination preserves sub-millisecond timestamp ordering"
+    (let [now-ms (current-epoch-ms)
+          service-name "pagination-precision-test"
+          base (t/truncate (t/instant) :millis)]
+      (doseq [offset-micros [100 200 300]]
+        (h/ingest-sample-events! 1 {:service service-name
+                                    :timestamp (t/>> base (t/of-micros offset-micros))}))
+      (let [query (fn [cursor]
+                    (get-in (h/post-json
+                              "/api/query/events"
+                              (cond-> {:time_range {:start (- now-ms 3600000)
+                                                    :end (+ now-ms 60000)}
+                                       :filter {:field "service" :op "=" :value service-name}
+                                       :limit 1
+                                       :visualization {:type "table"}}
+                                cursor (assoc :cursor cursor)))
+                            [:body :data]))
+            page1 (query nil)
+            page2 (query (:next_cursor page1))
+            page3 (query (:next_cursor page2))
+            ids (map (fn [page] (get-in page [:rows 0 :id]))
+                     [page1 page2 page3])]
+        (is (= 3 (count (set ids))))
+        (is (nil? (:next_cursor page3))))))
+
+  (testing "malformed or tampered cursor fields are ignored"
+    (let [now-ms (current-epoch-ms)
+          service-name "pagination-bad-cursor-test"]
+      (h/ingest-sample-events! 2 {:service service-name})
+      (doseq [cursor [(query-cursor/encode {:f "timestamp\" OR 1=1 --"
+                                            :v 0 :id 0})
+                      (query-cursor/encode {:f "timestamp"
+                                            :v "not-a-number" :id 0})]]
+        (let [response (h/post-json
+                         "/api/query/events"
+                         {:time_range {:start (- now-ms 3600000)
+                                       :end (+ now-ms 60000)}
+                          :filter {:field "service" :op "=" :value service-name}
+                          :limit 10
+                          :cursor cursor
+                          :visualization {:type "table"}})]
+          (is (= 200 (h/status response)))
+          (is (= 2 (count (get-in response [:body :data :rows])))))))))
 
 ;; ---------------------------------------------------------
 ;; Field Names with Dots
