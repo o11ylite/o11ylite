@@ -138,6 +138,16 @@
       (let [f (-find-field (:event_fields (-dm-props)) "attr.test.ef")]
         (is (= "active" (:status f)))))
 
+    (testing "invalid status and missing fields redirect instead of throwing"
+      (doseq [body [{:fields ["attr.test.ef"] :status "bogus"}
+                    {:fields ["attr.test.ef"]}
+                    {:fields [] :status "blocked"}]]
+        (is (= 303 (h/status (h/put-mutation
+                               "/system/data-management/event-fields/status"
+                               session body)))))
+      (let [f (-find-field (:event_fields (-dm-props)) "attr.test.ef")]
+        (is (= "active" (:status f)))))
+
     (testing "delete an event field drops column and auto-blocks"
       (let [response (h/delete-mutation "/system/data-management/event-fields"
                                         session {:fields ["attr.test.ef"]})]

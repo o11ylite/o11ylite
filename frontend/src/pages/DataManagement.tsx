@@ -21,7 +21,7 @@ export default function DataManagement() {
     metrics: ManagedMetric[]
     metric_attributes: ManagedMetricAttribute[]
     services: ManagedService[]
-    flash: { message?: string }
+    flash: { message?: string; error?: string }
   }>().props
 
   const event_fields = props.event_fields ?? []
@@ -34,7 +34,10 @@ export default function DataManagement() {
     if (flash?.message) {
       toast.success(flash.message)
     }
-  }, [flash?.message])
+    if (flash?.error) {
+      toast.error(flash.error)
+    }
+  }, [flash?.message, flash?.error])
 
   const breadcrumb = [
     { label: "System" },
