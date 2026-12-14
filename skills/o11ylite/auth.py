@@ -43,9 +43,14 @@ USER_AGENT = (
 )
 
 
+def _env_flag(name: str) -> bool:
+    """Return True only for explicit truthy env values (1/true/yes/on)."""
+    return os.environ.get(name, "").strip().lower() in {"1", "true", "yes", "on"}
+
+
 def _ssl_context() -> ssl.SSLContext | None:
-    """Return an unverified SSL context if O11YLITE_INSECURE is set."""
-    if os.environ.get("O11YLITE_INSECURE"):
+    """Return an unverified SSL context if O11YLITE_INSECURE is truthy."""
+    if _env_flag("O11YLITE_INSECURE"):
         ctx = ssl.create_default_context()
         ctx.check_hostname = False
         ctx.verify_mode = ssl.CERT_NONE
@@ -308,15 +313,21 @@ def main():
         _die("No base URL provided. Pass as argument or set O11YLITE_URL.")
     base_url = base_url.rstrip("/")
 
-    # Check cache (unless --refresh)
-    if not args.refresh:
-        cached = _load_cached(base_url)
-        if cached and cached.get("inertia_version"):
+    api_key = os.environ.get("O11YLITE_API_KEY")
+    cached = _load_cached(base_url)
+
+    # Reuse cached credentials only when they still match the current
+    # authentication source. In particular, a cached API key must not mask a
+    # rotated or removed O11YLITE_API_KEY.
+    if not args.refresh and cached and cached.get("inertia_version"):
+        if api_key and cached.get("token_source") == "api_key" and cached.get("token") == api_key:
+            _output(cached["token"], base_url, cached["inertia_version"])
+            return
+        if not api_key and cached.get("token_source") == "oauth":
             _output(cached["token"], base_url, cached["inertia_version"])
             return
 
     # Resolve token
-    api_key = os.environ.get("O11YLITE_API_KEY")
     if api_key:
         token = api_key
         token_source = "api_key"
@@ -325,7 +336,6 @@ def main():
     else:
         # Check if we have a still-valid cached OAuth token (refresh may only
         # need version re-discovery, not a full re-auth)
-        cached = _load_cached(base_url)
         if cached and cached.get("token_source") == "oauth":
             token = cached["token"]
             token_source = "oauth"
