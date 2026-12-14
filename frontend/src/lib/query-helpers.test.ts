@@ -1,5 +1,26 @@
 import { describe, it, expect } from "vitest"
-import { queryStateFromEntity, queryStateToPayload } from "./query-helpers"
+import {
+  buildFilterExpr,
+  queryStateFromEntity,
+  queryStateToPayload,
+} from "./query-helpers"
+
+describe("buildFilterExpr", () => {
+  it("keeps exists filters even without a value", () => {
+    expect(
+      buildFilterExpr([{ field: "attr.host", op: "exists", value: "" }]),
+    ).toEqual({ field: "attr.host", op: "exists", value: "" })
+  })
+
+  it("drops filters that are missing a field or value", () => {
+    expect(
+      buildFilterExpr([
+        { field: "", op: "=", value: "x" },
+        { field: "service", op: "=", value: "" },
+      ]),
+    ).toBeUndefined()
+  })
+})
 
 describe("queryStateFromEntity", () => {
   it("defaults missing visualization to time_series for metrics mode", () => {

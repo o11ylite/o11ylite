@@ -30,7 +30,8 @@ import { MetricFiltersSection } from "./metric-filters-section"
 import { LimitSelector } from "./limit-selector"
 import { HavingSection } from "./having-section"
 
-const isFilterComplete = (f: SimpleFilter) => f.field !== "" && f.value !== ""
+const isFilterComplete = (f: SimpleFilter) =>
+  f.field !== "" && (f.op === "exists" || f.value !== "")
 
 const isAggregationComplete = (a: Aggregation) =>
   a.function === "count" || (a.field !== "" && a.field !== "*")

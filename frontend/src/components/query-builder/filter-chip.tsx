@@ -118,7 +118,11 @@ export function FilterChip({
     if (!op) {
       return
     }
-    onUpdate({ ...filter, op, value: valueLess ? "" : filter.value })
+    onUpdate({
+      ...filter,
+      op,
+      value: op === "exists" ? true : valueLess ? "" : filter.value,
+    })
   }
 
   const validOps = selectedField
