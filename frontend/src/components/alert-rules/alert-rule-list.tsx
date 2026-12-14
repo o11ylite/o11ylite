@@ -12,17 +12,8 @@ import {
 } from "@/components/ui/table"
 import { AlertStateBadge } from "@/components/alert-rules/alert-state-badge"
 import { formatMs } from "@/components/alert-rules/eval-presets"
+import { formatRelativeTime, useNow } from "@/lib/datetime"
 import type { AlertRule } from "@/types"
-
-function formatRelativeTime(epochMs: number | null): string {
-  if (!epochMs) return "Never"
-  const seconds = Math.floor((Date.now() - epochMs) / 1000)
-  if (seconds < 60) return `${seconds}s ago`
-  const minutes = Math.floor(seconds / 60)
-  if (minutes < 60) return `${minutes}m ago`
-  const hours = Math.floor(minutes / 60)
-  return `${hours}h ago`
-}
 
 function handleDelete(id: string, name: string) {
   if (!confirm(`Delete alert rule "${name}"?`)) return
@@ -30,6 +21,8 @@ function handleDelete(id: string, name: string) {
 }
 
 export function AlertRuleList({ alertRules }: { alertRules: AlertRule[] }) {
+  const now = useNow(60_000)
+
   return (
     <div className="rounded-md border">
       <Table>
@@ -80,7 +73,7 @@ export function AlertRuleList({ alertRules }: { alertRules: AlertRule[] }) {
                 {formatMs(rule.eval_interval_ms)}
               </TableCell>
               <TableCell className="text-muted-foreground text-sm">
-                {formatRelativeTime(rule.last_eval_at)}
+                {rule.last_eval_at ? formatRelativeTime(rule.last_eval_at, now) : "Never"}
               </TableCell>
               <TableCell>
                 <div className="flex items-center gap-1">

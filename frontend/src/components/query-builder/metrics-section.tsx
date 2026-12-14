@@ -1,37 +1,10 @@
 import { Plus } from "lucide-react"
-import { useQuery } from "@tanstack/react-query"
 
 import { Button } from "@/components/ui/button"
-import type { MetricDefinition, MetricType, MetricSummary } from "@/types"
+import { useMetricsListQuery } from "@/hooks/use-metrics-list-query"
+import { getNextMetricId } from "@/lib/metric-query-helpers"
+import type { MetricDefinition, MetricType } from "@/types"
 import { MetricRow } from "./metric-row"
-
-// ============================================================================
-// API
-// ============================================================================
-
-async function fetchMetricsList(): Promise<MetricSummary[]> {
-  const response = await fetch("/api/metrics")
-  if (!response.ok) {
-    throw new Error("Failed to fetch metrics")
-  }
-  return response.json() as Promise<MetricSummary[]>
-}
-
-// ============================================================================
-// Helpers
-// ============================================================================
-
-// Generate next available letter ID (A, B, C, ... Z)
-function getNextMetricId(metrics: MetricDefinition[]): string {
-  const usedIds = new Set(metrics.map((m) => m.id))
-  for (let i = 0; i < 26; i++) {
-    const id = String.fromCharCode(65 + i) // A=65, B=66, etc.
-    if (!usedIds.has(id)) {
-      return id
-    }
-  }
-  return "Z" // fallback, shouldn't happen with <= 26 metrics
-}
 
 // ============================================================================
 // Component
@@ -48,12 +21,7 @@ export function MetricsSection({
   onMetricsChange: (metrics: MetricDefinition[]) => void
   onHiddenChange: (hiddenIds: string[]) => void
 }) {
-  // Fetch metrics list to look up metric types
-  const { data: metricsList = [] } = useQuery({
-    queryKey: ["metrics-list"],
-    queryFn: fetchMetricsList,
-    staleTime: 5 * 60 * 1000, // 5 minutes
-  })
+  const { metrics: metricsList } = useMetricsListQuery()
 
   // Build a lookup map for metric types
   const metricTypeMap = new Map<string, MetricType>(
