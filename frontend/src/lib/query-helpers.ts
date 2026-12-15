@@ -50,7 +50,9 @@ export function filtersFromExpr(expr: unknown): SimpleFilter[] {
 export function buildFilterExpr(
   filters: SimpleFilter[],
 ): FilterExpr | undefined {
-  const valid = filters.filter((f) => f.field && f.value !== "")
+  const valid = filters.filter(
+    (f) => f.field && (f.op === "exists" || f.value !== ""),
+  )
   if (valid.length === 0) return undefined
   if (valid.length === 1) return valid[0]
   return { and: valid }
