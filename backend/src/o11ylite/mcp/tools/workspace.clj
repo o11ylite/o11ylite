@@ -198,10 +198,7 @@
        (let [saved-id (or id (-new-id))]
          (if id
            (alert-rule/update! sqlite id params)
-           (do (alert-rule/create! sqlite saved-id params)
-               ;; create! always inserts enabled; honor an explicit false.
-               (when-not (:enabled params)
-                 (alert-rule/update! sqlite saved-id params))))
+           (alert-rule/create! sqlite saved-id params))
          {:created (nil? id)
           :alert_rule (alert-rule/get-by-id sqlite saved-id)
           :url (-url context (str "/alert-rules/" saved-id "/edit"))})))})
