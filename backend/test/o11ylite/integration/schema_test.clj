@@ -105,6 +105,15 @@
         (is (not (contains? field-names :attr.drop.metric.b)))
         (is (contains? field-names :attr.drop.metric.c))))))
 
+(deftest quoted-attribute-name-test
+  (testing "attribute names containing quotes are quoted safely"
+    (let [ds (duckdb)
+          field (keyword "attr.weird\"name")]
+      (schema/add-event-fields! ds {field {:type :string}})
+      (is (= :string (:type (get (schema/fetch-event-fields ds) field))))
+      (schema/drop-event-fields! ds [(name field)])
+      (is (nil? (get (schema/fetch-event-fields ds) field))))))
+
 ;; ---------------------------------------------------------
 ;; Rich Comment
 (comment

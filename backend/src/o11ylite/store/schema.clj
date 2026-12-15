@@ -19,6 +19,7 @@
 
 (ns o11ylite.store.schema
   (:require
+    [clojure.string :as str]
     [next.jdbc :as jdbc])
   (:import
     [java.time Instant]))
@@ -126,6 +127,11 @@
          sort
          vec)))
 
+(defn- -quote-ident
+  "Quote a SQL identifier, escaping embedded double quotes."
+  [field]
+  (str "\"" (str/replace (name field) "\"" "\"\"") "\""))
+
 (defn add-event-fields!
   "Add new fields (columns) to the events table for schema evolution.
    Executes ALTER TABLE ADD COLUMN IF NOT EXISTS for each field.
@@ -150,8 +156,8 @@
             ;; - 2. We had various prevention mechanism before this.
             ;; - 3. We anticipate client side to retry error. Retry would work because the metadata
             ;;      cache would've catch up, and reject only the bad seed retry.
-            sql (format "ALTER TABLE o11ylite.events ADD COLUMN IF NOT EXISTS \"%s\" %s"
-                        (name field-key)
+            sql (format "ALTER TABLE o11ylite.events ADD COLUMN IF NOT EXISTS %s %s"
+                        (-quote-ident field-key)
                         duckdb-type)]
         (jdbc/execute! tx [sql])))))
 
@@ -169,8 +175,8 @@
   [duckdb-ds fields]
   (jdbc/with-transaction [tx duckdb-ds]
     (doseq [field-name fields]
-      (let [sql (format "ALTER TABLE o11ylite.metrics ADD COLUMN IF NOT EXISTS \"%s\" VARCHAR"
-                        (name field-name))]
+      (let [sql (format "ALTER TABLE o11ylite.metrics ADD COLUMN IF NOT EXISTS %s VARCHAR"
+                        (-quote-ident field-name))]
         (jdbc/execute! tx [sql])))))
 
 (defn drop-event-fields!
@@ -183,8 +189,8 @@
   [duckdb-ds field-names]
   (jdbc/with-transaction [tx duckdb-ds]
     (doseq [field-name field-names]
-      (let [sql (format "ALTER TABLE o11ylite.events DROP COLUMN IF EXISTS \"%s\""
-                        field-name)]
+      (let [sql (format "ALTER TABLE o11ylite.events DROP COLUMN IF EXISTS %s"
+                        (-quote-ident field-name))]
         (jdbc/execute! tx [sql])))))
 
 (defn drop-metric-fields!
@@ -197,8 +203,8 @@
   [duckdb-ds field-names]
   (jdbc/with-transaction [tx duckdb-ds]
     (doseq [field-name field-names]
-      (let [sql (format "ALTER TABLE o11ylite.metrics DROP COLUMN IF EXISTS \"%s\""
-                        field-name)]
+      (let [sql (format "ALTER TABLE o11ylite.metrics DROP COLUMN IF EXISTS %s"
+                        (-quote-ident field-name))]
         (jdbc/execute! tx [sql])))))
 
 ;; ---------------------------------------------------------
