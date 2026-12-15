@@ -158,7 +158,7 @@ export function ResultsTable({
           className="text-xs border-collapse table-fixed"
           style={{ minWidth: "100%", width: table.getTotalSize() }}
         >
-          <thead className="bg-muted/50 sticky top-0">
+          <thead className="bg-muted sticky top-0 z-10">
             {table.getHeaderGroups().map((headerGroup) => (
               <tr key={headerGroup.id} className="border-b">
                 {headerGroup.headers.map((header) => {
