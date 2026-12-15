@@ -1,5 +1,3 @@
-import { useQuery } from "@tanstack/react-query"
-
 import {
   Combobox,
   ComboboxContent,
@@ -11,23 +9,8 @@ import {
 } from "@/components/ui/combobox"
 import { Button } from "@/components/ui/button"
 import { MetricTypeBadge } from "@/components/metric-type-badge"
+import { useMetricsListQuery } from "@/hooks/use-metrics-list-query"
 import type { MetricSummary } from "@/types"
-
-// ============================================================================
-// API
-// ============================================================================
-
-async function fetchMetricsList(): Promise<MetricSummary[]> {
-  const response = await fetch("/api/metrics")
-  if (!response.ok) {
-    throw new Error("Failed to fetch metrics")
-  }
-  return response.json() as Promise<MetricSummary[]>
-}
-
-// ============================================================================
-// Component
-// ============================================================================
 
 export function MetricPicker({
   value,
@@ -38,11 +21,7 @@ export function MetricPicker({
   onSelect: (metric: MetricSummary) => void
   placeholder?: string
 }) {
-  const { data: metrics = [], isLoading } = useQuery({
-    queryKey: ["metrics-list"],
-    queryFn: fetchMetricsList,
-    staleTime: 5 * 60 * 1000, // 5 minutes
-  })
+  const { metrics, isLoading } = useMetricsListQuery()
 
   const selectedMetric = metrics.find((m) => m.name === value) ?? null
 

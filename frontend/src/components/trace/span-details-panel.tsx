@@ -88,7 +88,7 @@ function sortFields(fields: string[]): string[] {
   })
 }
 
-function formatRelativeTime(eventTimestamp: number, spanStart: number): string {
+function formatSpanOffset(eventTimestamp: number, spanStart: number): string {
   const delta = eventTimestamp - spanStart
   if (delta < 1) return `+${(delta * 1000).toFixed(0)}μs`
   if (delta < 1000) return `+${delta.toFixed(1)}ms`
@@ -149,7 +149,7 @@ function SpanEventItem({
         <span className="text-amber-500">*</span>
         <span className="flex-1 truncate text-sm" title={name}>{name}</span>
         <span className="shrink-0 text-xs text-muted-foreground">
-          {formatRelativeTime(timestamp, spanStart)}
+          {formatSpanOffset(timestamp, spanStart)}
         </span>
       </CollapsibleTrigger>
       <CollapsibleContent>

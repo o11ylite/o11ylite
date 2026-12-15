@@ -1,6 +1,7 @@
 import { usePage, router } from "@inertiajs/react"
 import { useMemo, useCallback } from "react"
 
+import { DEFAULT_QUERY_STATE } from "@/lib/query-helpers"
 import { urlSafeEncode, urlSafeDecode } from "@/lib/url-codec"
 import type { QueryBuilderState, Aggregation, MetricDefinition, FormulaDefinition } from "@/types"
 
@@ -9,17 +10,6 @@ import type { QueryBuilderState, Aggregation, MetricDefinition, FormulaDefinitio
 // ============================================================================
 
 const QUERY_PARAM = "q"
-
-const DEFAULT_STATE: QueryBuilderState = {
-  mode: "events",
-  filters: [],
-  aggregations: [],
-  groupBy: [],
-  limit: 100,
-  visualization: { type: "table" },
-  metrics: [],
-  formulas: [],
-}
 
 // ============================================================================
 // Result Column Shape
@@ -138,7 +128,7 @@ export function useQueryState() {
   const { url } = usePage()
 
   const state = useMemo(
-    () => parseQueryStateFromUrl(url) ?? DEFAULT_STATE,
+    () => parseQueryStateFromUrl(url) ?? DEFAULT_QUERY_STATE,
     [url]
   )
 

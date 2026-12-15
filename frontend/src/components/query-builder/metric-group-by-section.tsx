@@ -1,24 +1,8 @@
 import { X } from "lucide-react"
-import { useQuery } from "@tanstack/react-query"
 
-import type { MetricDefinition, MetricDetail, Field } from "@/types"
+import { useMetricDetailQuery } from "@/hooks/use-metric-detail-query"
+import type { MetricDefinition } from "@/types"
 import { FieldPicker } from "./field-picker"
-
-// ============================================================================
-// API
-// ============================================================================
-
-async function fetchMetricDetail(metricName: string): Promise<MetricDetail> {
-  const response = await fetch(`/api/metrics/${encodeURIComponent(metricName)}`)
-  if (!response.ok) {
-    throw new Error("Failed to fetch metric details")
-  }
-  return response.json() as Promise<MetricDetail>
-}
-
-// ============================================================================
-// Component
-// ============================================================================
 
 /**
  * GroupBy section for metrics mode.
@@ -36,19 +20,7 @@ export function MetricGroupBySection({
   // Find the first metric with a name selected
   const firstMetricName = metrics.find((m) => m.name)?.name
 
-  // Fetch detailed metadata for that metric to get attributes
-  const { data: metricDetail, isLoading } = useQuery({
-    queryKey: ["metric-detail", firstMetricName],
-    queryFn: () => fetchMetricDetail(firstMetricName!),
-    enabled: !!firstMetricName,
-    staleTime: 5 * 60 * 1000, // 5 minutes
-  })
-
-  // Convert metric attributes to Field[] format
-  const fields: Field[] = (metricDetail?.attributes ?? []).map((attr) => ({
-    name: attr,
-    type: "string" as const,
-  }))
+  const { fields, isLoading } = useMetricDetailQuery(firstMetricName)
 
   const availableFields = fields.filter((f) => !groupBy.includes(f.name))
 

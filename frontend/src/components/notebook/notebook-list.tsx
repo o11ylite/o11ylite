@@ -10,18 +10,8 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table"
+import { formatRelativeTime, useNow } from "@/lib/datetime"
 import type { Notebook } from "@/types"
-
-function formatRelativeTime(epochMs: number): string {
-  const seconds = Math.floor((Date.now() - epochMs) / 1000)
-  if (seconds < 60) return `${seconds}s ago`
-  const minutes = Math.floor(seconds / 60)
-  if (minutes < 60) return `${minutes}m ago`
-  const hours = Math.floor(minutes / 60)
-  if (hours < 24) return `${hours}h ago`
-  const days = Math.floor(hours / 24)
-  return `${days}d ago`
-}
 
 function handleDelete(id: string, name: string) {
   if (!confirm(`Delete notebook "${name}"?`)) return
@@ -29,6 +19,8 @@ function handleDelete(id: string, name: string) {
 }
 
 export function NotebookList({ notebooks }: { notebooks: Notebook[] }) {
+  const now = useNow(60_000)
+
   return (
     <div className="rounded-md border">
       <Table>
@@ -60,7 +52,7 @@ export function NotebookList({ notebooks }: { notebooks: Notebook[] }) {
                 {nb.cell_count ?? 0}
               </TableCell>
               <TableCell className="text-muted-foreground text-sm">
-                {formatRelativeTime(nb.updated_at)}
+                {formatRelativeTime(nb.updated_at, now)}
               </TableCell>
               <TableCell>
                 <div className="flex items-center gap-1">
