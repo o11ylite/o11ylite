@@ -7,6 +7,7 @@
 (ns o11ylite.inertia.template
   (:require
     [clojure.java.io :as io]
+    [clojure.string :as str]
     [com.brunobonacci.mulog :as mulog]
     [hiccup2.core :as h]
     [hiccup.util :refer [raw-string]]
@@ -91,6 +92,17 @@ injectIntoGlobalHook(window);
 window.$RefreshReg$ = () => {};
 window.$RefreshSig$ = () => (type) => type;"))
 
+(defn- -escape-json-for-html
+  "Escape characters that could terminate the JSON script element.
+   The escaped sequences are still valid JSON for the client's JSON.parse."
+  [s]
+  (str/replace s #"[<>&]"
+               (fn [c]
+                 (case c
+                   "<" "\\u003c"
+                   ">" "\\u003e"
+                   "&" "\\u0026"))))
+
 (defn- render-html
   "Generate the HTML template for Inertia."
   [{:keys [title assets page-data]}]
@@ -117,7 +129,7 @@ window.$RefreshSig$ = () => (type) => type;"))
         ;; Inertia v3 reads initial page data from a <script type="application/json">
         ;; tag; `data-page` here is the mount element id, not the payload.
         [:script {:data-page "app" :type "application/json"}
-         (raw-string page-data)]
+         (raw-string (-escape-json-for-html page-data))]
         [:div#app]
         [:script {:type "module" :src (:js assets)}]]])))
 
