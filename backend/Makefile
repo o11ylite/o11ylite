@@ -14,7 +14,7 @@
 # -- Makefile task config -------------- #
 # .PHONY: ensures target used rather than matching file name
 # https://makefiletutorial.com/#phony
-.PHONY: all clean deps dist repl test test-ci test-watch
+.PHONY: build-clean build-config build-uberjar cljstyle-install clean deps deps-antq-install deps-outdated deps-upgrade dist format-check format-fix help otel-proto-clean otel-proto-download pre-commit-check proto-clean proto-compile proto-gen proto-rebuild reloaded repl run test test-all test-config test-profile test-watch test-watch-all
 # -------------------------------------- #
 
 # -- Makefile Variables ---------------- #
@@ -53,8 +53,8 @@ clean:  ## Clean Clojure tooling temporary files
 	- rm -rf ./.cpcache ./.clj-kondo/cache ./.lsp ./.tmp
 
 run:  ## Run Service using clojure.main
-	$(info -- Download test and service libraries ---)
-	clojure -M:run/service
+	$(info -- Start service in dev mode -------------)
+	clojure -M:run/dev
 # -------------------------------------- #
 
 # -- Testing --------------------------- #
@@ -257,11 +257,7 @@ deps-upgrade: deps-antq-install ## Upgrade all outdated dependencies
 # -- Continuous Integration ------------ #
 # .DELETE_ON_ERROR: halts if command returns non-zero exit status
 # https://makefiletutorial.com/#delete_on_error
-
-# Run tests, build & package the Clojure code and clean up afterward
-# `make all` used in Docker builder stage
 .DELETE_ON_ERROR:
-all: test-ci dist clean  ## Call test-ci dist and clean targets, used for CI
 # -------------------------------------- #
 
 # -- Help ------------------------------ #
