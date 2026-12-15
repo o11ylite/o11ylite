@@ -38,7 +38,7 @@ export default function ApplicationLayout({
 }) {
   const [rightPanelOpen, setRightPanelOpen] = useLocalStorage(
     "right_panel_open",
-    true
+    false
   )
 
   // A panel that appears on demand (e.g. a span selected on the trace page)

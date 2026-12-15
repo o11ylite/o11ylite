@@ -1,4 +1,4 @@
-import { render, screen, within } from "@testing-library/react"
+import { render, screen, waitFor, within } from "@testing-library/react"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import type * as React from "react"
 
@@ -37,6 +37,21 @@ describe("ApplicationLayout header", () => {
     )
     expect(screen.getByRole("button", { name: "Last 15 minutes" })).toBeInTheDocument()
     expect(screen.getByRole("button", { name: "Toggle Right Panel" })).toBeInTheDocument()
+  })
+
+  it("defaults the right panel to collapsed", async () => {
+    render(
+      <ApplicationLayout
+        title="Explore"
+        rightPanel={<div>Inspector</div>}
+      >
+        <div>Page content</div>
+      </ApplicationLayout>
+    )
+
+    await waitFor(() => {
+      expect(window.localStorage.getItem("right_panel_open")).toBe("false")
+    })
   })
 
   it("renders breadcrumb entries with parent links", () => {
