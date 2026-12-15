@@ -167,11 +167,16 @@
   (let [limit (or limit default-limit)
         sort-config (:sort visualization)
         has-aggregations? (seq aggregations)
+        explicit-order (when sort-config
+                         (keyword (:order sort-config)))
         order-by (cond
-                   ;; Explicit sort provided
+                   ;; Explicit sort provided; append id tiebreaker for raw rows
+                   ;; so cursor pagination is deterministic on equal values.
                    sort-config
-                   [[(-resolve-sort-col sort-config aggregations)
-                     (keyword (:order sort-config))]]
+                   (cond-> [[(-resolve-sort-col sort-config aggregations)
+                             explicit-order]]
+                     (not has-aggregations?)
+                     (conj [:id explicit-order]))
                    ;; No aggregations: stable pagination order
                    (not has-aggregations?)
                    [[:timestamp :desc] [:id :desc]]
@@ -181,26 +186,46 @@
       order-by (assoc :order-by order-by)
       true (assoc :limit limit))))
 
+(defn- -valid-cursor-value?
+  "Whether a decoded cursor value is usable for the given sort field."
+  [sort-field v]
+  (if (= "timestamp" sort-field)
+    (number? v)
+    (or (string? v) (number? v) (boolean? v))))
+
+(defn- -cursor-value-expr
+  "Build the comparison value expression for a cursor value.
+   Timestamps are compared with microsecond precision via make_timestamp;
+   other fields pass the value through as a bound parameter."
+  [sort-field v]
+  (if (= "timestamp" sort-field)
+    [:make_timestamp (Math/round (* (double v) 1000.0))]
+    v))
+
 (defn- -add-cursor-filter
   "Add cursor-based pagination filter to query.
    Cursor format: {f: field, v: value, id: snowflake_id}
+   The field name is taken from the validated query sort config, not from
+   the cursor. A cursor for a different sort field is ignored.
    Sort order (from query) determines comparison direction:
    - desc: get rows with smaller values
    - asc: get rows with larger values"
-  [hsql-query cursor-str sort-order]
+  [hsql-query cursor-str sort-order sort-field]
   (if-let [{:keys [f v id]} (when cursor-str (query-cursor/decode cursor-str))]
-    (let [col (-field->col f)
-          ;; For timestamp field, convert epoch-ms to timestamp
-          ;; Coerce to long since EPOCH_MS expects integer and timestamps are stored as doubles
-          v (if (= "timestamp" f) (-epoch-ms->timestamp (long v)) v)
-          ;; desc = get smaller values, asc = get larger values
-          op (if (= "asc" sort-order) :> :<)]
-      (update hsql-query :where conj
-              [:or
-               [op col v]
-               [:and
-                [:= col v]
-                [op :id id]]]))
+    (if (and (= f sort-field)
+             (-valid-cursor-value? sort-field v)
+             (or (string? id) (number? id)))
+      (let [col (-field->col sort-field)
+            cursor-value (-cursor-value-expr sort-field v)
+            ;; desc = get smaller values, asc = get larger values
+            op (if (= "asc" sort-order) :> :<)]
+        (update hsql-query :where conj
+                [:or
+                 [op col cursor-value]
+                 [:and
+                  [:= col cursor-value]
+                  [op :id id]]]))
+      hsql-query)
     hsql-query))
 
 ;; ---------------------------------------------------------
@@ -228,11 +253,10 @@
         fetch-limit (inc limit)
         hsql-query (-> (-build-base-query query)
                        (-add-filter (:filter query))
-                       (-add-cursor-filter cursor sort-order)
+                       (-add-cursor-filter cursor sort-order sort-field)
                        (-add-aggregations query)
                        (-add-having query)
                        (-add-order-and-limit (assoc query :limit fetch-limit)))
-        _ (def x hsql-query)
         [sql-str & params] (sql/format hsql-query {:dialect :ansi})
         all-rows (jdbc/execute! duckdb (into [sql-str] params))
         has-more? (> (count all-rows) limit)
@@ -244,12 +268,8 @@
                       (let [last-row (last rows)
                             id (:id last-row)
                             sort-col (keyword sort-field)
-                            sort-value (get last-row sort-col)
-                            ;; Coerce timestamp to long (stored as double with sub-ms precision)
-                            sort-value (if (and (= "timestamp" sort-field) sort-value)
-                                         (long sort-value)
-                                         sort-value)]
-                        (when (and sort-value id)
+                            sort-value (get last-row sort-col)]
+                        (when (and (some? sort-value) (some? id))
                           (query-cursor/encode {:f sort-field :v sort-value :id id}))))]
     (cond-> {:rows (vec rows)
              :total_count (count rows)
