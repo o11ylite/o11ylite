@@ -16,10 +16,12 @@ vi.mock("@inertiajs/react", () => ({
   Link: ({
     children,
     href,
+    ...rest
   }: {
     children: React.ReactNode
     href: string
-  }) => React.createElement("a", { href }, children),
+  } & Record<string, unknown>) =>
+    React.createElement("a", { href, ...rest }, children),
 }))
 
 // Import after mocks are set up.
@@ -36,9 +38,7 @@ function renderSidebar() {
   )
 }
 
-// The Collapsible trigger renders the visible "System" toggle. There are
-// other "System" strings on the page (group label, tooltip), so scope to the
-// button role for the trigger.
+// Scope to the button role for the collapsible "System" trigger.
 function getSystemTrigger() {
   return screen.getByRole("button", { name: /^system$/i })
 }
@@ -116,6 +116,19 @@ describe("AppSidebar — System submenu persistence", () => {
 
     expect(getSystemTrigger()).toHaveAttribute("aria-expanded", "true")
     expect(window.localStorage.getItem(STORAGE_KEY)).toBe("true")
+  })
+
+  it("keeps the section item active on nested /system/* routes", () => {
+    inertiaState.url = "/system/api-keys/new"
+
+    renderSidebar()
+
+    expect(document.querySelector('a[href="/system/api-keys"]')).toHaveAttribute(
+      "data-active"
+    )
+    expect(document.querySelector('a[href="/system/jobs"]')).not.toHaveAttribute(
+      "data-active"
+    )
   })
 })
 
