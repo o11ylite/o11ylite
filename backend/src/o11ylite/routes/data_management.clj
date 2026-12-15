@@ -105,11 +105,26 @@
   (-> (rr/redirect "/system/data-management" :see-other)
       (assoc :flash {:message message})))
 
+(defn- -flash-error
+  "Build a redirect to the data management page with a flash error."
+  [message]
+  (-> (rr/redirect "/system/data-management" :see-other)
+      (assoc :flash {:error message})))
+
 (defn- -pluralize
   [n word]
   (if (= n 1)
     (str "1 " word)
     (str n " " word "s")))
+
+(defn- -valid-names?
+  "True when x is a non-empty collection of strings."
+  [x]
+  (and (sequential? x) (seq x) (every? string? x)))
+
+(defn- -valid-status?
+  [status]
+  (contains? #{"blocked" "active"} status))
 
 ;; ---------------------------------------------------------
 ;; Handlers
@@ -130,25 +145,31 @@
   (fn [request]
     (let [fields (get-in request [:body :fields])
           status (get-in request [:body :status])
-          n (count fields)]
-      (case status
-        "blocked" (blocked-fields/block-event-fields! blocked-fields sqlite fields)
-        "active" (blocked-fields/unblock-event-fields! blocked-fields sqlite fields))
-      (-flash-message (str (if (= status "blocked") "Blocked " "Activated ")
-                           (-pluralize n "event field"))))))
+          n (if (sequential? fields) (count fields) 0)]
+      (cond
+        (not (-valid-names? fields)) (-flash-error "No event fields selected.")
+        (not (-valid-status? status)) (-flash-error "Invalid status. Use 'blocked' or 'active'.")
+        :else (do
+                (case status
+                  "blocked" (blocked-fields/block-event-fields! blocked-fields sqlite fields)
+                  "active" (blocked-fields/unblock-event-fields! blocked-fields sqlite fields))
+                (-flash-message (str (if (= status "blocked") "Blocked " "Activated ")
+                                     (-pluralize n "event field"))))))))
 
 (defn- -make-event-fields-delete-handler
   "DELETE /system/data-management/event-fields — drop columns + auto-block."
   [{:keys [sqlite duckdb-writer-events blocked-fields]}]
   (fn [request]
-    (let [fields (get-in request [:body :fields])
-          n (count fields)]
-      ;; 1. Block first to prevent schema evolution from re-adding
-      (blocked-fields/block-event-fields! blocked-fields sqlite fields)
-      ;; 2. DROP COLUMN from DuckDB via the events writer to serialize with
-      ;; concurrent INSERTs from the event-batcher.
-      (schema/drop-event-fields! duckdb-writer-events fields)
-      (-flash-message (str "Deleted " (-pluralize n "event field"))))))
+    (let [fields (get-in request [:body :fields])]
+      (if-not (-valid-names? fields)
+        (-flash-error "No event fields selected.")
+        (let [n (count fields)]
+          ;; 1. Block first to prevent schema evolution from re-adding
+          (blocked-fields/block-event-fields! blocked-fields sqlite fields)
+          ;; 2. DROP COLUMN from DuckDB via the events writer to serialize with
+          ;; concurrent INSERTs from the event-batcher.
+          (schema/drop-event-fields! duckdb-writer-events fields)
+          (-flash-message (str "Deleted " (-pluralize n "event field"))))))))
 
 (defn- -make-metric-attrs-status-handler
   "PUT /system/data-management/metric-attributes/status — block or unblock metric attributes."
@@ -156,34 +177,42 @@
   (fn [request]
     (let [fields (get-in request [:body :fields])
           status (get-in request [:body :status])
-          n (count fields)]
-      (case status
-        "blocked" (blocked-fields/block-metric-fields! blocked-fields sqlite fields)
-        "active" (blocked-fields/unblock-metric-fields! blocked-fields sqlite fields))
-      (-flash-message (str (if (= status "blocked") "Blocked " "Activated ")
-                           (-pluralize n "metric attribute"))))))
+          n (if (sequential? fields) (count fields) 0)]
+      (cond
+        (not (-valid-names? fields)) (-flash-error "No metric attributes selected.")
+        (not (-valid-status? status)) (-flash-error "Invalid status. Use 'blocked' or 'active'.")
+        :else (do
+                (case status
+                  "blocked" (blocked-fields/block-metric-fields! blocked-fields sqlite fields)
+                  "active" (blocked-fields/unblock-metric-fields! blocked-fields sqlite fields))
+                (-flash-message (str (if (= status "blocked") "Blocked " "Activated ")
+                                     (-pluralize n "metric attribute"))))))))
 
 (defn- -make-metric-attrs-delete-handler
   "DELETE /system/data-management/metric-attributes — drop columns + auto-block."
   [{:keys [sqlite duckdb-writer-metrics blocked-fields]}]
   (fn [request]
-    (let [fields (get-in request [:body :fields])
-          n (count fields)]
-      ;; 1. Block first to prevent schema evolution from re-adding
-      (blocked-fields/block-metric-fields! blocked-fields sqlite fields)
-      ;; 2. DROP COLUMN from DuckDB via the metrics writer to serialize with
-      ;; concurrent INSERTs from the metric-batcher.
-      (schema/drop-metric-fields! duckdb-writer-metrics fields)
-      (-flash-message (str "Deleted " (-pluralize n "metric attribute"))))))
+    (let [fields (get-in request [:body :fields])]
+      (if-not (-valid-names? fields)
+        (-flash-error "No metric attributes selected.")
+        (let [n (count fields)]
+          ;; 1. Block first to prevent schema evolution from re-adding
+          (blocked-fields/block-metric-fields! blocked-fields sqlite fields)
+          ;; 2. DROP COLUMN from DuckDB via the metrics writer to serialize with
+          ;; concurrent INSERTs from the metric-batcher.
+          (schema/drop-metric-fields! duckdb-writer-metrics fields)
+          (-flash-message (str "Deleted " (-pluralize n "metric attribute"))))))))
 
 (defn- -make-metrics-remove-handler
   "DELETE /system/data-management/metrics — remove metric metadata so it can be re-created."
   [{:keys [sqlite]}]
   (fn [request]
-    (let [names (get-in request [:body :names])
-          n (count names)]
-      (metrics-metadata/delete-metrics! sqlite names)
-      (-flash-message (str "Removed " (-pluralize n "metric"))))))
+    (let [names (get-in request [:body :names])]
+      (if-not (-valid-names? names)
+        (-flash-error "No metrics selected.")
+        (let [n (count names)]
+          (metrics-metadata/delete-metrics! sqlite names)
+          (-flash-message (str "Removed " (-pluralize n "metric"))))))))
 
 ;; ---------------------------------------------------------
 ;; Routes
