@@ -94,10 +94,11 @@ export function NotebookCell({
 
   const saveCell = (
     payload: Record<string, FormDataConvertible>,
-    opts?: { onFinish?: () => void },
+    opts?: { onSuccess?: () => void; onFinish?: () => void },
   ) => {
     router.put(cellUrl(notebookId, cell.id), payload, {
       preserveUrl: true,
+      onSuccess: opts?.onSuccess,
       onFinish: opts?.onFinish,
     })
   }
@@ -105,10 +106,8 @@ export function NotebookCell({
   const handleSaveQuery = (title: string | null, description: string | null, newQueryState: QueryBuilderState) => {
     setSaving(true)
     saveCell(buildCellPayload(cell, newQueryState, { title, description }), {
-      onFinish: () => {
-        setSaving(false)
-        setDrawerOpen(false)
-      },
+      onSuccess: () => setDrawerOpen(false),
+      onFinish: () => setSaving(false),
     })
   }
 
