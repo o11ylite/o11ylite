@@ -15,7 +15,7 @@ Object.defineProperty(window, "matchMedia", {
   }),
 })
 
-// Mock ResizeObserver for jsdom (used by cmdk/Command component)
+// Mock ResizeObserver for jsdom (used by UI components)
 class ResizeObserverMock {
   observe() {}
   unobserve() {}
@@ -23,5 +23,5 @@ class ResizeObserverMock {
 }
 window.ResizeObserver = ResizeObserverMock
 
-// Mock scrollIntoView for jsdom (used by cmdk/Command component)
+// Mock scrollIntoView for jsdom (used by UI components)
 Element.prototype.scrollIntoView = () => {}

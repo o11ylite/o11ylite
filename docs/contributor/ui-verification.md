@@ -22,7 +22,6 @@ seeding needed. Reliable demo series: `jvm.memory.used` grouped by
 - Radix tabs: role `tab`, not `button`.
 - Add-metric control: accessible name `/add metric/i` (no literal `+`).
 - Group-by comboboxes are positional (positions 0–3).
-- Command palette input: `[cmdk-input]`; run: the Run button.
 - Render-as / overlay options live behind the gear popover.
 
 ## Seeding alert-rule UI state via REPL
