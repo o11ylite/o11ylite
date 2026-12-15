@@ -20,6 +20,7 @@
 (def update-notebook! store/update-notebook!)
 (def update-notebook-with-cells! store/update-notebook-with-cells!)
 (def delete-notebook! store/delete-notebook!)
+(def notebook-exists? store/notebook-exists?)
 (def get-notebook-by-id store/get-notebook-by-id)
 (def list-notebooks store/list-notebooks)
 (def touch-notebook! store/touch-notebook!)

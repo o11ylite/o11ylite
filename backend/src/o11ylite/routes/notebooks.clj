@@ -102,17 +102,22 @@
       (if-let [validation-error (notebook-schema/validate-notebook params)]
         (-> (rr/redirect (str (-notebook-url id) "/edit") :see-other)
             (assoc :flash {:errors (validation/flatten-for-inertia (:error validation-error))}))
-        (do
-          (notebook/update-notebook! sqlite id params)
-          (rr/redirect (-notebook-url id) :see-other))))))
+        (if (notebook/notebook-exists? sqlite id)
+          (do
+            (notebook/update-notebook! sqlite id params)
+            (rr/redirect (-notebook-url id) :see-other))
+          (rr/not-found "Notebook not found"))))))
 
 (defn- -make-delete-handler
   "DELETE /notebooks/:id - Delete a notebook."
   [{:keys [sqlite]}]
   (fn [request]
     (let [id (get-in request [:path-params :id])]
-      (notebook/delete-notebook! sqlite id)
-      (rr/redirect "/notebooks" :see-other))))
+      (if (notebook/notebook-exists? sqlite id)
+        (do
+          (notebook/delete-notebook! sqlite id)
+          (rr/redirect "/notebooks" :see-other))
+        (rr/not-found "Notebook not found")))))
 
 ;; ---------------------------------------------------------
 ;; Cell Handlers
@@ -122,10 +127,17 @@
   [{:keys [sqlite]}]
   (fn [request]
     (let [notebook-id (get-in request [:path-params :id])
-          params (-parse-cell-params (:body request))]
-      (if-let [validation-error (notebook-schema/validate-cell params)]
+          params (-parse-cell-params (:body request))
+          validation-error (notebook-schema/validate-cell params)]
+      (cond
+        (not (notebook/notebook-exists? sqlite notebook-id))
+        (rr/not-found "Notebook not found")
+
+        validation-error
         (-> (rr/redirect (-notebook-url notebook-id) :see-other)
             (assoc :flash {:errors (validation/flatten-for-inertia (:error validation-error))}))
+
+        :else
         (let [cell-id (str (UuidCreator/getTimeOrderedEpoch))]
           (notebook/create-cell! sqlite cell-id (assoc params :notebook_id notebook-id))
           (notebook/touch-notebook! sqlite notebook-id)
@@ -141,10 +153,11 @@
       (if-let [validation-error (notebook-schema/validate-cell params)]
         (-> (rr/redirect (-notebook-url notebook-id) :see-other)
             (assoc :flash {:errors (validation/flatten-for-inertia (:error validation-error))}))
-        (do
-          (notebook/update-cell! sqlite cell-id params)
-          (notebook/touch-notebook! sqlite notebook-id)
-          (rr/redirect (-notebook-url notebook-id) :see-other))))))
+        (if (notebook/update-cell! sqlite notebook-id cell-id params)
+          (do
+            (notebook/touch-notebook! sqlite notebook-id)
+            (rr/redirect (-notebook-url notebook-id) :see-other))
+          (rr/not-found "Cell not found"))))))
 
 (defn- -make-delete-cell-handler
   "DELETE /notebooks/:id/cells/:cell-id - Delete a cell."
@@ -152,9 +165,11 @@
   (fn [request]
     (let [notebook-id (get-in request [:path-params :id])
           cell-id (get-in request [:path-params :cell-id])]
-      (notebook/delete-cell! sqlite cell-id)
-      (notebook/touch-notebook! sqlite notebook-id)
-      (rr/redirect (-notebook-url notebook-id) :see-other))))
+      (if (notebook/delete-cell! sqlite notebook-id cell-id)
+        (do
+          (notebook/touch-notebook! sqlite notebook-id)
+          (rr/redirect (-notebook-url notebook-id) :see-other))
+        (rr/not-found "Cell not found")))))
 
 (defn- -make-move-cell-handler
   "POST /notebooks/:id/cells/:cell-id/move - Move a cell up or down."
@@ -162,11 +177,15 @@
   (fn [request]
     (let [notebook-id (get-in request [:path-params :id])
           cell-id (get-in request [:path-params :cell-id])
-          direction (keyword (get-in request [:body :direction]))]
-      (when (#{:up :down} direction)
-        (notebook/move-cell! sqlite cell-id direction)
-        (notebook/touch-notebook! sqlite notebook-id))
-      (rr/redirect (-notebook-url notebook-id) :see-other))))
+          direction (keyword (get-in request [:body :direction]))
+          moved? (if (#{:up :down} direction)
+                   (notebook/move-cell! sqlite notebook-id cell-id direction)
+                   (notebook/notebook-exists? sqlite notebook-id))]
+      (if moved?
+        (do
+          (notebook/touch-notebook! sqlite notebook-id)
+          (rr/redirect (-notebook-url notebook-id) :see-other))
+        (rr/not-found "Cell not found")))))
 
 ;; ---------------------------------------------------------
 ;; Routes
