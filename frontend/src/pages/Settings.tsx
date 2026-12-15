@@ -86,7 +86,7 @@ function AppSettingRow({
 
   return (
     <TableRow>
-      <TableCell>
+      <TableCell className="whitespace-normal">
         <div className="font-medium">{setting.key}</div>
         <p className="text-xs text-muted-foreground mt-0.5">
           {setting.description}
@@ -194,7 +194,7 @@ export default function Settings() {
               <TableBody>
                 {core_settings.map((setting) => (
                   <TableRow key={setting.key}>
-                    <TableCell>
+                    <TableCell className="whitespace-normal">
                       <div className="font-medium">{setting.key}</div>
                       <p className="text-xs text-muted-foreground mt-0.5">
                         {setting.description}
