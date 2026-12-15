@@ -11,6 +11,7 @@
     [o11ylite.util.telemetry :as telemetry]
     [steffan-westcott.clj-otel.api.trace.span :as span])
   (:import
+    [io.grpc Status]
     [io.grpc.stub StreamObserver]
     [io.opentelemetry.proto.collector.trace.v1
      TraceServiceGrpc$TraceServiceImplBase
@@ -29,8 +30,9 @@
     (span/add-span-data!
       {:attributes {:o11ylite.otlp_receiver.span_count span-count
                     :o11ylite.otlp_receiver.span_event_count span-event-count}})
-    (when (seq events)
-      (events.ingest/ingest-events! duckdb blocked-fields batcher id-generator events))
+    (when (and (seq events)
+               (not (:success (events.ingest/ingest-events! duckdb blocked-fields batcher id-generator events))))
+      (throw (.asRuntimeException (.withDescription Status/UNAVAILABLE "Failed to persist trace events"))))
     {:rejected-span-count 0}))
 
 ;; ---------------------------------------------------------
@@ -53,6 +55,8 @@
               response (trace-events/trace-response->proto (or response-map {}))]
           (.onNext response-observer response)
           (.onCompleted response-observer))
+        (catch io.grpc.StatusRuntimeException e
+          (.onError response-observer e))
         (catch Exception e
           (telemetry/report-error! ::trace-export-error e)
           (.onError response-observer e))))))

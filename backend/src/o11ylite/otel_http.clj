@@ -28,6 +28,7 @@
     [o11ylite.otel-grpc.trace-events :as trace-events]
     [o11ylite.otel-grpc.log-events :as log-events]
     [o11ylite.otel-grpc.metric-proto :as metric-proto]
+    [o11ylite.util.json :as json]
     [o11ylite.util.telemetry :as telemetry]
     [steffan-westcott.clj-otel.api.trace.span :as span])
   (:import
@@ -182,7 +183,7 @@
   [status message]
   {:status status
    :headers {"Content-Type" content-type-json}
-   :body (str "{\"error\":\"" message "\"}")})
+   :body (json/write-str {:error message})})
 
 ;; ---------------------------------------------------------
 ;; Handlers
@@ -191,53 +192,83 @@
   "Handle POST /v1/traces requests.
    Parses OTLP trace data and ingests into storage."
   [{:keys [duckdb blocked-fields event-batcher id-generator]} request]
-  (try
-    (let [proto-request (-parse-trace-request request)
-          events (trace-events/trace-request->events proto-request)
-          span-count (count (filter #(= :span (:meta.signal_type %)) events))
-          span-event-count (count (filter #(= :span_event (:meta.signal_type %)) events))]
-      (span/add-span-data!
-        {:attributes {:o11ylite.otlp_receiver.span_count span-count
-                      :o11ylite.otlp_receiver.span_event_count span-event-count}})
-      (when (seq events)
-        (events.ingest/ingest-events! duckdb blocked-fields event-batcher id-generator events))
-      (-trace-response request {:rejected-span-count 0}))
-    (catch Exception e
-      (telemetry/report-error! ::http-trace-error e)
-      (-error-response 400 (.getMessage e)))))
+  (let [parsed (try
+                 {:ok (-parse-trace-request request)}
+                 (catch Exception e
+                   (telemetry/report-error! ::http-trace-error e)
+                   {:error e}))]
+    (if-let [e (:error parsed)]
+      (-error-response 400 (or (.getMessage e) "Invalid trace request"))
+      (try
+        (let [events (trace-events/trace-request->events (:ok parsed))
+              span-count (count (filter #(= :span (:meta.signal_type %)) events))
+              span-event-count (count (filter #(= :span_event (:meta.signal_type %)) events))
+              persisted? (if (seq events)
+                           (:success (events.ingest/ingest-events!
+                                       duckdb blocked-fields event-batcher id-generator events))
+                           true)]
+          (span/add-span-data!
+            {:attributes {:o11ylite.otlp_receiver.span_count span-count
+                          :o11ylite.otlp_receiver.span_event_count span-event-count}})
+          (if persisted?
+            (-trace-response request {:rejected-span-count 0})
+            (-error-response 503 "Failed to persist trace events")))
+        (catch Exception e
+          (telemetry/report-error! ::http-trace-error e)
+          (-error-response 500 (or (.getMessage e) "Failed to process trace request")))))))
 
 (defn log-handler
   "Handle POST /v1/logs requests.
    Parses OTLP log data and ingests into storage."
   [{:keys [duckdb blocked-fields event-batcher id-generator]} request]
-  (try
-    (let [proto-request (-parse-log-request request)
-          events (log-events/log-request->events proto-request)
-          log-count (count events)]
-      (span/add-span-data! {:attributes {:o11ylite.otlp_receiver.log_count log-count}})
-      (when (seq events)
-        (events.ingest/ingest-events! duckdb blocked-fields event-batcher id-generator events))
-      (-log-response request {:rejected-log-count 0}))
-    (catch Exception e
-      (telemetry/report-error! ::http-log-error e)
-      (-error-response 400 (.getMessage e)))))
+  (let [parsed (try
+                 {:ok (-parse-log-request request)}
+                 (catch Exception e
+                   (telemetry/report-error! ::http-log-error e)
+                   {:error e}))]
+    (if-let [e (:error parsed)]
+      (-error-response 400 (or (.getMessage e) "Invalid log request"))
+      (try
+        (let [events (log-events/log-request->events (:ok parsed))
+              log-count (count events)
+              persisted? (if (seq events)
+                           (:success (events.ingest/ingest-events!
+                                       duckdb blocked-fields event-batcher id-generator events))
+                           true)]
+          (span/add-span-data! {:attributes {:o11ylite.otlp_receiver.log_count log-count}})
+          (if persisted?
+            (-log-response request {:rejected-log-count 0})
+            (-error-response 503 "Failed to persist log events")))
+        (catch Exception e
+          (telemetry/report-error! ::http-log-error e)
+          (-error-response 500 (or (.getMessage e) "Failed to process log request")))))))
 
 (defn metric-handler
   "Handle POST /v1/metrics requests.
    Parses OTLP metric data and ingests into storage."
   [{:keys [metric-batcher blocked-fields metric-normalizer sqlite]} request]
-  (try
-    (let [proto-request (-parse-metric-request request)
-          {:keys [data-points metrics-metadata]} (metric-proto/parse-metrics-request proto-request)]
-      (span/add-span-data! {:attributes {:o11ylite.otlp_receiver.data_point_count (count data-points)}})
-      (if (or (seq data-points) (seq metrics-metadata))
-        (let [{:keys [rejected-count error-message]} (metrics.ingest/ingest-metrics! metric-batcher blocked-fields sqlite metric-normalizer data-points metrics-metadata)]
-          (-metric-response request {:rejected-data-point-count (or rejected-count 0)
-                                     :error-message (or error-message "")}))
-        (-metric-response request {})))
-    (catch Exception e
-      (telemetry/report-error! ::http-metric-error e)
-      (-error-response 400 (.getMessage e)))))
+  (let [parsed (try
+                 {:ok (-parse-metric-request request)}
+                 (catch Exception e
+                   (telemetry/report-error! ::http-metric-error e)
+                   {:error e}))]
+    (if-let [e (:error parsed)]
+      (-error-response 400 (or (.getMessage e) "Invalid metric request"))
+      (try
+        (let [{:keys [data-points metrics-metadata]}
+              (metric-proto/parse-metrics-request (:ok parsed))]
+          (span/add-span-data! {:attributes {:o11ylite.otlp_receiver.data_point_count (count data-points)}})
+          (if (or (seq data-points) (seq metrics-metadata))
+            (let [{:keys [success rejected-count error-message]}
+                  (metrics.ingest/ingest-metrics! metric-batcher blocked-fields sqlite metric-normalizer data-points metrics-metadata)]
+              (if success
+                (-metric-response request {:rejected-data-point-count (or rejected-count 0)
+                                           :error-message (or error-message "")})
+                (-error-response 503 "Failed to persist metric data points")))
+            (-metric-response request {})))
+        (catch Exception e
+          (telemetry/report-error! ::http-metric-error e)
+          (-error-response 500 (or (.getMessage e) "Failed to process metric request")))))))
 
 ;; ---------------------------------------------------------
 ;; Routes
