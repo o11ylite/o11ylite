@@ -143,13 +143,19 @@
     (is (valid? {:time_range {:start 1702000000000 :end 1702003600000}
                  :metrics [{:id "A" :name "http.requests" :agg "rate"}]}))
     (is (valid? {:time_range {:start 1702000000000 :end 1702003600000}
-                 :metrics [{:id "A" :name "http.duration" :agg "count"}]})))
+                 :metrics [{:id "A" :name "http.duration" :agg "count"}]}))
+    (is (valid? {:time_range {:start 1702000000000 :end 1702003600000}
+                 :metrics [{:id "A" :name "http.duration" :agg "p50"}]}))
+    (is (valid? {:time_range {:start 1702000000000 :end 1702003600000}
+                 :metrics [{:id "A" :name "http.duration" :agg "p90"}]}))
+    (is (valid? {:time_range {:start 1702000000000 :end 1702003600000}
+                 :metrics [{:id "A" :name "http.duration" :agg "p99"}]})))
 
   (testing "invalid aggregation"
     (is (invalid? {:time_range {:start 1702000000000 :end 1702003600000}
                    :metrics [{:id "A" :name "cpu.utilization" :agg "median"}]}))
     (is (invalid? {:time_range {:start 1702000000000 :end 1702003600000}
-                   :metrics [{:id "A" :name "cpu.utilization" :agg "p99"}]}))))
+                   :metrics [{:id "A" :name "cpu.utilization" :agg "p95"}]}))))
 
 ;; ---------------------------------------------------------
 ;; Filter Validation

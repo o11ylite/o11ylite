@@ -15,9 +15,7 @@
 ;;   - Shared group-by across metrics
 ;;   - Auto or manual time bucketing
 ;;   - Optional formulas computed over the resulting series (A / B * 100)
-;;
-;; Deferred:
-;;   - Histogram percentiles (p50, p99)
+;;   - Histogram quantiles (p50/p90/p99) and histogram rate
 ;; ---------------------------------------------------------
 
 (ns o11ylite.store.metrics.query
@@ -25,10 +23,13 @@
     [honey.sql :as sql]
     [next.jdbc :as jdbc]
     [o11ylite.store.metrics.formula :as formula]
+    [o11ylite.store.metrics.histogram :as histogram]
     [o11ylite.store.metrics.metadata :as metadata]
     [o11ylite.store.metrics.query-schema :as query-schema]
     [o11ylite.store.metrics.query-validation :as query-validation]
-    [o11ylite.store.query-util :as query-util]))
+    [o11ylite.store.query-util :as query-util])
+  (:import
+    [org.duckdb DuckDBArray]))
 
 ;; ---------------------------------------------------------
 ;; Validation
@@ -45,32 +46,54 @@
 ;; ---------------------------------------------------------
 ;; Query Building
 
+(def ^:private percentile-quantiles
+  "Histogram quantile aggregations and their quantile values.
+   Names align with the events query aggregation functions."
+  {"p50" 0.50
+   "p90" 0.90
+   "p99" 0.99})
+
+(defn- -quantile-agg?
+  [agg]
+  (contains? percentile-quantiles agg))
+
+(defn- -bucket-seconds
+  "Bucket duration in seconds, clamped to a minimum of 1 second.
+   Fractional-second buckets use their actual width (e.g. 1500 ms -> 1.5s);
+   sub-second buckets use the 1-second floor."
+  [bucket-ms]
+  (max 1.0 (/ bucket-ms 1000.0)))
+
+(def ^:private histogram-rate-unit
+  "Histogram rate series are observations per second, independent of the
+   histogram's measurement unit (e.g. latency in ms or body size in By)."
+  "1/s")
+
 (defn- -build-histogram-agg-expr
-  "Build aggregation expression for histogram metrics.
+  "Build SQL aggregation expression for non-quantile histogram aggregations.
    Histograms store distribution data in hist.* columns:
      - hist.count: total observation count
      - hist.sum: sum of all observed values
      - hist.min: minimum observed value
      - hist.max: maximum observed value
-   
-   TODO: Histogram percentiles (p50, p90, p99)
-   Requires fetching bucket boundaries from metadata (hist_boundaries in SQLite)
-   and implementing linear interpolation within buckets, or using DuckDB's
-   approx_quantile on an expanded representation."
-  [agg]
+
+   rate is observation count per second. Quantiles are computed from
+   hist.counts in Clojure instead of SQL aggregation."
+  [agg bucket-ms]
   (case agg
     "count" [:sum [:raw "\"hist.count\""]]
     "sum"   [:sum [:raw "\"hist.sum\""]]
     "avg"   [:/ [:sum [:raw "\"hist.sum\""]] [:sum [:raw "\"hist.count\""]]]
     "min"   [:min [:raw "\"hist.min\""]]
-    "max"   [:max [:raw "\"hist.max\""]]))
+    "max"   [:max [:raw "\"hist.max\""]]
+    "rate"  [:/ [:sum [:raw "\"hist.count\""]] (-bucket-seconds bucket-ms)]))
 
 (defn- -build-gauge-sum-agg-expr
   "Build aggregation expression for gauge/sum metrics.
    Aggregates on the `value` column.
    Rate is sum divided by bucket seconds."
   [agg bucket-ms]
-  (let [bucket-seconds (quot bucket-ms 1000)]
+  (let [bucket-seconds (-bucket-seconds bucket-ms)]
     (case agg
       "sum" [:sum :value]
       "avg" [:avg :value]
@@ -85,7 +108,7 @@
    Dispatches to histogram-specific or gauge/sum logic."
   [metric-type agg bucket-ms]
   (if (= metric-type :histogram)
-    (-build-histogram-agg-expr agg)
+    (-build-histogram-agg-expr agg bucket-ms)
     (-build-gauge-sum-agg-expr agg bucket-ms)))
 
 (defn- -merge-filters
@@ -100,6 +123,26 @@
     metric-filter metric-filter
     :else nil))
 
+(defn- -apply-quantile-having
+  "Apply a metric-scoped HAVING clause to quantile rows in Clojure.
+   SQL HAVING cannot reference the interpolated value computed after the
+   query, so quantile filtering happens once per bucket here."
+  [rows metric-id having]
+  (if (and having (= metric-id (:ref having)))
+    (let [{:keys [op value]} having]
+      (filterv (fn [row]
+                 (let [actual (:value row)]
+                   (case op
+                     ">" (> actual value)
+                     "<" (< actual value)
+                     ">=" (>= actual value)
+                     "<=" (<= actual value)
+                     "=" (== actual value)
+                     "!=" (not (== actual value))
+                     false)))
+               rows))
+    rows))
+
 (defn- -build-metric-query
   "Build HoneySQL query for a single metric.
    Returns a query that produces time-bucketed, aggregated results.
@@ -113,11 +156,11 @@
   [{:keys [time_range filter group_by having]} metric metric-type bucket-ms single-bucket?]
   (let [{metric-name :name metric-id :id agg :agg metric-filter :filter} metric
         merged-filter (-merge-filters filter metric-filter)
+        quantile? (-quantile-agg? agg)
         ;; Apply HAVING only if it references this metric's ID
-        metric-having (when (and having (= metric-id (:ref having)))
+        metric-having (when (and having (= metric-id (:ref having)) (not quantile?))
                         having)
-        bucket-interval (query-util/bucket-ms->interval bucket-ms)
-        time-bucket-expr [:time_bucket bucket-interval :timestamp]
+        time-bucket-expr (query-util/time-bucket-expr bucket-ms :timestamp)
         bucket-epoch-expr [:epoch_ms time-bucket-expr]
         ;; In single-bucket mode, replace time_bucket(...) with the aligned
         ;; window start so callers see a uniform shape: one column named
@@ -127,7 +170,9 @@
                             (query-util/align-to-bucket (:start time_range) bucket-ms)
                             bucket-epoch-expr)
         bucket-expr [bucket-value-expr :bucket]
-        agg-expr [(-build-agg-expr metric-type agg bucket-ms) :value]
+        agg-expr (if quantile?
+                   [[:raw "list(\"hist.counts\")"] :hist_counts]
+                   [(-build-agg-expr metric-type agg bucket-ms) :value])
         group-by-fields (or group_by [])
         group-cols (map query-util/field->col group-by-fields)
         group-select (map (fn [field col] [col (keyword field)]) group-by-fields group-cols)
@@ -146,6 +191,40 @@
       metric-having (assoc :having [(keyword (:op metric-having))
                                     :value
                                     (:value metric-having)]))))
+
+(defn- -duckdb-array->clj
+  "Recursively convert DuckDB array values to Clojure vectors."
+  [value]
+  (cond
+    (instance? DuckDBArray value)
+    (mapv -duckdb-array->clj (.getArray ^DuckDBArray value))
+
+    (sequential? value)
+    (mapv -duckdb-array->clj value)
+
+    :else
+    value))
+
+(defn- -quantile-rows
+  "Compute histogram quantile values for rows grouped by bucket and labels.
+   Each row carries list(hist.counts) in :hist_counts; merge bucket counts
+   across all rows in the bucket/group before interpolating. Rows with no
+   valid observations or missing boundaries are omitted (gap semantics)."
+  [rows metric-meta agg]
+  (let [boundaries (:hist_boundaries metric-meta)
+        q (get percentile-quantiles agg)]
+    (if (and q (seq boundaries))
+      (keep (fn [row]
+              (let [counts-seq (some-> (:hist_counts row) -duckdb-array->clj)
+                    merged (histogram/merge-bucket-counts boundaries counts-seq)
+                    value (when merged
+                            (histogram/quantile boundaries merged q))]
+                (when (some? value)
+                  (-> row
+                      (dissoc :hist_counts)
+                      (assoc :value value)))))
+            rows)
+      [])))
 
 (defn- -format-series-name
   "Format series name as agg(metric), e.g., avg(cpu.utilization).
@@ -196,12 +275,20 @@
         ;; Lookup metric metadata; default to :gauge for unknown metrics (graceful degradation)
         metric-meta (metadata/get-metric sqlite name)
         metric-type (or (:metric_type metric-meta) :gauge)
-        metric-unit (:unit metric-meta)
+        metric-unit (if (and (= metric-type :histogram) (= agg "rate"))
+                      histogram-rate-unit
+                      (:unit metric-meta))
+        quantile? (-quantile-agg? agg)
+        having (:having query)
         hsql-query (-build-metric-query query metric metric-type bucket-ms single-bucket?)
         [sql-str & params] (sql/format hsql-query {:dialect :ansi})
         group-by-fields (or (:group_by query) [])]
     (try
-      (let [rows (jdbc/execute! duckdb (into [sql-str] params))]
+      (let [rows (jdbc/execute! duckdb (into [sql-str] params))
+            rows (if quantile?
+                   (-> (-quantile-rows rows metric-meta agg)
+                       (-apply-quantile-having id having))
+                   rows)]
         (-rows->series rows id name agg metric-unit group-by-fields))
       (catch java.sql.SQLException e
         (if (-column-not-found? e)

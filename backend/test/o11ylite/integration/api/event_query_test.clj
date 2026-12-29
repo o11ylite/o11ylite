@@ -473,6 +473,40 @@
                (update data :series
                        (fn [s] (vec (sort-by (juxt #(get-in % [:labels :service]) :name) s))))))))))
 
+(deftest events-query-epoch-aligned-bucket-ms-test
+  (testing "700 ms buckets align returned timestamps with start_ms"
+    (let [now-ms (System/currentTimeMillis)
+          start-ms (- now-ms (mod now-ms 700))
+          end-ms (+ start-ms 1400)]
+      (h/ingest-sample-events!
+        1
+        {:service "events-700ms-service"
+         :timestamp (java.time.Instant/ofEpochMilli (+ start-ms 100))})
+      (h/ingest-sample-events!
+        1
+        {:service "events-700ms-service"
+         :timestamp (java.time.Instant/ofEpochMilli (+ start-ms 800))})
+      (let [response (h/post-json
+                       "/api/query/events"
+                       {:time_range {:start start-ms :end end-ms}
+                        :filter {:field "service"
+                                 :op "="
+                                 :value "events-700ms-service"}
+                        :aggregations [{:id "A" :field "*" :function "count"}]
+                        :visualization {:type "time_series"
+                                        :bucket_ms 700}})
+            data (get-in response [:body :data])
+            points (get-in data [:series 0 :data])]
+        (is (= 200 (h/status response)))
+        (is (= 700 (:bucket_ms data)))
+        (is (= start-ms (:start_ms data)))
+        (is (= [{:timestamp start-ms :value 1}
+                {:timestamp (+ start-ms 700) :value 1}]
+               points))
+        (is (every? #(zero? (mod (- (:timestamp %) (:start_ms data))
+                                 (:bucket_ms data)))
+                    points))))))
+
 ;; ---------------------------------------------------------
 ;; Percentile Aggregations
 
