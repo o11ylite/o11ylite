@@ -23,6 +23,7 @@
 
 (ns o11ylite.otel-http
   (:require
+    [jsonista.core :as jsonista]
     [o11ylite.store.events.ingest :as events.ingest]
     [o11ylite.store.metrics.ingest :as metrics.ingest]
     [o11ylite.otel-grpc.trace-events :as trace-events]
@@ -32,11 +33,13 @@
     [o11ylite.util.telemetry :as telemetry]
     [steffan-westcott.clj-otel.api.trace.span :as span])
   (:import
+    [com.google.protobuf Message$Builder]
     [com.google.protobuf.util JsonFormat]
     [io.opentelemetry.proto.collector.trace.v1 ExportTraceServiceRequest]
     [io.opentelemetry.proto.collector.logs.v1 ExportLogsServiceRequest]
     [io.opentelemetry.proto.collector.metrics.v1 ExportMetricsServiceRequest]
     [java.io InputStream]
+    [java.util Base64]
     [java.util.zip GZIPInputStream]))
 
 ;; ---------------------------------------------------------
@@ -79,6 +82,67 @@
 ;; ---------------------------------------------------------
 ;; Protobuf Parsing
 
+(def ^:private otlp-id-field-lengths
+  "OTLP/JSON encodes trace and span IDs as hex strings, while protobuf JSON
+   expects bytes fields as base64. Map field names to their expected hex
+   length so only real OTLP ID fields are converted before JsonFormat parses
+   them. Both camelCase and proto snake_case names are accepted by JsonFormat."
+  {"traceId" 32
+   "trace_id" 32
+   "spanId" 16
+   "span_id" 16
+   "parentSpanId" 16
+   "parent_span_id" 16})
+
+(defn- -otlp-hex-id?
+  "Check whether value is a hex-encoded OTLP ID of the expected length."
+  [value expected-length]
+  (and (string? value)
+       (= expected-length (count value))
+       (boolean (re-matches #"(?i)[0-9a-f]+" value))))
+
+(defn- -hex->base64
+  "Convert a validated hex string to base64 for protobuf JsonFormat."
+  [^String hex]
+  (let [bytes (byte-array (quot (count hex) 2))]
+    (dotimes [i (alength bytes)]
+      (aset bytes i (unchecked-byte
+                      (Integer/parseInt (subs hex (* i 2) (+ (* i 2) 2)) 16))))
+    (.encodeToString (Base64/getEncoder) bytes)))
+
+(defn- -convert-otlp-hex-ids
+  "Recursively convert OTLP/JSON hex-encoded ID fields to base64.
+   Non-ID fields and invalid/non-hex ID values are left untouched so
+   JsonFormat retains its normal parsing behavior for everything else."
+  [value]
+  (cond
+    (map? value)
+    (reduce-kv (fn [acc k v]
+                 (if-let [expected-length (get otlp-id-field-lengths k)]
+                   (assoc acc k (if (-otlp-hex-id? v expected-length)
+                                  (-hex->base64 v)
+                                  v))
+                   (assoc acc k (-convert-otlp-hex-ids v))))
+               {}
+               value)
+
+    (vector? value)
+    (mapv -convert-otlp-hex-ids value)
+
+    :else
+    value))
+
+(defn- -parse-json-request
+  "Parse OTLP/HTTP JSON into a protobuf request.
+   OTLP/JSON uses hex for traceId/spanId/parentSpanId, unlike standard
+   protobuf JSON which expects base64 bytes, so convert those fields first."
+  [body ^Message$Builder builder]
+  (let [json-str (if (string? body) body (slurp body))
+        normalized (jsonista/write-value-as-string
+                     (-convert-otlp-hex-ids (jsonista/read-value json-str)))]
+    (.merge (JsonFormat/parser) normalized builder)
+    (.build builder)))
+
 (defn- -parse-trace-request
   "Parse request body into ExportTraceServiceRequest.
    Supports both protobuf binary and JSON, with gzip decompression."
@@ -90,10 +154,7 @@
       (ExportTraceServiceRequest/parseFrom ^InputStream body)
 
       :json
-      (let [json-str (if (string? body) body (slurp body))
-            builder (ExportTraceServiceRequest/newBuilder)]
-        (.merge (JsonFormat/parser) json-str builder)
-        (.build builder)))))
+      (-parse-json-request body (ExportTraceServiceRequest/newBuilder)))))
 
 (defn- -parse-log-request
   "Parse request body into ExportLogsServiceRequest.
@@ -106,10 +167,7 @@
       (ExportLogsServiceRequest/parseFrom ^InputStream body)
 
       :json
-      (let [json-str (if (string? body) body (slurp body))
-            builder (ExportLogsServiceRequest/newBuilder)]
-        (.merge (JsonFormat/parser) json-str builder)
-        (.build builder)))))
+      (-parse-json-request body (ExportLogsServiceRequest/newBuilder)))))
 
 (defn- -parse-metric-request
   "Parse request body into ExportMetricsServiceRequest.
@@ -122,10 +180,7 @@
       (ExportMetricsServiceRequest/parseFrom ^InputStream body)
 
       :json
-      (let [json-str (if (string? body) body (slurp body))
-            builder (ExportMetricsServiceRequest/newBuilder)]
-        (.merge (JsonFormat/parser) json-str builder)
-        (.build builder)))))
+      (-parse-json-request body (ExportMetricsServiceRequest/newBuilder)))))
 
 ;; ---------------------------------------------------------
 ;; Response Building
