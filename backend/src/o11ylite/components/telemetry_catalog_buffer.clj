@@ -150,19 +150,44 @@
   []
   (System/currentTimeMillis))
 
+(defn- -msg-services
+  "Extract service names observed in a track-* message."
+  [msg]
+  (case (:signal msg)
+    :events (into #{} (keep :service) (:events msg))
+    :metrics (into #{}
+                   (keep (fn [{:keys [service name]}]
+                           (when (and service name) service)))
+                   (:data-points msg))
+    #{}))
+
+(defn- -fast-register-services!
+  "Persist newly observed services immediately so service discovery does not
+   wait for the next full catalog sweep. Called on the event-loop thread.
+   Best-effort: on SQLite error, known-services stays unchanged so a later
+   message or sweep retries."
+  [sqlite known-services services]
+  (let [new-services (into #{} (remove @known-services) services)]
+    (when (seq new-services)
+      (try
+        (services/upsert-services! sqlite (vec new-services) (-now-ms))
+        (vswap! known-services into new-services)
+        (catch Exception e
+          (telemetry/report-error! ::service-fast-register-failed e))))))
+
 ;; ---------------------------------------------------------
 ;; Sweep
 
 (defn- -sweep!
   "Flush the accumulator to SQLite and update the in-memory cache.
    Single-threaded: only called from the event loop (via ticker or the
-   explicit sweep request). `accumulator` and `cache` are volatiles owned
-   by that loop.
+   explicit sweep request). `accumulator`, `cache`, and `known-services` are
+   volatiles owned by that loop.
 
    Best-effort: on SQLite error we log, reset the accumulator, and
    continue. The cache stays in its last-good state so the next sweep
    re-attempts the deltas that just failed."
-  [sqlite accumulator cache]
+  [sqlite accumulator cache known-services]
   (let [{:keys [metrics event-fields services]} @accumulator
         now (-now-ms)]
     (try
@@ -190,6 +215,10 @@
                         (-> c
                             (update :metrics into metrics)
                             (update :event-fields -merge-event-fields-into-cache event-fields))))
+        ;; Reconcile rather than only adding: GC can delete service_metadata
+        ;; rows, and a re-ingested service must still take the fast path.
+        (vreset! known-services
+                 (into #{} (map :name) (services/get-services sqlite)))
         (vreset! accumulator (-empty-accumulator))
         (span/add-span-data!
           {:attributes {:o11ylite.catalog_buffer.service_count (count services)
@@ -229,6 +258,7 @@
         ticker-ch (:ch ticker)
         accumulator (volatile! (-empty-accumulator))
         cache (volatile! (-hydrate-cache sqlite))
+        known-services (volatile! (into #{} (map :name) (services/get-services sqlite)))
         stopped? (promise)
         stop-called? (atom false)]
     (future
@@ -244,7 +274,7 @@
             (do
               (span/with-span!
                 [::sweep {:o11ylite.catalog_buffer.sweep_trigger (if (= port sweep-ch) :manual :ticker)}]
-                (-sweep! sqlite accumulator cache))
+                (-sweep! sqlite accumulator cache known-services))
               (when (= port sweep-ch)
                 (deliver v true))
               (recur))
@@ -253,7 +283,8 @@
             (do
               (span/with-span!
                 [::accumulate {:o11ylite.catalog_buffer.signal (:signal v)}]
-                (vswap! accumulator -accumulate! v))
+                (vswap! accumulator -accumulate! v)
+                (-fast-register-services! sqlite known-services (-msg-services v)))
               (recur))))))
     {:ingest-ch ingest-ch
      :sweep-ch sweep-ch
@@ -267,7 +298,7 @@
                 (if (deref stopped? 5000 false)
                   (do
                     (-drain-channel! ingest-ch accumulator)
-                    (-sweep! sqlite accumulator cache)
+                    (-sweep! sqlite accumulator cache known-services)
                     (mulog/log ::catalog-buffer-stopped))
                   (mulog/log ::catalog-buffer-stop-timeout
                              :o11ylite.catalog_buffer.error "Event loop did not stop within timeout"))))}))

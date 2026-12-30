@@ -17,11 +17,12 @@
 ;; Handlers
 
 (defn- -list-handler
-  "List all registered services.
-   Returns [{:name :first_seen_at :updated_at} ...]."
+  "List discoverable services.
+   Returns [{:name :first_seen_at :updated_at :last_seen_at} ...], excluding
+   the OTel `unknown_service` placeholder."
   [sqlite]
   (fn [_request]
-    (response/json 200 (services/get-services sqlite))))
+    (response/json 200 (services/get-discoverable-services sqlite))))
 
 ;; ---------------------------------------------------------
 ;; Routes

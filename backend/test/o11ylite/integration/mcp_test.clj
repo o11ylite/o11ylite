@@ -87,8 +87,9 @@
 
   (testing "telemetry tools"
     (h/ingest-sample-events! 20 {:service "checkout"})
-    (h/ingest-sample-metrics! 10)
-    ;; The telemetry catalog buffer registers services on a timer; seed directly.
+    (h/ingest-sample-metrics! 10 {:service "checkout"})
+    ;; Seed directly so this assertion does not depend on the async catalog
+    ;; fast path.
     (services/upsert-services! (:db/sqlite h/*system*) ["checkout"] (System/currentTimeMillis))
     (is (= ["checkout"] (map :name (:services (mcp/tool-result "list_services" {})))))
 

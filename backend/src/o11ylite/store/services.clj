@@ -8,12 +8,19 @@
 
 (ns o11ylite.store.services
   (:require
+    [clojure.string :as str]
     [next.jdbc :as jdbc]
     [next.jdbc.result-set :as rs]
     [o11ylite.util.sql :as sql]))
 
 ;; ---------------------------------------------------------
 ;; Public API
+
+(def ^:private placeholder-service-name
+  "OTel default service name used when a resource omits service.name.
+   Resource-less metadata metrics (e.g. OBI target.info) are attributed to
+   this placeholder; it is not a real service."
+  "unknown_service")
 
 (defn get-services
   "Get all registered services.
@@ -25,6 +32,23 @@
      FROM service_metadata
      ORDER BY service"]
     {:builder-fn rs/as-unqualified-lower-maps}))
+
+(defn get-discoverable-services
+  "Get real services for UI/API discovery.
+   Same shape as get-services, excluding the OTel `unknown_service` placeholder
+   caused by resource-less metadata metrics such as OBI `target.info`, and any
+   whitespace-only service names."
+  [sqlite]
+  (->> (jdbc/execute!
+         sqlite
+         ["SELECT service AS name, first_seen_at, updated_at, last_seen_at
+           FROM service_metadata
+           WHERE service <> ?
+           ORDER BY service"
+          placeholder-service-name]
+         {:builder-fn rs/as-unqualified-lower-maps})
+       (remove #(str/blank? (:name %)))
+       vec))
 
 (defn upsert-services!
   "Insert any services not yet in service_metadata, bumping last_seen_at for

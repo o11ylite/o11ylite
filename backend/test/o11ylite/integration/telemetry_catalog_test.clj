@@ -117,7 +117,30 @@
       (is (= before after) "No new (service, metric_name) pairs expected")
       (is (>= (:last_seen_at svc-a-row-after)
               (:last_seen_at svc-a-row-before))
-          "service_metadata.last_seen_at should advance"))))
+          "service_metadata.last_seen_at should advance")))
+
+  (testing "successful sweep reconciles services removed by catalog GC"
+    (let [buf (catalog-buf)
+          svc "svc-gc-reingest"]
+      (catalog-buffer/track-data-points! buf [{:service svc :name "cpu.utilization"}])
+      (h/wait-until
+        (fn []
+          (some #(= svc (:name %)) (services/get-services (sqlite))))
+        {:label "fast registration before GC"})
+      (is (true? (catalog-buffer/sweep! buf)))
+
+      ;; Simulate GC deleting the service row; the next sweep has an empty
+      ;; accumulator but must reconcile the known-service cache.
+      (services/delete-services! (sqlite) [svc])
+      (is (true? (catalog-buffer/sweep! buf)))
+      (is (not (some #(= svc (:name %)) (services/get-services (sqlite)))))
+
+      (catalog-buffer/track-data-points! buf [{:service svc :name "cpu.utilization"}])
+      (h/wait-until
+        (fn []
+          (some #(= svc (:name %)) (services/get-services (sqlite))))
+        {:label "fast re-registration after GC"})
+      (is (some #(= svc (:name %)) (services/get-services (sqlite)))))))
 
 (deftest catalog-buffer-failed-sweep-retries-test
   (testing "observations survive a failed sweep and persist on retry"
