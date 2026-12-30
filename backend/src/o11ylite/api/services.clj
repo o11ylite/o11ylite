@@ -5,12 +5,14 @@
 ;; Provides the list of registered services for frontend pickers.
 ;;
 ;; Endpoints:
-;;   GET /api/services - List all services
+;;   GET /api/services                          - List discoverable services
+;;   GET /api/services/:service/overview        - Service overview
 ;; ---------------------------------------------------------
 
 (ns o11ylite.api.services
   (:require
     [o11ylite.store.services :as services]
+    [o11ylite.store.services.overview :as overview]
     [o11ylite.util.response :as response]))
 
 ;; ---------------------------------------------------------
@@ -24,6 +26,60 @@
   (fn [_request]
     (response/json 200 (services/get-discoverable-services sqlite))))
 
+(defn- -parse-epoch-ms
+  "Parse a non-negative epoch-millisecond query parameter."
+  [value]
+  (when (string? value)
+    (try
+      (let [parsed (Long/parseLong value)]
+        (when (>= parsed 0) parsed))
+      (catch NumberFormatException _
+        nil))))
+
+(defn- -parse-overview-params
+  "Validate overview query params. Returns {:start :end :bucket-ms} or
+   {:error message}."
+  [request]
+  (let [start (-parse-epoch-ms (get-in request [:query-params "start"]))
+        end (-parse-epoch-ms (get-in request [:query-params "end"]))
+        bucket-raw (get-in request [:query-params "bucket_ms"])
+        bucket-ms (when bucket-raw (-parse-epoch-ms bucket-raw))]
+    (cond
+      (nil? start)
+      {:error "start must be a non-negative epoch millisecond integer"}
+
+      (nil? end)
+      {:error "end must be a non-negative epoch millisecond integer"}
+
+      (<= end start)
+      {:error "end must be greater than start"}
+
+      (and bucket-raw (or (nil? bucket-ms) (zero? bucket-ms)))
+      {:error "bucket_ms must be a positive integer"}
+
+      :else
+      {:start start :end end :bucket-ms bucket-ms})))
+
+(defn- -overview-handler
+  "Get service overview for a service and time range.
+   Returns 404 when the service is unknown."
+  [duckdb sqlite]
+  (fn [request]
+    (let [service (get-in request [:path-params :service])
+          params (-parse-overview-params request)]
+      (if-let [error (:error params)]
+        (response/json 400 {:error error})
+        (let [result (overview/overview duckdb
+                                        sqlite
+                                        service
+                                        (:start params)
+                                        (:end params)
+                                        (:bucket-ms params))]
+          (if result
+            (response/json 200 result)
+            (response/json 404 {:error "service_not_found"
+                                :service service})))))))
+
 ;; ---------------------------------------------------------
 ;; Routes
 
@@ -31,10 +87,11 @@
   "Services API routes.
 
    Arguments:
-     opts - Map with :sqlite component"
-  [{:keys [sqlite]}]
+     opts - Map with :sqlite and :duckdb components"
+  [{:keys [sqlite duckdb]}]
   [["/services"
-    ["" {:get {:handler (-list-handler sqlite)}}]]])
+    ["" {:get {:handler (-list-handler sqlite)}}]
+    ["/:service/overview" {:get {:handler (-overview-handler duckdb sqlite)}}]]])
 
 ;; ---------------------------------------------------------
 ;; Rich Comment
