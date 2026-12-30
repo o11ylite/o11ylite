@@ -130,6 +130,13 @@ describe("AppSidebar — System submenu persistence", () => {
       "data-active"
     )
   })
+
+  it("links to the Services page", () => {
+    renderSidebar()
+    expect(document.querySelector('a[href="/services"]')).toHaveTextContent(
+      "Services"
+    )
+  })
 })
 
 // Silence "act(...) warnings" from the collapsible animation that

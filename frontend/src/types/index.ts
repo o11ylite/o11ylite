@@ -7,6 +7,81 @@ export interface Service {
   name: string
   first_seen_at: number
   updated_at: number
+  last_seen_at?: number | null
+}
+
+export type ServiceCoverageStatus =
+  | "ok"
+  | "no_data"
+  | "missing_server_metric"
+  | "stale"
+
+export type ServiceAttrCoverage = "complete" | "partial" | "missing"
+
+export interface ServiceOverviewCoverage {
+  status: ServiceCoverageStatus
+  server_metric: boolean
+  traces: boolean
+  logs: boolean
+  route_attrs: ServiceAttrCoverage | null
+  status_codes: ServiceAttrCoverage | null
+  last_activity_at: number | null
+  issues: string[]
+}
+
+export interface ServiceOverviewSummary {
+  requests: number | null
+  request_rate: number | null
+  error_5xx_count: number | null
+  error_5xx_ratio: number | null
+  latency_p50: number | null
+  latency_p90: number | null
+  latency_p99: number | null
+  latency_unit: string | null
+}
+
+export interface ServiceOverviewPoint {
+  timestamp: number
+  requests: number
+  request_rate: number
+  error_5xx_count: number | null
+  error_5xx_ratio: number | null
+  latency_p50: number | null
+  latency_p90: number | null
+  latency_p99: number | null
+}
+
+export interface ServiceOverviewEndpoint {
+  method: string | null
+  route: string | null
+  requests: number
+  request_rate: number
+  error_5xx_count: number | null
+  error_5xx_ratio: number | null
+  latency_p50: number | null
+  latency_p90: number | null
+  latency_p99: number | null
+}
+
+export interface ServiceOverview {
+  service: string
+  window: {
+    start_ms: number
+    end_ms: number
+    bucket_ms: number
+  }
+  metric: {
+    name: string
+    unit: string | null
+  }
+  coverage: ServiceOverviewCoverage
+  summary: ServiceOverviewSummary
+  series: ServiceOverviewPoint[]
+  endpoints: ServiceOverviewEndpoint[]
+  latest_trace: {
+    trace_id: string
+    timestamp: number
+  } | null
 }
 
 // ============================================================================
