@@ -193,6 +193,19 @@
       (is (= 12.0 (-> (get by-id "F1") first :data first :value)))
       (is (= 5.0  (-> (get by-id "F2") first :data first :value))))))
 
+(deftest having-predicate-test
+  (testing "builds numeric comparison predicates for all having operators"
+    (doseq [[op threshold passing failing]
+            [[">"  10 11 10]
+             ["<"  10 9 10]
+             [">=" 10 10 9]
+             ["<=" 10 10 11]
+             ["="  10 10 11]
+             ["!=" 10 11 10]]]
+      (let [pred (formula/having-predicate {:op op :value threshold})]
+        (is (true? (pred passing)) (str "operator " op))
+        (is (false? (pred failing)) (str "operator " op))))))
+
 (deftest apply-having-to-formula-test
   (testing "drops per-bucket points failing predicate, keeps source series untouched"
     (let [series [(-ts "A"  {} [[1000 10.0] [2000 20.0]])

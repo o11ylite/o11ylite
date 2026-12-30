@@ -7,7 +7,8 @@
 (ns o11ylite.store.metrics.histogram-test
   (:require
     [clojure.test :refer [deftest is testing]]
-    [o11ylite.store.metrics.histogram :as histogram]))
+    [o11ylite.store.metrics.histogram :as histogram]
+    [o11ylite.store.metrics.histogram-query :as histogram-query]))
 
 ;; ---------------------------------------------------------
 ;; Merge Bucket Counts
@@ -58,3 +59,30 @@
     (is (nil? (histogram/quantile [10 20] [1 2] 0.5)))
     (is (nil? (histogram/quantile [10 20] [1 1 1] 1.5)))
     (is (nil? (histogram/quantile [10 20] [1 1 1] -0.1)))))
+
+;; ---------------------------------------------------------
+;; Query Rows -> Quantiles
+
+(deftest rows->quantiles-test
+  (testing "computes quantiles from merged counts and drops hist_counts"
+    (is (= [{:bucket 1000 :value 17.5}]
+           (vec (histogram-query/rows->quantiles
+                  [{:bucket 1000 :hist_counts [[4 0 0 0]
+                                               [0 8 4 4]]}]
+                  {:hist_boundaries [10 20 30]}
+                  "p50")))))
+
+  (testing "omits rows with zero observations or missing boundaries"
+    (is (empty? (histogram-query/rows->quantiles
+                  [{:bucket 1000 :hist_counts [[0 0 0 0]]}]
+                  {:hist_boundaries [10 20 30]}
+                  "p50")))
+    (is (empty? (histogram-query/rows->quantiles
+                  [{:bucket 1000 :hist_counts [[1 2 3 4]]}]
+                  {}
+                  "p50"))))
+
+  (testing "percentile-agg? recognizes supported names"
+    (is (histogram-query/percentile-agg? "p50"))
+    (is (histogram-query/percentile-agg? "p99"))
+    (is (not (histogram-query/percentile-agg? "avg")))))

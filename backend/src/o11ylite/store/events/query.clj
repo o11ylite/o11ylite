@@ -11,8 +11,6 @@
 
 (ns o11ylite.store.events.query
   (:require
-    [honey.sql :as sql]
-    [next.jdbc :as jdbc]
     [o11ylite.store.events.query-cursor :as query-cursor]
     [o11ylite.store.events.query-schema :as query-schema]
     [o11ylite.store.events.query-validation :as query-validation]
@@ -38,11 +36,6 @@
 ;; Column Name Handling (delegated to query-util)
 
 (def ^:private -field->col query-util/field->col)
-
-;; ---------------------------------------------------------
-;; Filter Building (delegated to query-util)
-
-(def ^:private -build-filter-clause query-util/build-filter-clause)
 
 ;; ---------------------------------------------------------
 ;; Aggregation Building
@@ -84,23 +77,14 @@
            [:>= :timestamp (-epoch-ms->timestamp (:start time_range))]
            [:< :timestamp (-epoch-ms->timestamp (:end time_range))]]})
 
-(defn- -add-filter
-  "Add filter clause to query if present."
-  [hsql-query filter-expr]
-  (if filter-expr
-    (update hsql-query :where conj (-build-filter-clause filter-expr))
-    hsql-query))
-
 (defn- -add-aggregations
   "Add aggregations and group-by to query if present."
   [hsql-query {:keys [aggregations group_by]}]
   (if (seq aggregations)
-    (let [agg-exprs (map -build-aggregation-expr aggregations)
-          group-cols (map -field->col group_by)
-          group-select (map (fn [field col] [col (keyword field)]) group_by group-cols)
-          select-clause (concat group-select agg-exprs)]
-      (cond-> (assoc hsql-query :select (vec select-clause))
-        (seq group-cols) (assoc :group-by (vec group-cols))))
+    (-> hsql-query
+        (assoc :select [])
+        (query-util/add-labels group_by)
+        (query-util/add-values (map -build-aggregation-expr aggregations)))
     hsql-query))
 
 (def ^:private default-limit
@@ -252,13 +236,12 @@
         ;; Fetch one extra row to detect if there are more results
         fetch-limit (inc limit)
         hsql-query (-> (-build-base-query query)
-                       (-add-filter (:filter query))
+                       (query-util/add-filter (:filter query))
                        (-add-cursor-filter cursor sort-order sort-field)
                        (-add-aggregations query)
                        (-add-having query)
                        (-add-order-and-limit (assoc query :limit fetch-limit)))
-        [sql-str & params] (sql/format hsql-query {:dialect :ansi})
-        all-rows (jdbc/execute! duckdb (into [sql-str] params))
+        all-rows (query-util/run-query duckdb hsql-query)
         has-more? (> (count all-rows) limit)
         rows (if has-more? (take limit all-rows) all-rows)
         columns (when (seq aggregations)
@@ -282,36 +265,24 @@
    Auto-injects time bucketing; user's group_by fields become series labels.
    Supports HAVING for post-aggregation filtering (used by alert rules)."
   [{:keys [time_range filter aggregations group_by having bucket-ms]}]
-  (let [;; Time bucket expression wrapped with epoch_ms to get correct UTC milliseconds
-        ;; (avoids JDBC timezone conversion issues when reading TIMESTAMP values)
-        time-bucket-expr (query-util/time-bucket-expr bucket-ms :timestamp)
-        bucket-expr [[:epoch_ms time-bucket-expr] :bucket]
-        ;; Build aggregation expressions
-        agg-exprs (map -build-aggregation-expr aggregations)
-        ;; Group by columns (series labels)
-        group-cols (map -field->col group_by)
-        group-select (map (fn [field col] [col (keyword field)]) group_by group-cols)
-        ;; Select: bucket, group_by fields, aggregations
-        select-clause (into [bucket-expr] (concat group-select agg-exprs))
-        ;; Group by: bucket + user's group_by fields
-        group-by-clause (into [:bucket] group-cols)]
-    (-> {:select (vec select-clause)
-         :from [:events]
-         :where [:and
-                 [:>= :timestamp (-epoch-ms->timestamp (:start time_range))]
-                 [:< :timestamp (-epoch-ms->timestamp (:end time_range))]]
-         :group-by group-by-clause
-         :order-by [[:bucket :asc]]}
-        (-add-filter filter)
-        (-add-having {:having having :aggregations aggregations}))))
+  (-> {:select []
+       :from [:events]
+       :where [:and
+               [:>= :timestamp (-epoch-ms->timestamp (:start time_range))]
+               [:< :timestamp (-epoch-ms->timestamp (:end time_range))]]
+       :order-by [[:bucket :asc]]}
+      (query-util/add-filter filter)
+      (query-util/add-bucket (query-util/time-bucket-select bucket-ms :timestamp))
+      (query-util/add-labels group_by)
+      (query-util/add-values (map -build-aggregation-expr aggregations))
+      (-add-having {:having having :aggregations aggregations})))
 
 (defn- -rows->series
   "Transform query result rows into series format.
    Creates one series per (labels, aggregation) combination.
    Each series has :labels, :name, and :data with {:timestamp, :value} points."
   [rows group-by-fields agg-aliases]
-  (let [label-keys (map keyword group-by-fields)
-        grouped (group-by #(select-keys % label-keys) rows)]
+  (let [grouped (query-util/group-rows-by-labels rows group-by-fields)]
     (for [[labels rows-for-series] grouped
           agg-alias agg-aliases]
       {:labels labels
@@ -330,8 +301,7 @@
         start-ms (query-util/align-to-bucket (:start time_range) bucket-ms)
         end-ms (query-util/align-to-bucket (:end time_range) bucket-ms)
         hsql-query (-build-time-series-query (assoc query :bucket-ms bucket-ms))
-        [sql-str & params] (sql/format hsql-query {:dialect :ansi})
-        rows (jdbc/execute! duckdb (into [sql-str] params))
+        rows (query-util/run-query duckdb hsql-query)
         agg-aliases (map (fn [{:keys [field function]}]
                            (keyword (-format-agg-alias function field)))
                          aggregations)
@@ -395,8 +365,7 @@
    Returns spans optimized for waterfall rendering with sub-ms timestamp precision."
   [duckdb query]
   (let [hsql-query (-build-trace-query query)
-        [sql-str & params] (sql/format hsql-query {:dialect :ansi})
-        rows (jdbc/execute! duckdb (into [sql-str] params))]
+        rows (query-util/run-query duckdb hsql-query)]
     {:spans (vec rows)
      :total_count (count rows)}))
 
@@ -438,11 +407,11 @@
   ;; => ["WHERE \"timestamp\" >= EPOCH_MS(?)" 1702000000000]
 
   ;; Build filter clause
-  (-build-filter-clause {:field "service" :op "=" :value "api"})
+  (query-util/build-filter-clause {:field "service" :op "=" :value "api"})
   ;; => [:= :service "api"]
 
-  (-build-filter-clause {:and [{:field "service" :op "=" :value "api"}
-                               {:field "status" :op ">" :value 400}]})
+  (query-util/build-filter-clause {:and [{:field "service" :op "=" :value "api"}
+                                         {:field "status" :op ">" :value 400}]})
   ;; => [:and [:= :service "api"] [:> :status 400]]
 
   ;; Full integration test
