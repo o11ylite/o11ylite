@@ -71,6 +71,101 @@
                                :body trace-json})]
       (is (= 200 (:status response))))))
 
+(deftest otlp-http-json-id-decoding-test
+  (let [trace-id "d6d6e7119f41c06b8f956d3d72c50032"
+        span-id "9c5505a88ad65d75"
+        parent-span-id "6162586c5cc858ca"
+        time-range {:start 1798532600000 :end 1798532700000}]
+
+    (testing "JSON trace IDs and other bytes fields decode correctly"
+      (let [service-name "http-json-trace-id-test"
+            trace-json (h/->json
+                         {:resourceSpans
+                          [{:resource {:attributes [{:key "service.name"
+                                                     :value {:stringValue service-name}}]}
+                            :scopeSpans
+                            [{:scope {:name "test-scope"}
+                              :spans [{:traceId trace-id
+                                       :spanId span-id
+                                       :parentSpanId parent-span-id
+                                       :name "GET /api/items"
+                                       :kind 2
+                                       :startTimeUnixNano "1798532642782237305"
+                                       :endTimeUnixNano "1798532642782512663"
+                                       :attributes [{:key "http.request.method"
+                                                     :value {:stringValue "GET"}}
+                                                    {:key "binary.payload"
+                                                     :value {:bytesValue "AQID"}}]
+                                       :status {:code 1}}]}]}]})
+            response (http/post "/v1/traces"
+                                {:headers {"Content-Type" "application/json"}
+                                 :body trace-json})]
+        (is (= 200 (:status response)))
+        (let [rows (query-events-by-service service-name)
+              row (first rows)]
+          (is (= 1 (count rows)))
+          (is (= trace-id (:trace_id row)))
+          (is (= span-id (:span_id row)))
+          (is (= parent-span-id (:parent_span_id row)))
+          (is (= "010203" (:attr.binary.payload row))))
+        (testing "query by original hex trace ID finds the span"
+          (let [query-response (h/post-json
+                                 "/api/query/events"
+                                 {:time_range time-range
+                                  :filter {:field "trace_id"
+                                           :op "="
+                                           :value trace-id}
+                                  :visualization {:type "table"}})]
+            (is (= 200 (:status query-response)))
+            (is (= 1 (get-in query-response [:body :data :total_count])))
+            (is (= trace-id
+                   (get-in query-response [:body :data :rows 0 :trace_id])))))))
+
+    (testing "JSON log trace and span IDs decode correctly"
+      (let [service-name "http-json-log-id-test"
+            log-json (h/->json
+                       {:resourceLogs
+                        [{:resource {:attributes [{:key "service.name"
+                                                   :value {:stringValue service-name}}]}
+                          :scopeLogs
+                          [{:scope {:name "test-logger"}
+                            :logRecords [{:timeUnixNano "1798532642782237305"
+                                          :severityText "INFO"
+                                          :body {:stringValue "Test log"}
+                                          :traceId trace-id
+                                          :spanId span-id}]}]}]})
+            response (http/post "/v1/logs"
+                                {:headers {"Content-Type" "application/json"}
+                                 :body log-json})]
+        (is (= 200 (:status response)))
+        (let [rows (query-events-by-service service-name)
+              row (first rows)]
+          (is (= 1 (count rows)))
+          (is (= "log" (:meta.signal_type row)))
+          (is (= trace-id (:trace_id row)))
+          (is (= span-id (:span_id row))))))
+
+    (testing "HTTP JSON and protobuf ingestion store identical trace IDs"
+      (let [service-name "http-proto-id-parity-test"
+            proto-request (otlp/build-trace-request
+                            {:service-name service-name
+                             :tracer-name "test-tracer"
+                             :spans [{:trace-id trace-id
+                                      :span-id span-id
+                                      :parent-span-id parent-span-id
+                                      :name "proto-parity-span"
+                                      :kind :server}]})
+            response (http/post "/v1/traces"
+                                {:headers {"Content-Type" "application/x-protobuf"}
+                                 :body (.toByteArray proto-request)})]
+        (is (= 200 (:status response)))
+        (let [rows (query-events-by-service service-name)
+              row (first rows)]
+          (is (= 1 (count rows)))
+          (is (= trace-id (:trace_id row)))
+          (is (= span-id (:span_id row)))
+          (is (= parent-span-id (:parent_span_id row))))))))
+
 (deftest otlp-logs-json-test
   (testing "POST /v1/logs accepts JSON with empty resourceLogs"
     (let [response (http/post "/v1/logs"
