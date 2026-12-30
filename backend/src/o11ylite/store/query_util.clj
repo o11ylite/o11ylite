@@ -7,6 +7,8 @@
 
 (ns o11ylite.store.query-util
   (:require
+    [honey.sql :as sql]
+    [next.jdbc :as jdbc]
     [clojure.string :as str]))
 
 ;; ---------------------------------------------------------
@@ -92,6 +94,59 @@
   [bucket-ms timestamp-col]
   [:time_bucket (bucket-ms->interval bucket-ms) timestamp-col
    [:raw "TIMESTAMP '1970-01-01 00:00:00'"]])
+
+;; ---------------------------------------------------------
+;; Query Clause Builders
+;;
+;; Query maps are threaded through these functions:
+;;   base query -> add-filter -> add-bucket -> add-labels -> add-value(s)
+;; Query-specific builders add HAVING, ordering, or limits afterwards.
+
+(defn time-bucket-select
+  "Build the bucket select pair for a time-series query.
+   Wraps time_bucket in epoch_ms so JDBC returns UTC epoch milliseconds."
+  [bucket-ms timestamp-col]
+  [[:epoch_ms (time-bucket-expr bucket-ms timestamp-col)] :bucket])
+
+(defn add-bucket
+  "Append the bucket select pair to SELECT and group by :bucket."
+  [hsql-query bucket-select]
+  (-> hsql-query
+      (update :select (fnil conj []) bucket-select)
+      (update :group-by (fnil conj []) :bucket)))
+
+(defn add-labels
+  "Append group_by label columns to SELECT and GROUP BY.
+   Each label is selected with its field name as the alias so result rows
+   can be grouped back into series."
+  [hsql-query group-by-fields]
+  (if (seq group-by-fields)
+    (let [group-cols (map field->col group-by-fields)
+          group-select (map (fn [field col] [col (keyword field)])
+                            group-by-fields group-cols)]
+      (-> hsql-query
+          (update :select (fnil into []) group-select)
+          (update :group-by (fnil into []) group-cols)))
+    hsql-query))
+
+(defn add-value
+  "Append one [expr alias] aggregation select pair to SELECT."
+  [hsql-query value-select]
+  (update hsql-query :select (fnil conj []) value-select))
+
+(defn add-values
+  "Append multiple [expr alias] aggregation select pairs to SELECT."
+  [hsql-query value-selects]
+  (reduce add-value hsql-query value-selects))
+
+;; ---------------------------------------------------------
+;; Result Grouping
+
+(defn group-rows-by-labels
+  "Group query result rows by their group_by label values."
+  [rows group-by-fields]
+  (let [label-keys (map keyword group-by-fields)]
+    (group-by #(select-keys % label-keys) rows)))
 
 ;; ---------------------------------------------------------
 ;; Filter Value Coercion
@@ -222,6 +277,23 @@
     ;; Simple filter
     :else
     (-build-simple-filter filter-expr)))
+
+(defn add-filter
+  "Add a filter expression to the query's WHERE clause if present."
+  [hsql-query filter-expr]
+  (if filter-expr
+    (update hsql-query :where conj (build-filter-clause filter-expr))
+    hsql-query))
+
+;; ---------------------------------------------------------
+;; Query Execution
+
+(defn run-query
+  "Format a HoneySQL query and execute it against DuckDB.
+   Throws if query execution fails."
+  [duckdb hsql-query]
+  (let [[sql-str & params] (sql/format hsql-query {:dialect :ansi})]
+    (jdbc/execute! duckdb (into [sql-str] params))))
 
 ;; ---------------------------------------------------------
 ;; Rich Comment

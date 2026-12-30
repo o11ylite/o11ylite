@@ -70,3 +70,47 @@
            (qu/bucket-ms->interval 1500)))
     (is (= [:raw "INTERVAL '60000 milliseconds'"]
            (qu/bucket-ms->interval 60000)))))
+
+(deftest query-clause-builders-test
+  (testing "add-filter appends a filter to WHERE when present"
+    (let [query {:select [] :where [:and]}]
+      (is (= {:select [] :where [:and [:= :service "api"]]}
+             (qu/add-filter query {:field "service" :op "=" :value "api"})))
+      (is (= query (qu/add-filter query nil)))))
+
+  (testing "add-bucket/add-labels/add-values compose SELECT and GROUP BY"
+    (is (= {:select [[:bucket-expr :bucket]
+                     [:service :service]
+                     [[:count :*] :count]
+                     [[:avg :x] :avg]]
+            :group-by [:bucket :service]}
+           (-> {:select []}
+               (qu/add-bucket [:bucket-expr :bucket])
+               (qu/add-labels ["service"])
+               (qu/add-values [[[:count :*] :count]
+                               [[:avg :x] :avg]])))))
+
+  (testing "add-value appends one select pair"
+    (is (= {:select [[[:count :*] :count]
+                     [[:avg :x] :avg]]}
+           (-> {:select []}
+               (qu/add-value [[:count :*] :count])
+               (qu/add-value [[:avg :x] :avg])))))
+
+  (testing "time-bucket-select wraps epoch-aligned time_bucket in epoch_ms"
+    (is (= [[:epoch_ms
+             [:time_bucket
+              [:raw "INTERVAL '700 milliseconds'"]
+              :timestamp
+              [:raw "TIMESTAMP '1970-01-01 00:00:00'"]]]
+            :bucket]
+           (qu/time-bucket-select 700 :timestamp)))))
+
+(deftest group-rows-by-labels-test
+  (let [rows [{:bucket 1 :service "a" :value 10}
+              {:bucket 1 :service "b" :value 20}
+              {:bucket 2 :service "a" :value 30}]]
+    (is (= {{:service "a"} [{:bucket 1 :service "a" :value 10}
+                            {:bucket 2 :service "a" :value 30}]
+            {:service "b"} [{:bucket 1 :service "b" :value 20}]}
+           (qu/group-rows-by-labels rows ["service"])))))

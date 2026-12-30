@@ -20,16 +20,12 @@
 
 (ns o11ylite.store.metrics.query
   (:require
-    [honey.sql :as sql]
-    [next.jdbc :as jdbc]
     [o11ylite.store.metrics.formula :as formula]
-    [o11ylite.store.metrics.histogram :as histogram]
+    [o11ylite.store.metrics.histogram-query :as histogram-query]
     [o11ylite.store.metrics.metadata :as metadata]
     [o11ylite.store.metrics.query-schema :as query-schema]
     [o11ylite.store.metrics.query-validation :as query-validation]
-    [o11ylite.store.query-util :as query-util])
-  (:import
-    [org.duckdb DuckDBArray]))
+    [o11ylite.store.query-util :as query-util]))
 
 ;; ---------------------------------------------------------
 ;; Validation
@@ -45,17 +41,6 @@
 
 ;; ---------------------------------------------------------
 ;; Query Building
-
-(def ^:private percentile-quantiles
-  "Histogram quantile aggregations and their quantile values.
-   Names align with the events query aggregation functions."
-  {"p50" 0.50
-   "p90" 0.90
-   "p99" 0.99})
-
-(defn- -quantile-agg?
-  [agg]
-  (contains? percentile-quantiles agg))
 
 (defn- -bucket-seconds
   "Bucket duration in seconds, clamped to a minimum of 1 second.
@@ -123,108 +108,74 @@
     metric-filter metric-filter
     :else nil))
 
-(defn- -apply-quantile-having
-  "Apply a metric-scoped HAVING clause to quantile rows in Clojure.
-   SQL HAVING cannot reference the interpolated value computed after the
-   query, so quantile filtering happens once per bucket here."
-  [rows metric-id having]
-  (if (and having (= metric-id (:ref having)))
-    (let [{:keys [op value]} having]
-      (filterv (fn [row]
-                 (let [actual (:value row)]
-                   (case op
-                     ">" (> actual value)
-                     "<" (< actual value)
-                     ">=" (>= actual value)
-                     "<=" (<= actual value)
-                     "=" (== actual value)
-                     "!=" (not (== actual value))
-                     false)))
-               rows))
+(defn- -apply-computed-having
+  "Apply a metric-scoped HAVING clause to rows computed in Clojure.
+   SQL HAVING cannot reference interpolated quantile values, so filtering
+   happens once per bucket after quantile computation."
+  [rows having]
+  (if having
+    (let [pred (formula/having-predicate having)]
+      (filterv #(pred (:value %)) rows))
     rows))
 
-(defn- -build-metric-query
-  "Build HoneySQL query for a single metric.
-   Returns a query that produces time-bucketed, aggregated results.
-   When `single-bucket?` is true, the bucket column is a constant (the
-   aligned window start) instead of time_bucket(timestamp), collapsing
-   the result to one row per group_by combination. Alert evaluation uses
-   this so its HAVING applies to the full eval window, not sub-buckets.
+(defn- -agg-plan
+  "Build the aggregation-specific execution plan for one metric.
 
-   Supports HAVING for post-aggregation filtering (applied only when the
-   having clause references this metric's ID)."
-  [{:keys [time_range filter group_by having]} metric metric-type bucket-ms single-bucket?]
-  (let [{metric-name :name metric-id :id agg :agg metric-filter :filter} metric
-        merged-filter (-merge-filters filter metric-filter)
-        quantile? (-quantile-agg? agg)
-        ;; Apply HAVING only if it references this metric's ID
-        metric-having (when (and having (= metric-id (:ref having)) (not quantile?))
+   :select is the aggregation value select pair, :having is a metric-scoped
+   SQL HAVING clause (nil when values are computed in Clojure), and :finish
+   post-processes SQL rows before series conversion. Only histogram
+   quantiles need different SQL, HAVING, and row finishing."
+  [metric metric-meta bucket-ms having]
+  (let [metric-having (when (and having (= (:id metric) (:ref having)))
                         having)
-        time-bucket-expr (query-util/time-bucket-expr bucket-ms :timestamp)
-        bucket-epoch-expr [:epoch_ms time-bucket-expr]
-        ;; In single-bucket mode, replace time_bucket(...) with the aligned
-        ;; window start so callers see a uniform shape: one column named
-        ;; :bucket, group-by includes :bucket, and downstream rows->series
-        ;; works without a special case. Empty windows yield zero rows.
-        bucket-value-expr (if single-bucket?
-                            (query-util/align-to-bucket (:start time_range) bucket-ms)
-                            bucket-epoch-expr)
-        bucket-expr [bucket-value-expr :bucket]
-        agg-expr (if quantile?
-                   [[:raw "list(\"hist.counts\")"] :hist_counts]
-                   [(-build-agg-expr metric-type agg bucket-ms) :value])
-        group-by-fields (or group_by [])
-        group-cols (map query-util/field->col group-by-fields)
-        group-select (map (fn [field col] [col (keyword field)]) group-by-fields group-cols)
-        select-clause (into [bucket-expr] (concat group-select [agg-expr]))
-        group-by-clause (into [:bucket] group-cols)
-        base-query {:select (vec select-clause)
-                    :from [:o11ylite.metrics]
-                    :where [:and
-                            [:= :name metric-name]
-                            [:>= :timestamp (query-util/epoch-ms->timestamp (:start time_range))]
-                            [:< :timestamp (query-util/epoch-ms->timestamp (:end time_range))]]
-                    :group-by group-by-clause
-                    :order-by [[:bucket :asc]]}]
-    (cond-> base-query
-      merged-filter (update :where conj (query-util/build-filter-clause merged-filter))
-      metric-having (assoc :having [(keyword (:op metric-having))
-                                    :value
-                                    (:value metric-having)]))))
+        metric-type (or (:metric_type metric-meta) :gauge)
+        agg (:agg metric)]
+    (if (histogram-query/percentile-agg? agg)
+      {:select [[:raw "list(\"hist.counts\")"] :hist_counts]
+       :having nil
+       :finish (fn [rows]
+                 (-> (histogram-query/rows->quantiles rows metric-meta agg)
+                     (-apply-computed-having metric-having)))}
+      {:select [(-build-agg-expr metric-type agg bucket-ms) :value]
+       :having metric-having
+       :finish identity})))
 
-(defn- -duckdb-array->clj
-  "Recursively convert DuckDB array values to Clojure vectors."
-  [value]
-  (cond
-    (instance? DuckDBArray value)
-    (mapv -duckdb-array->clj (.getArray ^DuckDBArray value))
+(defn- -base-query
+  "Start a metric query pinned to the metric name and time range."
+  [metric {:keys [start end]}]
+  {:select []
+   :from [:o11ylite.metrics]
+   :where [:and
+           [:= :name (:name metric)]
+           [:>= :timestamp (query-util/epoch-ms->timestamp start)]
+           [:< :timestamp (query-util/epoch-ms->timestamp end)]]
+   :order-by [[:bucket :asc]]})
 
-    (sequential? value)
-    (mapv -duckdb-array->clj value)
+(defn- -add-having
+  "Add SQL HAVING on the aggregated :value column when present."
+  [hsql-query having]
+  (if having
+    (assoc hsql-query :having [(keyword (:op having)) :value (:value having)])
+    hsql-query))
 
-    :else
-    value))
-
-(defn- -quantile-rows
-  "Compute histogram quantile values for rows grouped by bucket and labels.
-   Each row carries list(hist.counts) in :hist_counts; merge bucket counts
-   across all rows in the bucket/group before interpolating. Rows with no
-   valid observations or missing boundaries are omitted (gap semantics)."
-  [rows metric-meta agg]
-  (let [boundaries (:hist_boundaries metric-meta)
-        q (get percentile-quantiles agg)]
-    (if (and q (seq boundaries))
-      (keep (fn [row]
-              (let [counts-seq (some-> (:hist_counts row) -duckdb-array->clj)
-                    merged (histogram/merge-bucket-counts boundaries counts-seq)
-                    value (when merged
-                            (histogram/quantile boundaries merged q))]
-                (when (some? value)
-                  (-> row
-                      (dissoc :hist_counts)
-                      (assoc :value value)))))
-            rows)
-      [])))
+(defn- -build-metric-query
+  "Compose the HoneySQL query for one metric from its aggregation plan.
+   When `single-bucket?` is true, the bucket column is a constant aligned
+   window start instead of time_bucket(timestamp), collapsing results to one
+   row per group_by combination. Alert evaluation uses this so its HAVING
+   applies to the full eval window, not sub-buckets."
+  [query metric plan {:keys [bucket-ms single-bucket?]}]
+  (let [{:keys [time_range filter group_by]} query
+        bucket-select (if single-bucket?
+                        [(query-util/align-to-bucket (:start time_range) bucket-ms) :bucket]
+                        (query-util/time-bucket-select bucket-ms :timestamp))
+        merged-filter (-merge-filters filter (:filter metric))]
+    (-> (-base-query metric time_range)
+        (query-util/add-filter merged-filter)
+        (query-util/add-bucket bucket-select)
+        (query-util/add-labels group_by)
+        (query-util/add-value (:select plan))
+        (-add-having (:having plan)))))
 
 (defn- -format-series-name
   "Format series name as agg(metric), e.g., avg(cpu.utilization).
@@ -241,15 +192,14 @@
 
    Each series carries its own :unit (nil if the metric has no declared unit)
    so consumers can render unit-aware values without a side-channel lookup."
-  [rows metric-id metric-name metric-agg metric-unit group-by-fields]
-  (let [label-keys (map keyword group-by-fields)
-        grouped (group-by #(select-keys % label-keys) rows)
-        series-name (-format-series-name metric-agg metric-name)]
+  [rows {:keys [id name agg unit] group-by-fields :group-by}]
+  (let [grouped (query-util/group-rows-by-labels rows group-by-fields)
+        series-name (-format-series-name agg name)]
     (for [[labels rows-for-series] grouped]
-      {:id metric-id
-       :metric metric-name
+      {:id id
+       :metric name
        :name series-name
-       :unit metric-unit
+       :unit unit
        :labels labels
        :data (vec (for [row rows-for-series]
                     {:timestamp (:bucket row)
@@ -261,39 +211,49 @@
   (and (instance? java.sql.SQLException e)
        (some-> (.getMessage e) (.contains "not found in FROM clause"))))
 
+(defn- -run-query-gracefully
+  "Run a metric query, returning [] when a referenced column is missing.
+   This is a graceful fallback for the narrow race between validation and
+   execution; the common case is caught earlier in `validate`."
+  [duckdb hsql-query]
+  (try
+    (query-util/run-query duckdb hsql-query)
+    (catch java.sql.SQLException e
+      (if (-column-not-found? e)
+        []
+        (throw e)))))
+
+(defn- -series-unit
+  "Resolve the output unit for a metric aggregation.
+   Histogram rates are observations per second regardless of the histogram's
+   measurement unit."
+  [metric-meta agg]
+  (if (and (= (:metric_type metric-meta) :histogram) (= agg "rate"))
+    histogram-rate-unit
+    (:unit metric-meta)))
 
 (defn- -execute-metric
   "Execute query for a single metric, returning a seq of series.
-   Looks up metric type from metadata to select appropriate aggregation columns.
-   Each emitted series carries the metric's :unit so downstream consumers
-   are self-contained.
+   Plans the aggregation, composes and runs its SQL, post-processes rows,
+   then shapes output series. Each emitted series carries the metric's unit
+   so downstream consumers are self-contained.
    Returns empty seq if referenced columns don't exist (graceful degradation
    for the narrow race between validate and execute — the common case is
    caught earlier in `validate`)."
   [duckdb sqlite query metric bucket-ms single-bucket?]
   (let [{:keys [id name agg]} metric
-        ;; Lookup metric metadata; default to :gauge for unknown metrics (graceful degradation)
         metric-meta (metadata/get-metric sqlite name)
-        metric-type (or (:metric_type metric-meta) :gauge)
-        metric-unit (if (and (= metric-type :histogram) (= agg "rate"))
-                      histogram-rate-unit
-                      (:unit metric-meta))
-        quantile? (-quantile-agg? agg)
-        having (:having query)
-        hsql-query (-build-metric-query query metric metric-type bucket-ms single-bucket?)
-        [sql-str & params] (sql/format hsql-query {:dialect :ansi})
-        group-by-fields (or (:group_by query) [])]
-    (try
-      (let [rows (jdbc/execute! duckdb (into [sql-str] params))
-            rows (if quantile?
-                   (-> (-quantile-rows rows metric-meta agg)
-                       (-apply-quantile-having id having))
-                   rows)]
-        (-rows->series rows id name agg metric-unit group-by-fields))
-      (catch java.sql.SQLException e
-        (if (-column-not-found? e)
-          []
-          (throw e))))))
+        plan (-agg-plan metric metric-meta bucket-ms (:having query))
+        hsql-query (-build-metric-query query metric plan
+                                        {:bucket-ms bucket-ms
+                                         :single-bucket? single-bucket?})
+        sql-rows (-run-query-gracefully duckdb hsql-query)
+        rows ((:finish plan) sql-rows)]
+    (-rows->series rows {:id id
+                         :name name
+                         :agg agg
+                         :unit (-series-unit metric-meta agg)
+                         :group-by (or (:group_by query) [])})))
 
 ;; ---------------------------------------------------------
 ;; Query Execution
@@ -342,8 +302,8 @@
                               :else (query-util/select-bucket-ms range-ms))
          start-ms (query-util/align-to-bucket (:start time_range) resolved-bucket-ms)
          end-ms (query-util/align-to-bucket (:end time_range) resolved-bucket-ms)
-         ;; Per-metric SQL HAVING activates only when having.ref matches that
-         ;; metric's id (handled inside -build-metric-query). Formula-targeted
+         ;; Per-metric HAVING (SQL or computed) activates only when having.ref
+         ;; matches that metric's id (handled inside -agg-plan). Formula-targeted
          ;; HAVING is applied below, after formulas are evaluated.
          raw-series (vec (mapcat #(-execute-metric duckdb sqlite query % resolved-bucket-ms single-bucket?)
                                  metrics))
@@ -409,25 +369,29 @@
   ;; => nil
 
   ;; Build query for inspection (gauge metric)
-  (-build-metric-query sample-query (first (:metrics sample-query)) :gauge 60000 false)
+  (let [metric (first (:metrics sample-query))
+        plan (-agg-plan metric {:metric_type :gauge :unit "%"} 60000 nil)]
+    (-build-metric-query sample-query metric plan
+                         {:bucket-ms 60000 :single-bucket? false}))
   ;; => {:select [[[:epoch_ms [:time_bucket ...]] :bucket]
-  ;;              [[:raw "\"attr.host.name\""] :g0]
+  ;;              [[:raw "\"attr.host.name\""] :attr.host.name]
   ;;              [[:avg :value] :value]]
   ;;     :from [:o11ylite.metrics]
   ;;     :where [:and
   ;;             [:= :name "cpu.utilization"]
   ;;             [:>= :timestamp [:epoch_ms 1702000000000]]
   ;;             [:< :timestamp [:epoch_ms 1702003600000]]]
-  ;;     :group-by [:bucket :g0]
+  ;;     :group-by [:bucket [:raw "\"attr.host.name\""]]
   ;;     :order-by [[:bucket :asc]]}
 
   ;; Build query for histogram metric
-  (-build-metric-query {:time_range {:start 1702000000000 :end 1702003600000}
-                        :metrics [{:id "A" :name "http.duration" :agg "avg"}]}
-                       {:id "A" :name "http.duration" :agg "avg"}
-                       :histogram
-                       60000
-                       false)
+  (let [metric {:id "A" :name "http.duration" :agg "avg"}
+        plan (-agg-plan metric {:metric_type :histogram :unit "s"} 60000 nil)]
+    (-build-metric-query {:time_range {:start 1702000000000 :end 1702003600000}
+                          :metrics [metric]}
+                         metric
+                         plan
+                         {:bucket-ms 60000 :single-bucket? false}))
   ;; => Uses hist.sum / hist.count for avg aggregation
 
   ;; Bucket size selection (using shared query-util functions)

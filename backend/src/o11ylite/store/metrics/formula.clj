@@ -272,6 +272,17 @@
    "="  ==
    "!=" (fn [a b] (not (== a b)))})
 
+(defn having-predicate
+  "Build a predicate for a HAVING clause's operator and threshold.
+   The returned function takes a numeric value and returns true when the
+   comparison holds."
+  [{:keys [op value]}]
+  (let [op-fn (get -having-ops op)]
+    (fn [actual]
+      (if op-fn
+        (op-fn actual value)
+        false))))
+
 (defn- -filter-series-data
   "Return `s` with :data filtered by `pred`, or nil if all points are
    dropped. Series whose :id doesn't match `ref` pass through."
@@ -288,9 +299,9 @@
    false, then drops series whose :data becomes empty. Series whose
    :id doesn't match having's :ref are returned unchanged. Mirrors
    per-metric SQL HAVING semantics."
-  [series {:keys [ref op value]}]
-  (let [op-fn (get -having-ops op)
-        point-pred #(op-fn (:value %) value)]
+  [series {:keys [ref] :as having}]
+  (let [pred (having-predicate having)
+        point-pred #(pred (:value %))]
     (vec (keep #(-filter-series-data point-pred ref %) series))))
 
 ;; ---------------------------------------------------------
