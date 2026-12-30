@@ -13,7 +13,7 @@
 ;;
 ;; Deferred:
 ;;   - Aggregation-type validation (requires metadata lookup)
-;;   - Histogram percentiles (p50, p99)
+;;   - Additional histogram quantiles beyond p50/p90/p99
 ;; ---------------------------------------------------------
 
 (ns o11ylite.store.metrics.query-schema
@@ -87,8 +87,9 @@
 (def aggregation
   "Aggregation function for metrics.
    Valid aggregations depend on metric type (gauge/sum/histogram),
-   but type validation is deferred to execution layer."
-  [:enum "sum" "avg" "min" "max" "last" "rate" "count"])
+   but type validation is deferred to execution layer.
+   Histogram quantile names align with the events query functions."
+  [:enum "sum" "avg" "min" "max" "last" "rate" "count" "p50" "p90" "p99"])
 
 (def metric-definition
   "Definition of a single metric to query."

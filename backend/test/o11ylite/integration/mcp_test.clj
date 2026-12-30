@@ -48,7 +48,10 @@
               "describe_metric" "query_metrics" "list_alert_rules" "get_alert_rule"
               "save_alert_rule" "list_notebooks" "get_notebook" "create_notebook"
               "update_notebook"]
-             (mapv :name tools))))
+             (mapv :name tools)))
+      (is (str/includes?
+            (:description (first (filter #(= "query_metrics" (:name %)) tools)))
+            "histogram count/sum/avg/min/max/rate/p50/p90/p99")))
     (is (= 405 (h/status (h/get-request "/mcp"))))
     (is (= 405 (h/status (h/delete-request "/mcp"))))
     (testing "missing transport headers are rejected"

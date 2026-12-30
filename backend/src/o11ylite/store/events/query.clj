@@ -277,17 +277,14 @@
              :next_cursor next-cursor}
       columns (assoc :columns columns))))
 
-(def ^:private -bucket-ms->interval query-util/bucket-ms->interval)
-
 (defn- -build-time-series-query
   "Build HoneySQL query for time series visualization.
    Auto-injects time bucketing; user's group_by fields become series labels.
    Supports HAVING for post-aggregation filtering (used by alert rules)."
   [{:keys [time_range filter aggregations group_by having bucket-ms]}]
-  (let [bucket-interval (-bucket-ms->interval bucket-ms)
-        ;; Time bucket expression wrapped with epoch_ms to get correct UTC milliseconds
+  (let [;; Time bucket expression wrapped with epoch_ms to get correct UTC milliseconds
         ;; (avoids JDBC timezone conversion issues when reading TIMESTAMP values)
-        time-bucket-expr [:time_bucket bucket-interval :timestamp]
+        time-bucket-expr (query-util/time-bucket-expr bucket-ms :timestamp)
         bucket-expr [[:epoch_ms time-bucket-expr] :bucket]
         ;; Build aggregation expressions
         agg-exprs (map -build-aggregation-expr aggregations)

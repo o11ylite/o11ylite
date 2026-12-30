@@ -300,7 +300,8 @@
    :title "Query metrics"
    :description
    (str "Query metric time series. Each metric gets an id (A-Z) and an aggregation valid for "
-        "its type: gauge sum/avg/min/max/last, sum sum/rate, histogram count/sum/avg/min/max "
+        "its type: gauge sum/avg/min/max/last, sum sum/rate, histogram "
+        "count/sum/avg/min/max/rate/p50/p90/p99 "
         "(use describe_metric). Formulas combine ids, e.g. {\"id\":\"F1\",\"expr\":\"B / A * 100\"}. "
         "filter and group_by use the metric's attribute names (attr.*).\n"
         "Chart settings: by default each metric/formula renders in its own chart. Set "

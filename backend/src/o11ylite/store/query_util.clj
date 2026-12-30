@@ -77,10 +77,21 @@
 
 (defn bucket-ms->interval
   "Convert bucket size in milliseconds to DuckDB INTERVAL expression.
-   Uses raw SQL since HoneySQL doesn't have built-in interval support."
+   Uses raw SQL since HoneySQL doesn't have built-in interval support.
+   Keeps millisecond precision so sub-second and fractional-second buckets work."
   [bucket-ms]
-  (let [seconds (quot bucket-ms 1000)]
-    [:raw (str "INTERVAL '" seconds " seconds'")]))
+  [:raw (str "INTERVAL '" bucket-ms " milliseconds'")])
+
+(defn time-bucket-expr
+  "Build DuckDB time_bucket expression with a Unix-epoch origin.
+
+   DuckDB's default origin is 2000-01-03, which produces a different bucket grid
+   from `align-to-bucket` (epoch-relative multiples) for widths that don't
+   divide the difference between the origins (e.g. 700 ms). Passing the Unix
+   epoch explicitly keeps returned timestamps aligned with `start_ms`."
+  [bucket-ms timestamp-col]
+  [:time_bucket (bucket-ms->interval bucket-ms) timestamp-col
+   [:raw "TIMESTAMP '1970-01-01 00:00:00'"]])
 
 ;; ---------------------------------------------------------
 ;; Filter Value Coercion
@@ -242,7 +253,7 @@
   ;; => ["WHERE \"timestamp\" >= EPOCH_MS(?)" 1702000000000]
 
   ;; Bucket interval conversion
-  (bucket-ms->interval 60000)  ;; => [:raw "INTERVAL '60 seconds'"]
+  (bucket-ms->interval 60000)  ;; => [:raw "INTERVAL '60000 milliseconds'"]
 
   ;; Filter building
   (build-filter-clause {:field "service" :op "=" :value "api"})

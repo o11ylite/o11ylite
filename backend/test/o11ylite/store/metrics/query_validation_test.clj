@@ -69,6 +69,11 @@
   (testing "gauge does not allow count"
     (let [result (validate-single :gauge "test.gauge" "count")]
       (is (some? result))
+      (is (re-find #"not valid for gauge" (:error result)))))
+
+  (testing "gauge does not allow quantiles"
+    (let [result (validate-single :gauge "test.gauge" "p50")]
+      (is (some? result))
       (is (re-find #"not valid for gauge" (:error result))))))
 
 ;; ---------------------------------------------------------
@@ -105,6 +110,11 @@
   (testing "sum does not allow count"
     (let [result (validate-single :sum "test.sum" "count")]
       (is (some? result))
+      (is (re-find #"not valid for sum" (:error result)))))
+
+  (testing "sum does not allow quantiles"
+    (let [result (validate-single :sum "test.sum" "p99")]
+      (is (some? result))
       (is (re-find #"not valid for sum" (:error result))))))
 
 ;; ---------------------------------------------------------
@@ -124,16 +134,24 @@
     (is (nil? (validate-single :histogram "test.histogram" "min"))))
 
   (testing "histogram allows max"
-    (is (nil? (validate-single :histogram "test.histogram" "max")))))
+    (is (nil? (validate-single :histogram "test.histogram" "max"))))
+
+  (testing "histogram allows rate"
+    (is (nil? (validate-single :histogram "test.histogram" "rate"))))
+
+  (testing "histogram allows quantiles"
+    (is (nil? (validate-single :histogram "test.histogram" "p50")))
+    (is (nil? (validate-single :histogram "test.histogram" "p90")))
+    (is (nil? (validate-single :histogram "test.histogram" "p99")))))
 
 (deftest histogram-invalid-aggregations-test
-  (testing "histogram does not allow rate"
-    (let [result (validate-single :histogram "test.histogram" "rate")]
+  (testing "histogram does not allow last"
+    (let [result (validate-single :histogram "test.histogram" "last")]
       (is (some? result))
       (is (re-find #"not valid for histogram" (:error result)))))
 
-  (testing "histogram does not allow last"
-    (let [result (validate-single :histogram "test.histogram" "last")]
+  (testing "histogram does not allow unsupported quantiles"
+    (let [result (validate-single :histogram "test.histogram" "p95")]
       (is (some? result))
       (is (re-find #"not valid for histogram" (:error result))))))
 

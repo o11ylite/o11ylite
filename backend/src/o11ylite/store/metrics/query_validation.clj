@@ -26,10 +26,11 @@
    
    Gauge: point-in-time values - all standard aggregations make sense
    Sum (counter): delta values - only sum and rate are meaningful
-   Histogram: distribution data - aggregations operate on hist.* columns"
+   Histogram: distribution data - aggregations operate on hist.* columns,
+              with quantiles computed from hist.counts + metadata boundaries"
   {:gauge     #{"sum" "avg" "min" "max" "last"}
    :sum       #{"sum" "rate"}
-   :histogram #{"count" "sum" "avg" "min" "max"}})
+   :histogram #{"count" "sum" "avg" "min" "max" "rate" "p50" "p90" "p99"}})
 
 ;; ---------------------------------------------------------
 ;; Validation

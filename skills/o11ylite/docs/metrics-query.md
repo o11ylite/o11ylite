@@ -92,7 +92,27 @@ Use the `attributes` list to know which fields are valid for `filter` and `group
 |-------------|---------------------------------------|
 | `gauge`     | `sum`, `avg`, `min`, `max`, `last`    |
 | `sum`       | `sum`, `rate`                         |
-| `histogram` | `count`, `sum`, `avg`, `min`, `max`   |
+| `histogram` | `count`, `sum`, `avg`, `min`, `max`, `rate`, `p50`, `p90`, `p99` |
+
+### Histogram aggregations
+
+Histogram metrics support `count`, `sum`, `avg`, `min`, `max`, `rate`,
+`p50`, `p90`, and `p99`.
+
+- `rate` is observations per second: summed histogram counts divided by
+  the bucket width in seconds (with a minimum divisor of 1 second for
+  sub-second buckets). Histogram rate series use unit `1/s`, not the
+  histogram's measurement unit.
+- `p50` / `p90` / `p99` are linearly interpolated quantiles, using the
+  same quantile names as the events query. Stored bucket counts are merged
+  element-wise across all series/instances in a time bucket (and `group_by`
+  label set) before interpolation, using the metric's `hist_boundaries`
+  from metadata.
+- Quantile buckets are omitted when there are no observations, the merged
+  count is zero, or boundaries are missing. Time-series gaps remain omitted
+  (no `null` or zero points). Values in the open-ended last bucket clamp to
+  the highest boundary; the first bucket starts at 0 when its upper bound is
+  positive.
 
 Use `GET /api/metrics/:name` to find a metric's type before querying.
 

@@ -769,15 +769,302 @@
                                 :unit "s"
                                 :attributes #{}}})
 
-    ;; rate is not valid for histogram metrics
+    ;; last is not valid for histogram metrics
     (let [response (h/post-json "/api/query/metrics"
                                 {:time_range {:start 1702000000000
                                               :end 1702003600000}
                                  :metrics [{:id "A"
                                             :name "http.duration.invalid"
-                                            :agg "rate"}]})]
+                                            :agg "last"}]})]
       (is (= 400 (h/status response)))
       (is (re-find #"not valid for histogram" (get-in response [:body :error]))))))
+
+(deftest metrics-query-histogram-quantile-and-rate-test
+  (let [bucket-time (-> (t/instant) (t/truncate :minutes))
+        bucket-ms (.toEpochMilli bucket-time)
+        time-ns (instant->time-ns bucket-time)
+        end-ms (+ bucket-ms 60000)
+        quantile-metric "http.latency.quantile"
+        boundaries [10 20 30]]
+
+    ;; Two services in the same time bucket. Counts merge element-wise:
+    ;; [10 10 10 10] + [0 20 0 0] = [10 30 10 10], total 60.
+    (h/export-metrics!
+      {:service-name "quantile-merge-a"
+       :meter-name "test-meter"
+       :metrics [(h/build-histogram-metric
+                   {:name quantile-metric
+                    :unit "ms"
+                    :temporality :delta
+                    :boundaries boundaries
+                    :data-points [{:bucket-counts [10 10 10 10]
+                                   :count 40
+                                   :sum 1000
+                                   :min 1
+                                   :max 40
+                                   :time-ns time-ns
+                                   :attributes {"instance" "a"}}]})]})
+    (h/export-metrics!
+      {:service-name "quantile-merge-b"
+       :meter-name "test-meter"
+       :metrics [(h/build-histogram-metric
+                   {:name quantile-metric
+                    :unit "ms"
+                    :temporality :delta
+                    :boundaries boundaries
+                    :data-points [{:bucket-counts [0 20 0 0]
+                                   :count 20
+                                   :sum 300
+                                   :min 11
+                                   :max 19
+                                   :time-ns time-ns
+                                   :attributes {"instance" "b"}}]})]})
+
+    (testing "p50 merges bucket counts across series in the same bucket"
+      (let [response (h/post-json
+                       "/api/query/metrics"
+                       {:time_range {:start bucket-ms :end end-ms}
+                        :bucket_ms 60000
+                        :metrics [{:id "A" :name quantile-metric :agg "p50"}]})
+            series (get-in response [:body :data :series])]
+        (is (= 200 (h/status response)))
+        (is (= 1 (count series)))
+        (is (= "p50(http.latency.quantile)" (:name (first series))))
+        (is (= "ms" (:unit (first series))))
+        ;; target = 0.50 * 60 = 30 in bucket (10, 20] after 10 observations
+        ;; value = 10 + 10 * (30 - 10) / 30
+        (is (< (Math/abs (- (get-in (first series) [:data 0 :value])
+                            16.666666666666668))
+               1e-9))
+        (is (= bucket-ms (get-in (first series) [:data 0 :timestamp])))))
+
+    (testing "p90 and p99 clamp the open-ended last bucket to the highest boundary"
+      (doseq [agg ["p90" "p99"]]
+        (let [response (h/post-json
+                         "/api/query/metrics"
+                         {:time_range {:start bucket-ms :end end-ms}
+                          :bucket_ms 60000
+                          :metrics [{:id "A" :name quantile-metric :agg agg}]})
+              value (get-in response [:body :data :series 0 :data 0 :value])]
+          (is (= 200 (h/status response)))
+          (is (= 30.0 value) (str agg " should clamp to the last boundary")))))
+
+    (testing "group_by keeps each series separate before interpolation"
+      (let [response (h/post-json
+                       "/api/query/metrics"
+                       {:time_range {:start bucket-ms :end end-ms}
+                        :bucket_ms 60000
+                        :metrics [{:id "A" :name quantile-metric :agg "p50"}]
+                        :group_by ["service"]})
+            values-by-service (into {}
+                                    (map (fn [series]
+                                           [(get-in series [:labels :service])
+                                            (get-in series [:data 0 :value])]))
+                                    (get-in response [:body :data :series]))]
+        (is (= 200 (h/status response)))
+        ;; a: target 20 in (10,20] -> 20.0; b: target 10 in (10,20] -> 15.0
+        (is (= {"quantile-merge-a" 20.0
+                "quantile-merge-b" 15.0}
+               values-by-service))))
+
+    (testing "having filters interpolated quantile buckets"
+      (let [failing (h/post-json
+                      "/api/query/metrics"
+                      {:time_range {:start bucket-ms :end end-ms}
+                       :bucket_ms 60000
+                       :metrics [{:id "A" :name quantile-metric :agg "p50"}]
+                       :having {:ref "A" :op ">" :value 20}})
+            passing (h/post-json
+                      "/api/query/metrics"
+                      {:time_range {:start bucket-ms :end end-ms}
+                       :bucket_ms 60000
+                       :metrics [{:id "A" :name quantile-metric :agg "p50"}]
+                       :having {:ref "A" :op "<" :value 20}})]
+        (is (= 200 (h/status failing)))
+        (is (empty? (get-in failing [:body :data :series])))
+        (is (= 200 (h/status passing)))
+        (is (= 1 (count (get-in passing [:body :data :series]))))))
+
+    (testing "missing data and unknown metrics yield no quantile series"
+      (let [empty-histogram (h/post-json
+                              "/api/query/metrics"
+                              {:time_range {:start bucket-ms :end end-ms}
+                               :bucket_ms 60000
+                               :metrics [{:id "A" :name quantile-metric :agg "p50"}]
+                               :filter {:field "service" :op "=" :value "no-such-service"}})
+            unknown-metric (h/post-json
+                             "/api/query/metrics"
+                             {:time_range {:start bucket-ms :end end-ms}
+                              :bucket_ms 60000
+                              :metrics [{:id "A" :name "never.emitted" :agg "p50"}]})]
+        (is (= 200 (h/status empty-histogram)))
+        (is (empty? (get-in empty-histogram [:body :data :series])))
+        (is (= 200 (h/status unknown-metric)))
+        (is (empty? (get-in unknown-metric [:body :data :series])))))
+
+    (testing "quantile time series omit buckets with no observations"
+      (let [gap-metric "http.latency.gap"
+            gap-start (+ bucket-ms 60000)
+            gap-end (+ gap-start 120000)]
+        (h/export-metrics!
+          {:service-name "gap-service"
+           :meter-name "test-meter"
+           :metrics [(h/build-histogram-metric
+                       {:name gap-metric
+                        :unit "ms"
+                        :temporality :delta
+                        :boundaries [10 20]
+                        :data-points [{:bucket-counts [10 0 0]
+                                       :count 10
+                                       :sum 50
+                                       :time-ns (+ time-ns (* 60000 1000000))}]})]})
+        (let [response (h/post-json
+                         "/api/query/metrics"
+                         {:time_range {:start gap-start :end gap-end}
+                          :bucket_ms 60000
+                          :metrics [{:id "A" :name gap-metric :agg "p50"}]})
+              points (get-in response [:body :data :series 0 :data])]
+          (is (= 200 (h/status response)))
+          ;; Only the first of two buckets has data; the empty bucket is omitted.
+          (is (= 1 (count points)))
+          (is (= gap-start (:timestamp (first points))))
+          (is (= 5.0 (:value (first points)))))))
+
+    (testing "histogram rate sums observation counts and divides by bucket seconds"
+      (let [rate-metric "http.latency.histogram.rate"]
+        (doseq [service ["rate-service-a" "rate-service-b"]]
+          (h/export-metrics!
+            {:service-name service
+             :meter-name "test-meter"
+             :metrics [(h/build-histogram-metric
+                         {:name rate-metric
+                          :unit "ms"
+                          :temporality :delta
+                          :boundaries [1 2]
+                          :data-points [{:bucket-counts [0 60 0]
+                                         :count 60
+                                         :sum 60
+                                         :time-ns time-ns}]})]}))
+        (let [response (h/post-json
+                         "/api/query/metrics"
+                         {:time_range {:start bucket-ms :end end-ms}
+                          :bucket_ms 60000
+                          :metrics [{:id "A" :name rate-metric :agg "rate"}]
+                          :formulas [{:id "F1" :expr "A * 1"}]})
+              grouped (h/post-json
+                        "/api/query/metrics"
+                        {:time_range {:start bucket-ms :end end-ms}
+                         :bucket_ms 60000
+                         :metrics [{:id "A" :name rate-metric :agg "rate"}]
+                         :group_by ["service"]})
+              series (get-in response [:body :data :series])
+              a-series (first (filter #(= "A" (:id %)) series))
+              f1-series (first (filter #(= "F1" (:id %)) series))]
+          (is (= 200 (h/status response)))
+          ;; 120 observations across both services / 60 second bucket = 2/s
+          (is (= 2.0 (get-in a-series [:data 0 :value])))
+          (is (= "1/s" (:unit a-series)))
+          ;; Formula unit inference uses the corrected per-second unit
+          (is (= "1/s" (:unit f1-series)))
+          (is (= #{"rate-service-a" "rate-service-b"}
+                 (set (map #(get-in % [:labels :service])
+                           (get-in grouped [:body :data :series])))))
+          (is (every? #(= 1.0 (get-in % [:data 0 :value]))
+                      (get-in grouped [:body :data :series])))
+          (is (every? #(= "1/s" (:unit %))
+                      (get-in grouped [:body :data :series]))))))))
+
+(deftest metrics-query-fractional-bucket-ms-test
+  (let [bucket-time (-> (t/instant) (t/truncate :minutes))
+        bucket-ms (.toEpochMilli bucket-time)
+        time-ns (instant->time-ns bucket-time)
+        subsecond-metric "http.requests.subsecond.rate"
+        fractional-metric "http.requests.fractional.rate"
+        bucket-500-start bucket-ms
+        bucket-1500-start bucket-ms]
+
+    (testing "500 ms buckets work for rate queries"
+      (h/export-metrics!
+        {:service-name "subsecond-service"
+         :meter-name "test-meter"
+         :metrics [(h/build-sum-metric
+                     {:name subsecond-metric
+                      :unit "1"
+                      :temporality :delta
+                      :monotonic? true
+                      :data-points [{:value 10.0
+                                     :time-ns (+ time-ns (* 100 1000000))}]})]})
+      (let [response (h/post-json
+                       "/api/query/metrics"
+                       {:time_range {:start bucket-500-start
+                                     :end (+ bucket-500-start 1000)}
+                        :bucket_ms 500
+                        :metrics [{:id "A" :name subsecond-metric :agg "rate"}]})
+            data (get-in response [:body :data])]
+        (is (= 200 (h/status response)))
+        (is (= 500 (:bucket_ms data)))
+        (is (= bucket-500-start (:start_ms data)))
+        ;; Sub-second buckets clamp the rate divisor to the 1-second minimum.
+        (is (= [{:timestamp bucket-500-start :value 10.0}]
+               (get-in data [:series 0 :data])))))
+
+    (testing "1500 ms buckets align at 1.5s and rate uses the 1.5s width"
+      (doseq [[offset-ms value] [[600 30.0]
+                                 [2100 15.0]]]
+        (h/export-metrics!
+          {:service-name "fractional-service"
+           :meter-name "test-meter"
+           :metrics [(h/build-sum-metric
+                       {:name fractional-metric
+                        :unit "1"
+                        :temporality :delta
+                        :monotonic? true
+                        :data-points [{:value value
+                                       :time-ns (+ time-ns (* offset-ms 1000000))}]})]}))
+      (let [response (h/post-json
+                       "/api/query/metrics"
+                       {:time_range {:start bucket-1500-start
+                                     :end (+ bucket-1500-start 3000)}
+                        :bucket_ms 1500
+                        :metrics [{:id "A" :name fractional-metric :agg "rate"}]})
+            data (get-in response [:body :data])]
+        (is (= 200 (h/status response)))
+        (is (= 1500 (:bucket_ms data)))
+        (is (= [{:timestamp bucket-1500-start :value 20.0}
+                {:timestamp (+ bucket-1500-start 1500) :value 10.0}]
+               (get-in data [:series 0 :data])))))
+
+    (testing "700 ms buckets align with start_ms using the Unix epoch origin"
+      (let [now-ms (System/currentTimeMillis)
+            start-ms (- now-ms (mod now-ms 700))
+            metric-name "http.requests.700ms.avg"]
+        (h/export-metrics!
+          {:service-name "700ms-service"
+           :meter-name "test-meter"
+           :metrics [(h/build-gauge-metric
+                       {:name metric-name
+                        :unit "1"
+                        :data-points [{:value 42.0
+                                       :time-ns (* (+ start-ms 100) 1000000)}
+                                      {:value 43.0
+                                       :time-ns (* (+ start-ms 800) 1000000)}]})]})
+        (let [response (h/post-json
+                         "/api/query/metrics"
+                         {:time_range {:start start-ms
+                                       :end (+ start-ms 1400)}
+                          :bucket_ms 700
+                          :metrics [{:id "A" :name metric-name :agg "avg"}]})
+              data (get-in response [:body :data])
+              points (get-in data [:series 0 :data])]
+          (is (= 200 (h/status response)))
+          (is (= 700 (:bucket_ms data)))
+          (is (= start-ms (:start_ms data)))
+          (is (= [{:timestamp start-ms :value 42.0}
+                  {:timestamp (+ start-ms 700) :value 43.0}]
+                 points))
+          (is (every? #(zero? (mod (- (:timestamp %) (:start_ms data))
+                                   (:bucket_ms data)))
+                      points)))))))
 
 ;; ---------------------------------------------------------
 ;; Having (Post-Aggregation Filtering)

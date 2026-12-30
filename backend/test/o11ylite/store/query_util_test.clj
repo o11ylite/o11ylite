@@ -61,3 +61,12 @@
                                 {:field "error" :op "=" :value "true"})]
       (is (= true (:value normalized)))
       (is (= "=" (:op normalized))))))
+
+(deftest bucket-ms->interval-test
+  (testing "keeps millisecond precision for sub-second and fractional buckets"
+    (is (= [:raw "INTERVAL '500 milliseconds'"]
+           (qu/bucket-ms->interval 500)))
+    (is (= [:raw "INTERVAL '1500 milliseconds'"]
+           (qu/bucket-ms->interval 1500)))
+    (is (= [:raw "INTERVAL '60000 milliseconds'"]
+           (qu/bucket-ms->interval 60000)))))
