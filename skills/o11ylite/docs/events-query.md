@@ -7,7 +7,7 @@ Query spans, logs, and traces stored in o11ylite.
 | Method | Path                                      | Description                              |
 |--------|-------------------------------------------|------------------------------------------|
 | GET    | `/api/events/fields`                      | List all queryable fields with types      |
-| GET    | `/api/services`                           | List discoverable service names (excludes `unknown_service`, blank names) |
+| GET    | `/api/services`                           | List discoverable services with cached type fields (excludes `unknown_service`, blank names) |
 | GET    | `/api/services/summary`                   | Batch summary for all services in a time range |
 | GET    | `/api/services/:service/overview`         | Service overview for a time range         |
 | POST   | `/api/query/events`                       | Query events (table, time series, trace) |
@@ -101,7 +101,9 @@ counts are not extrapolated.
 status issue when not `ok`). `missing_activity_source` means telemetry exists
 but no supported activity metric or span was found. Per-source operation/error
 coverage is on each activity. Unknown services return 404 `service_not_found`.
-Responses include `latest_trace` when spans exist.
+Responses include `latest_trace` when spans exist, plus cached service type
+fields (`type`, `type_label`, `type_source`, `type_confidence`), described
+below.
 
 **Operations** are grouped only by the applicable identity fields for the
 activity kind (span names do not split HTTP, RPC, or messaging operations):
@@ -132,6 +134,29 @@ adapters first, then span fallback) and never summed. Services without an
 activity source have an empty `activities` array and `coverage.status` of
 `missing_activity_source`, `stale`, or `no_data`; `last_telemetry_at` is the
 latest stored metric/event timestamp for the service (or `null`).
+Entries also include the cached service type fields (`type`, `type_label`,
+`type_source`, `type_confidence`).
+
+### Service types
+
+`/api/services` entries, summary entries, and service overviews include:
+
+```json
+{"type": "nginx", "type_label": "nginx", "type_source": "k8s", "type_confidence": "high"}
+```
+
+- `type`: stable id — runtime (`go`, `java`, `python`, `nodejs`, `dotnet`, `ruby`, `php`, `rust`),
+  component/database (`nginx`, `traefik`, `envoy`, `kafka`, `mysql`, `postgresql`, `mongodb`, `redis`),
+  or `generic` fallback.
+- `type_label`: human label for UI display.
+- `type_source`: strongest evidence used — `otel_sdk`, `process_runtime`, `db_attributes`,
+  `db_server_metrics`, `k8s`, `heuristic`, or `unknown`.
+- `type_confidence`: `high`, `medium`, or `low`.
+
+Types are derived asynchronously by the telemetry catalog from ingested evidence
+(OTel/SDK attributes > DB/protocol attributes > Kubernetes/workload metadata >
+executable/service-name heuristic), persist across requests, and never affect service
+grouping or identity. Missing or unknown evidence returns `generic` with source `unknown`.
 
 ---
 

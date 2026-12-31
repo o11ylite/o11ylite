@@ -45,11 +45,13 @@
   "Get real services for UI/API discovery.
    Same shape as get-services, excluding the OTel `unknown_service` placeholder
    caused by resource-less metadata metrics such as OBI `target.info`, and any
-   whitespace-only service names."
+   whitespace-only service names. Includes cached type columns
+   (:service_type :type_source :type_confidence) for API presentation."
   [sqlite]
   (->> (jdbc/execute!
          sqlite
-         ["SELECT service AS name, first_seen_at, updated_at, last_seen_at
+         ["SELECT service AS name, first_seen_at, updated_at, last_seen_at,
+                  service_type, type_source, type_confidence
            FROM service_metadata
            ORDER BY service"]
          {:builder-fn rs/as-unqualified-lower-maps})
@@ -58,16 +60,55 @@
 
 (defn get-service
   "Get a single registered service by name, or nil.
-   Returns {:name :first_seen_at :updated_at :last_seen_at}."
+   Returns {:name :first_seen_at :updated_at :last_seen_at :service_type
+   :type_source :type_confidence}."
   [sqlite service]
   (first
     (jdbc/execute!
       sqlite
-      ["SELECT service AS name, first_seen_at, updated_at, last_seen_at
+      ["SELECT service AS name, first_seen_at, updated_at, last_seen_at,
+               service_type, type_source, type_confidence
         FROM service_metadata
         WHERE service = ?"
        service]
       {:builder-fn rs/as-unqualified-lower-maps})))
+
+(defn get-service-type-states
+  "Get cached type state for every service, including serialized evidence.
+
+   Returns a list of {:name :service_type :type_source :type_confidence
+   :type_evidence}."
+  [sqlite]
+  (jdbc/execute!
+    sqlite
+    ["SELECT service AS name, service_type, type_source, type_confidence,
+             type_evidence
+      FROM service_metadata
+      ORDER BY service"]
+    {:builder-fn rs/as-unqualified-lower-maps}))
+
+(defn update-service-types!
+  "Update cached type columns and evidence for existing service rows.
+   `entries` is a collection of maps with :service :service_type :type_source
+   :type_confidence :type_evidence and optional :updated_at. Single
+   transaction."
+  [sqlite entries]
+  (when (seq entries)
+    (jdbc/with-transaction [tx sqlite]
+      (doseq [{:keys [service service_type type_source type_confidence
+                      type_evidence updated_at]}
+              entries]
+        (jdbc/execute!
+          tx
+          ["UPDATE service_metadata
+            SET service_type = ?,
+                type_source = ?,
+                type_confidence = ?,
+                type_evidence = ?,
+                updated_at = COALESCE(?, updated_at)
+            WHERE service = ?"
+           service_type type_source type_confidence type_evidence
+           updated_at service])))))
 
 (defn upsert-services!
   "Insert any services not yet in service_metadata, bumping last_seen_at for

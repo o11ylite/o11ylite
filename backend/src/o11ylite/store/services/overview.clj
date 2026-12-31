@@ -19,8 +19,10 @@
     [o11ylite.store.query-util :as query-util]
     [o11ylite.store.schema :as schema]
     [o11ylite.store.services :as services]
+    [o11ylite.store.services :as services]
     [o11ylite.store.services.activities :as activities]
     [o11ylite.store.services.red :as red]
+    [o11ylite.store.services.service-type :as service-type]
     [o11ylite.store.services.span-fallback :as span-fallback]))
 
 ;; ---------------------------------------------------------
@@ -630,7 +632,7 @@
 ;; ---------------------------------------------------------
 ;; Public API
 
-(defn overview
+(defn- -overview
   "Build the Service overview for `service` over [start, end) epoch ms.
 
    `bucket-ms` defaults to the standard metrics query bucket selection.
@@ -743,6 +745,20 @@
              :activities []
              :latest_trace latest-trace}))))))
 
+(defn overview
+  "Build the Service overview for `service` over [start, end) epoch ms.
+
+   `bucket-ms` defaults to the standard metrics query bucket selection.
+   Returns the activity-based overview plus cached service type fields
+   (:type, :type_label, :type_source, :type_confidence) from
+   service_metadata. Returns nil when the service is unknown (no telemetry
+   in the window, no historical data, and not in the service catalog)."
+  [duckdb sqlite service start end bucket-ms]
+  (when-let [result (-overview duckdb sqlite service start end bucket-ms)]
+    (merge result
+           (service-type/type-info-from-row
+             (services/get-service sqlite service)))))
+
 (defn services-summary
   "Build batch service summaries for all discoverable services over
    [start, end) epoch ms.
@@ -751,10 +767,11 @@
    service. Returns {:window {:start_ms start :end_ms end}
    :services [...]} sorted by service name. Each entry carries :name,
    :activities (metadata, provenance, coverage, summary only), :coverage, and
-   :last_telemetry_at. Activity kinds are selected independently (metric
-   adapters first, then span fallback) and never summed together. Services
-   without an activity source get an empty :activities vector and nil summary
-   values rather than fabricated zeroes."
+   :last_telemetry_at, plus cached :type, :type_label, :type_source and
+   :type_confidence fields from service_metadata. Activity kinds are selected
+   independently (metric adapters first, then span fallback) and never summed
+   together. Services without an activity source get an empty :activities
+   vector and nil summary values rather than fabricated zeroes."
   [duckdb sqlite start end]
   (let [fields (schema/fetch-metrics-field-names duckdb)
         event-fields (schema/fetch-event-fields duckdb)
@@ -782,7 +799,13 @@
         metrics-rows (-services-metrics-window-activity duckdb start end)
         event-rows (-services-events-window-activity duckdb start end)
         last-telemetry-rows (-services-last-telemetry duckdb)
-        catalog-names (into #{} (map :name) (services/get-discoverable-services sqlite))
+        catalog-services (services/get-discoverable-services sqlite)
+        catalog-names (into #{} (map :name) catalog-services)
+        type-by-service (into {}
+                              (map (fn [row]
+                                     [(:name row)
+                                      (service-type/type-info-from-row row)]))
+                              catalog-services)
         metrics-by-service (-metrics-activity-by-service metrics-rows)
         events-by-service (-events-activity-by-service event-rows)
         last-telemetry-by-service (-last-telemetry-by-service last-telemetry-rows)
@@ -796,15 +819,20 @@
                            distinct
                            sort)
         entries (keep (fn [service-name]
-                        (-summary-entry
-                          service-name
-                          {:metrics-row (get metrics-by-service service-name)
-                           :events-row (get events-by-service service-name)
-                           :last-telemetry (get last-telemetry-by-service service-name)
-                           :catalog? (contains? catalog-names service-name)
-                           :duration-ms duration-ms
-                           :adapter-data adapter-data
-                           :spans-by-service spans-by-service}))
+                        (when-let [entry
+                                   (-summary-entry
+                                     service-name
+                                     {:metrics-row (get metrics-by-service service-name)
+                                      :events-row (get events-by-service service-name)
+                                      :last-telemetry (get last-telemetry-by-service service-name)
+                                      :catalog? (contains? catalog-names service-name)
+                                      :duration-ms duration-ms
+                                      :adapter-data adapter-data
+                                      :spans-by-service spans-by-service})]
+                          (merge entry
+                                 (get type-by-service
+                                      service-name
+                                      service-type/generic-type-info))))
                       service-names)]
     {:window {:start_ms start :end_ms end}
      :services (vec entries)}))

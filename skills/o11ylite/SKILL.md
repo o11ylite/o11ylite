@@ -52,7 +52,7 @@ If a page route returns **409**, re-run with `--refresh` to get a fresh Inertia 
 - **Write:** `POST/PUT/DELETE <path>` with `X-Ring-Anti-Forgery: true`, `Content-Type: application/json`, `Authorization: Bearer <token>`. Response is `303` redirect. Follow it with a GET (Inertia headers) to read back the result.
 
 **Useful discovery endpoints** (no special headers, just Bearer auth):
-- `GET /api/services` — discoverable service names; `GET /api/services/summary?start=&end=` — batch summary; `GET /api/services/:service/overview?start=&end=` — service detail overview
+- `GET /api/services` — discoverable services; `GET /api/services/summary?start=&end=` — batch summary; `GET /api/services/:service/overview?start=&end=` — service detail overview (all include cached `type`/`type_source`/`type_confidence`)
 - `GET /api/events/fields` — list all queryable event fields with types
 - `GET /api/metrics` — list all available metrics
 

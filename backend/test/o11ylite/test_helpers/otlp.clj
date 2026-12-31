@@ -151,14 +151,17 @@
 
    Keys:
    - :service-name   - resource service.name attribute (optional, omit to test rejection)
+   - :resource-attrs - additional resource attributes map (optional)
    - :tracer-name    - instrumentation scope name
    - :tracer-version - instrumentation scope version (optional)
    - :spans          - vector of span maps (see build-span)"
-  [{:keys [service-name tracer-name tracer-version spans]
-    :or {tracer-version ""}}]
-  (let [resource (cond-> (Resource/newBuilder)
-                   service-name (.addAttributes (-key-value ["service.name" service-name]))
-                   true (.build))
+  [{:keys [service-name resource-attrs tracer-name tracer-version spans]
+    :or {tracer-version "" resource-attrs {}}}]
+  (let [all-resource-attrs (cond-> resource-attrs
+                             service-name (assoc "service.name" service-name))
+        resource (-> (Resource/newBuilder)
+                     (.addAllAttributes (-attributes all-resource-attrs))
+                     (.build))
         scope (cond-> (InstrumentationScope/newBuilder)
                 true (.setName tracer-name)
                 (seq tracer-version) (.setVersion tracer-version)
@@ -245,14 +248,17 @@
 
    Keys:
    - :service-name   - resource service.name attribute (optional, omit to test rejection)
+   - :resource-attrs - additional resource attributes map (optional)
    - :logger-name    - instrumentation scope name
    - :logger-version - instrumentation scope version (optional)
    - :logs           - vector of log record maps (see build-log-record)"
-  [{:keys [service-name logger-name logger-version logs]
-    :or {logger-version ""}}]
-  (let [resource (cond-> (Resource/newBuilder)
-                   service-name (.addAttributes (-key-value ["service.name" service-name]))
-                   true (.build))
+  [{:keys [service-name resource-attrs logger-name logger-version logs]
+    :or {logger-version "" resource-attrs {}}}]
+  (let [all-resource-attrs (cond-> resource-attrs
+                             service-name (assoc "service.name" service-name))
+        resource (-> (Resource/newBuilder)
+                     (.addAllAttributes (-attributes all-resource-attrs))
+                     (.build))
         scope (cond-> (InstrumentationScope/newBuilder)
                 true (.setName logger-name)
                 (seq logger-version) (.setVersion logger-version)

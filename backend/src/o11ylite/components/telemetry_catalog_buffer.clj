@@ -37,6 +37,7 @@
     [com.brunobonacci.mulog :as mulog]
     [integrant.core :as ig]
     [o11ylite.store.services :as services]
+    [o11ylite.store.services.service-type-catalog :as service-type-catalog]
     [o11ylite.store.telemetry-catalog :as catalog]
     [o11ylite.util.telemetry :as telemetry]
     [o11ylite.util.ticker :as ticker]
@@ -187,7 +188,7 @@
    Best-effort: on SQLite error we log, reset the accumulator, and
    continue. The cache stays in its last-good state so the next sweep
    re-attempts the deltas that just failed."
-  [sqlite accumulator cache known-services]
+  [sqlite accumulator cache known-services type-tracker]
   (let [{:keys [metrics event-fields services]} @accumulator
         now (-now-ms)]
     (try
@@ -211,6 +212,7 @@
         (catalog/upsert-service-metrics! sqlite metric-rows)
         (catalog/upsert-service-event-fields! sqlite field-rows)
         (services/upsert-services! sqlite services now)
+        (service-type-catalog/reconcile-and-sync! type-tracker services now)
         (vswap! cache (fn [c]
                         (-> c
                             (update :metrics into metrics)
@@ -259,6 +261,7 @@
         accumulator (volatile! (-empty-accumulator))
         cache (volatile! (-hydrate-cache sqlite))
         known-services (volatile! (into #{} (map :name) (services/get-services sqlite)))
+        type-tracker (service-type-catalog/create-tracker sqlite)
         stopped? (promise)
         stop-called? (atom false)]
     (future
@@ -274,17 +277,23 @@
             (do
               (span/with-span!
                 [::sweep {:o11ylite.catalog_buffer.sweep_trigger (if (= port sweep-ch) :manual :ticker)}]
-                (-sweep! sqlite accumulator cache known-services))
+                (-sweep! sqlite accumulator cache known-services type-tracker))
               (when (= port sweep-ch)
                 (deliver v true))
               (recur))
 
             (= port ingest-ch)
             (do
-              (span/with-span!
-                [::accumulate {:o11ylite.catalog_buffer.signal (:signal v)}]
-                (vswap! accumulator -accumulate! v)
-                (-fast-register-services! sqlite known-services (-msg-services v)))
+              (try
+                (span/with-span!
+                  [::accumulate {:o11ylite.catalog_buffer.signal (:signal v)}]
+                  (let [services (-msg-services v)]
+                    (vswap! accumulator -accumulate! v)
+                    (-fast-register-services! sqlite known-services services)
+                    (service-type-catalog/ingest-message!
+                      type-tracker v services (-now-ms))))
+                (catch Exception e
+                  (telemetry/report-error! ::catalog-ingest-processing-failed e)))
               (recur))))))
     {:ingest-ch ingest-ch
      :sweep-ch sweep-ch
@@ -298,7 +307,7 @@
                 (if (deref stopped? 5000 false)
                   (do
                     (-drain-channel! ingest-ch accumulator)
-                    (-sweep! sqlite accumulator cache known-services)
+                    (-sweep! sqlite accumulator cache known-services type-tracker)
                     (mulog/log ::catalog-buffer-stopped))
                   (mulog/log ::catalog-buffer-stop-timeout
                              :o11ylite.catalog_buffer.error "Event loop did not stop within timeout"))))}))
