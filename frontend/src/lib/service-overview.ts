@@ -3,7 +3,12 @@ import { urlSafeEncode } from "@/lib/url-codec"
 import type {
   QueryBuilderState,
   ServiceCoverageStatus,
+  ServiceOverview,
   ServiceOverviewCoverage,
+  ServiceOverviewOperation,
+  ServiceOverviewSummary,
+  ServiceProvenance,
+  ServiceRedDefinitions,
   SimpleFilter,
 } from "@/types"
 
@@ -33,7 +38,185 @@ export function formatLatency(
   unit: string | null | undefined,
 ): string {
   if (value == null) return "—"
-  return createUnitFormatter(unit).format(value)
+  return createUnitFormatter(unit ?? "s").format(value)
+}
+
+export function latencyUnit(
+  summary: Pick<ServiceOverviewSummary, "latency_unit">,
+  provenance?: Pick<ServiceProvenance, "latency_unit">,
+): string {
+  return summary.latency_unit ?? provenance?.latency_unit ?? "s"
+}
+
+export function formatPlural(
+  count: number,
+  singular: string,
+  plural = `${singular}s`,
+): string {
+  return `${formatCount(count)} ${count === 1 ? singular : plural}`
+}
+
+// ============================================================================
+// RED Signal Copy and Definitions
+// ============================================================================
+
+export type RedSignal = "request" | "error" | "latency"
+
+export interface SignalInfo {
+  title: string
+  definition: string
+  details: string[]
+}
+
+export function protocolLabel(protocol: string): string {
+  switch (protocol) {
+    case "http":
+      return "HTTP"
+    case "rpc":
+      return "RPC/gRPC"
+    case "span":
+      return "Span"
+    default:
+      return protocol.toUpperCase()
+  }
+}
+
+export function describeSignalSource(provenance: ServiceProvenance): string {
+  if (provenance.source === "spans") {
+    return "Server spans (sampled, approximate; counts are not extrapolated)"
+  }
+  if (provenance.source === "metrics") {
+    const protocols = provenance.protocols.map(protocolLabel).join(" + ")
+    const base = protocols ? `${protocols} server metrics` : "Server metrics"
+    return provenance.metrics.length
+      ? `${base} (${provenance.metrics.join(", ")})`
+      : base
+  }
+  return "No request source"
+}
+
+function sourceLatencyUnitsLabel(provenance: ServiceProvenance): string {
+  return provenance.source_latency_units.length
+    ? provenance.source_latency_units.join(", ")
+    : "unknown"
+}
+
+export function signalInfoFromDefinitions(
+  definitions: ServiceRedDefinitions,
+  signal: RedSignal,
+): SignalInfo {
+  switch (signal) {
+    case "request":
+      return {
+        title: definitions.request.name,
+        definition: definitions.request.definition,
+        details: [],
+      }
+    case "error": {
+      const details = [
+        "HTTP 4xx responses are client errors and excluded from Error rate.",
+        "Application error logs and exceptions are not included.",
+      ]
+      if (definitions.error.span_fallback_rule) {
+        details.push(definitions.error.span_fallback_rule)
+      }
+      return {
+        title: definitions.error.name,
+        definition: definitions.error.definition,
+        details,
+      }
+    }
+    case "latency":
+      return {
+        title: definitions.latency.name,
+        definition: definitions.latency.definition,
+        details: [
+          `Server-side latency in seconds (p50/p90/p99). Client latency is excluded.`,
+        ],
+      }
+  }
+}
+
+export function signalInfo(
+  overview: Pick<ServiceOverview, "definitions" | "provenance" | "coverage">,
+  signal: RedSignal,
+): SignalInfo {
+  const info = signalInfoFromDefinitions(overview.definitions, signal)
+  const { provenance, coverage } = overview
+  switch (signal) {
+    case "request": {
+      const details = [`Source: ${describeSignalSource(provenance)}.`]
+      if (provenance.source === "spans") {
+        details.push("Span counts are sampled observations, not extrapolated.")
+      }
+      return { ...info, details: [...details, ...info.details] }
+    }
+    case "error": {
+      const details = [`Source: ${describeSignalSource(provenance)}.`]
+      if (provenance.error_source) {
+        details.push(`Error status source: ${provenance.error_source}.`)
+      }
+      if (coverage.error_status !== "complete") {
+        details.push(
+          `Error status coverage is ${coverage.error_status ?? "unknown"}; error count and rate are shown as —.`,
+        )
+      }
+      return { ...info, details: [...details, ...info.details] }
+    }
+    case "latency": {
+      const details = [
+        `Source: ${describeSignalSource(provenance)}.`,
+        `Latency is normalized to seconds; source units: ${sourceLatencyUnitsLabel(provenance)}.`,
+      ]
+      return { ...info, details: [...details, ...info.details] }
+    }
+  }
+}
+
+export function summarizeRequestRate(
+  summary: ServiceOverviewSummary,
+  coverage: ServiceOverviewCoverage,
+  provenance?: ServiceProvenance,
+): { value: string; detail: string } {
+  if (summary.request_rate == null) {
+    return {
+      value: "—",
+      detail: coverage.source ? "No requests in range" : "No request source",
+    }
+  }
+  const requests = summary.requests ?? 0
+  const sampled = provenance?.source === "spans" || coverage.source === "spans"
+  return {
+    value: formatRate(summary.request_rate),
+    detail: `${formatPlural(requests, "request")}${sampled ? " (sampled)" : ""}`,
+  }
+}
+
+export function summarizeError(
+  summary: ServiceOverviewSummary,
+  coverage: ServiceOverviewCoverage,
+): { value: string; detail: string; secondary?: string } {
+  if (coverage.error_status === "partial") {
+    return { value: "—", detail: "Error status coverage incomplete" }
+  }
+  if (coverage.error_status !== "complete") {
+    return { value: "—", detail: "Error status unavailable" }
+  }
+  if (summary.error_count == null || summary.error_rate == null) {
+    return {
+      value: "—",
+      detail: summary.requests === 0 ? "No requests in range" : "Error data unavailable",
+    }
+  }
+  const secondary =
+    summary.client_error_count == null
+      ? undefined
+      : `${formatPlural(summary.client_error_count, "client error")} excluded`
+  return {
+    value: formatRatio(summary.error_rate),
+    detail: formatPlural(summary.error_count, "failed request"),
+    secondary,
+  }
 }
 
 // ============================================================================
@@ -45,37 +228,34 @@ interface ExploreHrefOptions {
   from: string
   to: string
   signal?: "span" | "log"
-  method?: string | null
-  route?: string | null
+  filters?: SimpleFilter[]
 }
 
 /**
  * Build an Explore URL with a service-scoped query state and the current
- * time range. Optionally narrows to spans/logs and an HTTP endpoint.
+ * time range. Optionally narrows to spans/logs and extra filters.
  */
 export function buildExploreHref({
   service,
   from,
   to,
   signal,
-  method,
-  route,
+  filters = [],
 }: ExploreHrefOptions): string {
-  const filters: SimpleFilter[] = []
+  const allFilters: SimpleFilter[] = []
   if (signal) {
-    filters.push({ field: "meta.signal_type", op: "=", value: signal })
+    allFilters.push({
+      field: "meta.signal_type",
+      op: "=",
+      value: signal,
+    })
   }
-  if (method) {
-    filters.push({ field: "attr.http.request.method", op: "=", value: method })
-  }
-  if (route) {
-    filters.push({ field: "attr.http.route", op: "=", value: route })
-  }
+  allFilters.push(...filters)
 
   const state: QueryBuilderState = {
     mode: "events",
     service,
-    filters,
+    filters: allFilters,
     aggregations: [],
     groupBy: [],
     metrics: [],
@@ -89,6 +269,42 @@ export function buildExploreHref({
   params.set("from", from)
   params.set("to", to)
   return `/explore?${params.toString()}`
+}
+
+/**
+ * Build Explore filters that identify a generalized operation. Returns null
+ * when required operation identity fields are incomplete.
+ */
+export function operationExploreFilters(
+  operation: ServiceOverviewOperation,
+): SimpleFilter[] | null {
+  if (operation.protocol === "http") {
+    if (!operation.http_method || !operation.http_route) return null
+    return [
+      { field: "attr.http.request.method", op: "=", value: operation.http_method },
+      { field: "attr.http.route", op: "=", value: operation.http_route },
+    ]
+  }
+  if (operation.protocol === "rpc") {
+    if (!operation.rpc_service || !operation.rpc_method) return null
+    return [
+      { field: "attr.rpc.service", op: "=", value: operation.rpc_service },
+      { field: "attr.rpc.method", op: "=", value: operation.rpc_method },
+    ]
+  }
+  const spanName = operation.span_name ?? operation.operation
+  return spanName ? [{ field: "name", op: "=", value: spanName }] : null
+}
+
+/**
+ * Build Explore filters for the inbound server spans of an operation.
+ */
+export function operationTraceFilters(
+  operation: ServiceOverviewOperation,
+): SimpleFilter[] | null {
+  const filters = operationExploreFilters(operation)
+  if (filters == null) return null
+  return [{ field: "span.kind", op: "=", value: "server" }, ...filters]
 }
 
 /**
@@ -116,20 +332,25 @@ export interface ServiceCoverageDisplay {
 }
 
 /**
- * Describe a service's coverage state for list/table UIs. Missing server
- * metrics are labelled by the telemetry that is present instead of looking
+ * Describe a service's coverage state for list/table UIs. Missing request
+ * sources are labelled by the telemetry that is present instead of looking
  * like a healthy zero.
  */
 export function describeServiceCoverage(
   coverage: ServiceOverviewCoverage,
+  provenance?: ServiceProvenance,
 ): ServiceCoverageDisplay {
   if (coverage.status === "ok") {
     const warnings: string[] = []
-    if (coverage.route_attrs && coverage.route_attrs !== "complete") {
-      warnings.push(`route attrs ${coverage.route_attrs}`)
+    const isSampled = coverage.source === "spans" || provenance?.source === "spans"
+    if (isSampled) {
+      warnings.push("sampled · approximate")
     }
-    if (coverage.status_codes && coverage.status_codes !== "complete") {
-      warnings.push(`status codes ${coverage.status_codes}`)
+    if (coverage.operation_attrs && coverage.operation_attrs !== "complete") {
+      warnings.push(`operation attrs ${coverage.operation_attrs}`)
+    }
+    if (coverage.error_status && coverage.error_status !== "complete") {
+      warnings.push(`error status ${coverage.error_status}`)
     }
     if (!coverage.traces && !coverage.logs) {
       warnings.push("no traces/logs")
@@ -139,19 +360,19 @@ export function describeServiceCoverage(
       warnings.push("no logs")
     }
     const hasAttributeWarning =
-      (coverage.route_attrs !== null && coverage.route_attrs !== "complete") ||
-      (coverage.status_codes !== null && coverage.status_codes !== "complete")
+      (coverage.operation_attrs !== null && coverage.operation_attrs !== "complete") ||
+      (coverage.error_status !== null && coverage.error_status !== "complete")
     return {
-      label: "HTTP metrics",
+      label: isSampled ? "Server spans (sampled)" : "Request metrics",
       detail: warnings.join(" · "),
-      tone: hasAttributeWarning ? "warning" : "ok",
+      tone: hasAttributeWarning || isSampled ? "warning" : "ok",
     }
   }
 
   switch (coverage.status) {
     case "missing_server_metric": {
       const hasMetrics = coverage.has_metrics ?? false
-      let label = "No server metric"
+      let label = "No request source"
       if (coverage.traces && coverage.logs) {
         label = hasMetrics ? "Traces + logs + metrics" : "Traces + logs"
       } else if (coverage.traces) {
@@ -161,7 +382,11 @@ export function describeServiceCoverage(
       } else if (hasMetrics) {
         label = "Other metrics"
       }
-      return { label, detail: "No HTTP server metric", tone: "warning" }
+      return {
+        label,
+        detail: "No request metric or server span",
+        tone: "warning",
+      }
     }
     case "stale":
       return { label: "Stale", detail: "No telemetry in range", tone: "warning" }
@@ -182,10 +407,10 @@ export function coverageSortRank(status: ServiceCoverageStatus): number {
 }
 
 /**
- * 5xx figures are only trustworthy when every request has a status code.
+ * Error figures are only trustworthy when error-status coverage is complete.
  */
 export function canDisplayErrorMetrics(coverage: ServiceOverviewCoverage): boolean {
-  return coverage.status_codes === "complete"
+  return coverage.error_status === "complete"
 }
 
 export function buildServiceHref(

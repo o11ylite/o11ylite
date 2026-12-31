@@ -1,5 +1,6 @@
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { TimeSeriesChart } from "@/components/results/time-series/time-series-chart"
+import { latencyUnit } from "@/lib/service-overview"
 import type { ServiceOverview, TimeSeriesQueryResult } from "@/types"
 
 function rateChartData(overview: ServiceOverview): TimeSeriesQueryResult {
@@ -21,11 +22,11 @@ function rateChartData(overview: ServiceOverview): TimeSeriesQueryResult {
 }
 
 function latencyChartData(overview: ServiceOverview): TimeSeriesQueryResult | null {
-  const unit = overview.metric.unit ?? overview.summary.latency_unit
+  const unit = latencyUnit(overview.summary, overview.provenance)
   const quantiles = [
-    { key: "latency_p50", name: "p50" },
-    { key: "latency_p90", name: "p90" },
-    { key: "latency_p99", name: "p99" },
+    { key: "latency_p50", name: "Latency p50" },
+    { key: "latency_p90", name: "Latency p90" },
+    { key: "latency_p99", name: "Latency p99" },
   ] as const
 
   const series = quantiles
@@ -73,7 +74,7 @@ export function ServiceOverviewCharts({ overview }: { overview: ServiceOverview 
         <Card>
           <CardHeader>
             <CardTitle className="text-sm font-medium">
-              Latency quantiles over time
+              Request latency quantiles over time
             </CardTitle>
           </CardHeader>
           <CardContent>

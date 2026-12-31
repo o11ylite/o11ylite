@@ -393,12 +393,7 @@
         (is (= ["http.server.request.duration"] (:metrics provenance)))
         (is (= "complete" (:sampling provenance)))
         (is (false? (:approximate provenance)))
-        (is (= ["s"] (:source_latency_units provenance)))
-        (is (= 0 (:error_5xx_count summary)))
-        (is (= 0.0 (:error_5xx_ratio summary)))
-        (is (true? (:server_metric coverage)))
-        (is (= "complete" (:route_attrs coverage)))
-        (is (= "complete" (:status_codes coverage)))))
+        (is (= ["s"] (:source_latency_units provenance)))))
 
     (testing "orders-api applies error/client-error classification and operation coverage"
       (let [orders (-find-service services "orders-api")
@@ -418,10 +413,7 @@
         (is (= "metrics" (:source coverage)))
         (is (= "partial" (:operation_attrs coverage)))
         (is (= "complete" (:error_status coverage)))
-        (is (some #{"missing_operation_attrs"} (:issues coverage)))
-        (is (= 6 (:error_5xx_count summary)))
-        (is (< (Math/abs (- (:error_5xx_ratio summary) (/ 6.0 11.0))) 1e-9))
-        (is (= "partial" (:route_attrs coverage)))))
+        (is (some #{"missing_operation_attrs"} (:issues coverage)))))
 
     (testing "malformed histogram bucket vectors are excluded from batch quantiles"
       (let [entry (-find-service services "mixed-bucket-service")
@@ -465,9 +457,7 @@
         (is (= "metrics" (:source provenance)))
         (is (= ["rpc"] (:protocols provenance)))
         (is (= ["rpc.server.call.duration"] (:metrics provenance)))
-        (is (= ["ms"] (:source_latency_units provenance)))
-        (is (nil? (:error_5xx_count summary)))
-        (is (nil? (:error_5xx_ratio summary))))
+        (is (= ["ms"] (:source_latency_units provenance))))
 
       (let [legacy (-find-service services "rpc-legacy-service")
             summary (:summary legacy)
@@ -533,10 +523,7 @@
         (is (= "spans" (:source coverage)))
         (is (= "complete" (:operation_attrs coverage)))
         (is (= "complete" (:error_status coverage)))
-        (is (= ["http" "rpc"] (:protocols provenance)))
-        (is (false? (:server_metric coverage)))
-        (is (nil? (:error_5xx_count summary)))
-        (is (nil? (:error_5xx_ratio summary)))))
+        (is (= ["http" "rpc"] (:protocols provenance)))))
 
     (testing "telemetry-only services report missing server metric without zeroes"
       (doseq [[service-name expected]

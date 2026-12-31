@@ -18,14 +18,61 @@ export type ServiceCoverageStatus =
 
 export type ServiceAttrCoverage = "complete" | "partial" | "missing"
 
+export type ServiceSignalSource = "metrics" | "spans"
+
+export interface ServiceErrorRule {
+  protocol: string
+  attribute?: string
+  attributes?: string[]
+  match: string
+  class: string
+  fallback?: boolean
+}
+
+export interface ServiceRedDefinitions {
+  request: {
+    name: string
+    definition: string
+    source_priority: string[]
+  }
+  error: {
+    name: string
+    definition: string
+    rules: ServiceErrorRule[]
+    span_fallback_rule?: string
+    client_errors_excluded: boolean
+    application_errors_included: boolean
+  }
+  latency: {
+    name: string
+    definition: string
+    unit: string
+    quantiles: string[]
+    source_priority: string[]
+  }
+}
+
+export interface ServiceProvenance {
+  source: ServiceSignalSource | null
+  protocols: string[]
+  metrics: string[]
+  sampling: "complete" | "sampled" | "unknown"
+  approximate: boolean
+  latency_unit: string | null
+  source_latency_units: string[]
+  request_source: string | null
+  error_source: string | null
+  latency_source: string | null
+}
+
 export interface ServiceOverviewCoverage {
   status: ServiceCoverageStatus
-  server_metric: boolean
+  source: ServiceSignalSource | null
   traces: boolean
   logs: boolean
   has_metrics?: boolean
-  route_attrs: ServiceAttrCoverage | null
-  status_codes: ServiceAttrCoverage | null
+  operation_attrs: ServiceAttrCoverage | null
+  error_status: ServiceAttrCoverage | null
   last_activity_at: number | null
   issues: string[]
 }
@@ -33,8 +80,10 @@ export interface ServiceOverviewCoverage {
 export interface ServiceOverviewSummary {
   requests: number | null
   request_rate: number | null
-  error_5xx_count: number | null
-  error_5xx_ratio: number | null
+  error_count: number | null
+  error_rate: number | null
+  client_error_count: number | null
+  client_error_rate: number | null
   latency_p50: number | null
   latency_p90: number | null
   latency_p99: number | null
@@ -45,20 +94,29 @@ export interface ServiceOverviewPoint {
   timestamp: number
   requests: number
   request_rate: number
-  error_5xx_count: number | null
-  error_5xx_ratio: number | null
+  error_count: number | null
+  error_rate: number | null
+  client_error_count: number | null
+  client_error_rate: number | null
   latency_p50: number | null
   latency_p90: number | null
   latency_p99: number | null
 }
 
-export interface ServiceOverviewEndpoint {
-  method: string | null
-  route: string | null
+export interface ServiceOverviewOperation {
+  protocol: string
+  operation: string | null
+  http_method: string | null
+  http_route: string | null
+  rpc_service: string | null
+  rpc_method: string | null
+  span_name: string | null
   requests: number
   request_rate: number
-  error_5xx_count: number | null
-  error_5xx_ratio: number | null
+  error_count: number | null
+  error_rate: number | null
+  client_error_count: number | null
+  client_error_rate: number | null
   latency_p50: number | null
   latency_p90: number | null
   latency_p99: number | null
@@ -71,14 +129,12 @@ export interface ServiceOverview {
     end_ms: number
     bucket_ms: number
   }
-  metric: {
-    name: string
-    unit: string | null
-  }
+  definitions: ServiceRedDefinitions
+  provenance: ServiceProvenance
   coverage: ServiceOverviewCoverage
   summary: ServiceOverviewSummary
   series: ServiceOverviewPoint[]
-  endpoints: ServiceOverviewEndpoint[]
+  operations: ServiceOverviewOperation[]
   latest_trace: {
     trace_id: string
     timestamp: number
@@ -88,6 +144,7 @@ export interface ServiceOverview {
 export interface ServiceSummaryEntry {
   name: string
   summary: ServiceOverviewSummary
+  provenance: ServiceProvenance
   coverage: ServiceOverviewCoverage
   last_telemetry_at: number | null
 }
@@ -97,6 +154,7 @@ export interface ServicesSummaryResponse {
     start_ms: number
     end_ms: number
   }
+  definitions: ServiceRedDefinitions
   services: ServiceSummaryEntry[]
 }
 

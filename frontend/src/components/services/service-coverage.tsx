@@ -8,6 +8,8 @@ import { formatDateTime } from "@/lib/datetime"
 import {
   buildExploreHref,
   buildServiceTraceHref,
+  describeSignalSource,
+  protocolLabel,
 } from "@/lib/service-overview"
 import type { ServiceOverview } from "@/types"
 
@@ -21,7 +23,7 @@ function coverageMessage(overview: ServiceOverview): string {
         ? `No telemetry in this range. Last activity: ${formatDateTime(coverage.last_activity_at)}.`
         : "No telemetry in this range, but this service has historical telemetry outside it."
     case "missing_server_metric":
-      return "This service has telemetry in range, but no http.server.request.duration metric. Request rate, 5xx ratio, and latency are unavailable."
+      return "This service has telemetry in range, but no supported server request metric or server span. Request rate, error rate, and latency are unavailable."
     default:
       return ""
   }
@@ -38,16 +40,16 @@ export function ServiceCoveragePanel({
   from: string
   to: string
 }) {
-  const { coverage, latest_trace } = overview
+  const { coverage, latest_trace, provenance } = overview
   const tracesHref = buildExploreHref({ service, from, to, signal: "span" })
   const logsHref = buildExploreHref({ service, from, to, signal: "log" })
   const traceFrom = new Date(overview.window.start_ms).toISOString()
   const traceTo = new Date(overview.window.end_ms).toISOString()
   const message = coverageMessage(overview)
-  const routeAttrsIncomplete =
-    coverage.server_metric && coverage.route_attrs !== "complete"
-  const statusCodesIncomplete =
-    coverage.server_metric && coverage.status_codes !== "complete"
+  const operationAttrsIncomplete =
+    coverage.source !== null && coverage.operation_attrs !== "complete"
+  const errorStatusIncomplete =
+    coverage.source !== null && coverage.error_status !== "complete"
 
   return (
     <Card>
@@ -75,46 +77,68 @@ export function ServiceCoveragePanel({
         )}
 
         <div className="flex flex-wrap gap-2">
-          <Badge variant={coverage.server_metric ? "secondary" : "destructive"}>
-            Server metric: {coverage.server_metric ? "Available" : "Missing"}
+          <Badge
+            variant={
+              coverage.source === "metrics"
+                ? "secondary"
+                : coverage.source === "spans"
+                  ? "outline"
+                  : "destructive"
+            }
+          >
+            Request metrics:{" "}
+            {coverage.source === "metrics" ? "Available" : "Missing"}
           </Badge>
+          {coverage.source === "spans" && (
+            <Badge variant="secondary">Server spans (sampled): Available</Badge>
+          )}
           <Badge variant={coverage.traces ? "secondary" : "outline"}>
             Traces: {coverage.traces ? "Available" : "Missing"}
           </Badge>
           <Badge variant={coverage.logs ? "secondary" : "outline"}>
             Logs: {coverage.logs ? "Available" : "Missing"}
           </Badge>
-          {coverage.route_attrs !== null && (
+          {coverage.operation_attrs !== null && (
             <Badge
               variant={
-                coverage.route_attrs === "complete" ? "secondary" : "destructive"
+                coverage.operation_attrs === "complete" ? "secondary" : "destructive"
               }
             >
-              Route attrs: {coverage.route_attrs}
+              Operation attrs: {coverage.operation_attrs}
             </Badge>
           )}
-          {coverage.status_codes !== null && (
+          {coverage.error_status !== null && (
             <Badge
               variant={
-                coverage.status_codes === "complete" ? "secondary" : "destructive"
+                coverage.error_status === "complete" ? "secondary" : "destructive"
               }
             >
-              Status codes: {coverage.status_codes}
+              Error status: {coverage.error_status}
             </Badge>
           )}
         </div>
 
-        {routeAttrsIncomplete && (
+        <p className="text-sm text-muted-foreground">
+          Source: {describeSignalSource(provenance)}
+          {provenance.protocols.length > 0 &&
+            ` · Protocols: ${provenance.protocols.map(protocolLabel).join(", ")}`}
+          {provenance.source_latency_units.length > 0 &&
+            ` · Source latency units: ${provenance.source_latency_units.join(", ")}`}
+        </p>
+
+        {operationAttrsIncomplete && (
           <p className="text-sm text-muted-foreground">
-            Some series are missing http.request.method or http.route; those
-            requests are grouped under “Unknown”.
+            Some requests are missing HTTP method/route, RPC service/method, or
+            span name. Partial identities keep the fields that are available;
+            only requests with no operation identity appear under “Unknown
+            operation”.
           </p>
         )}
-        {statusCodesIncomplete && (
+        {errorStatusIncomplete && (
           <p className="text-sm text-muted-foreground">
-            {coverage.status_codes === "partial"
-              ? "Some requests are missing http.response.status_code; 5xx count and ratio are hidden because partial status coverage would undercount failures."
-              : "Some series are missing http.response.status_code; 5xx metrics are omitted rather than reported as zero."}
+            {coverage.error_status === "partial"
+              ? "Some requests are missing error status attributes; error count and rate are hidden because partial coverage would undercount failures."
+              : "Some requests are missing error status attributes; error metrics are omitted rather than reported as zero."}
           </p>
         )}
 
