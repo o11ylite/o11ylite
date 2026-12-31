@@ -7,7 +7,7 @@ Query spans, logs, and traces stored in o11ylite.
 | Method | Path                 | Description                              |
 |--------|----------------------|------------------------------------------|
 | GET    | `/api/events/fields` | List all queryable fields with types      |
-| GET    | `/api/services`      | List all known service names              |
+| GET    | `/api/services`      | List discoverable service names (excludes `unknown_service`, blank names) |
 | POST   | `/api/query/events`  | Query events (table, time series, trace) |
 
 All endpoints require `Authorization: Bearer <token>`.
