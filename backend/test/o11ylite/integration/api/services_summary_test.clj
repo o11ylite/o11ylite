@@ -150,6 +150,171 @@
                            "http.route" "/x"}
               :status :ok}]})
 
+  (h/export-traces!
+    {:service-name "internal-span-service"
+     :tracer-name "test"
+     :spans [{:trace-id "00000000000000000000000000000002"
+              :span-id "0000000000000002"
+              :name "background job"
+              :kind :internal
+              :start-time-ns (* (+ fixture-start 1000) 1000000)
+              :end-time-ns (* (+ fixture-start 1100) 1000000)
+              :status :ok}]})
+
+  (h/export-traces!
+    {:service-name "span-fallback-service"
+     :tracer-name "test"
+     :spans [{:trace-id "00000000000000000000000000000003"
+              :span-id "0000000000000003"
+              :name "GET /span"
+              :kind :server
+              :start-time-ns (* (+ fixture-start 1000) 1000000)
+              :end-time-ns (* (+ fixture-start 1010) 1000000)
+              :attributes {"http.request.method" "GET"
+                           "http.route" "/span"
+                           "http.response.status_code" 200}
+              :status :ok}
+             {:trace-id "00000000000000000000000000000003"
+              :span-id "0000000000000004"
+              :name "GET /span"
+              :kind :server
+              :start-time-ns (* (+ fixture-start 2000) 1000000)
+              :end-time-ns (* (+ fixture-start 2030) 1000000)
+              :attributes {"http.request.method" "GET"
+                           "http.route" "/span"
+                           "http.response.status_code" 500}
+              :status :error}
+             {:trace-id "00000000000000000000000000000003"
+              :span-id "0000000000000005"
+              :name "POST /span"
+              :kind :server
+              :start-time-ns (* (+ fixture-start 3000) 1000000)
+              :end-time-ns (* (+ fixture-start 3020) 1000000)
+              :attributes {"http.request.method" "POST"
+                           "http.route" "/span"
+                           "http.response.status_code" 404}
+              :status :ok}
+             {:trace-id "00000000000000000000000000000003"
+              :span-id "0000000000000006"
+              :name "GET downstream"
+              :kind :client
+              :start-time-ns (* (+ fixture-start 4000) 1000000)
+              :end-time-ns (* (+ fixture-start 4999) 1000000)
+              :status :error}
+             {:trace-id "00000000000000000000000000000003"
+              :span-id "0000000000000007"
+              :name "internal work"
+              :kind :internal
+              :start-time-ns (* (+ fixture-start 5000) 1000000)
+              :end-time-ns (* (+ fixture-start 5888) 1000000)
+              :status :error}]})
+
+  (h/export-traces!
+    {:service-name "status-only-spans-service"
+     :tracer-name "test"
+     :spans [{:trace-id "0000000000000000000000000000000b"
+              :span-id "000000000000001b"
+              :name "status-only-http-error"
+              :kind :server
+              :start-time-ns (* (+ fixture-start 1000) 1000000)
+              :end-time-ns (* (+ fixture-start 1010) 1000000)
+              :attributes {"http.response.status_code" 503}
+              :status :unset}
+             {:trace-id "0000000000000000000000000000000b"
+              :span-id "000000000000001c"
+              :name "status-only-http-client"
+              :kind :server
+              :start-time-ns (* (+ fixture-start 2000) 1000000)
+              :end-time-ns (* (+ fixture-start 2020) 1000000)
+              :attributes {"http.response.status_code" 404}
+              :status :error}
+             {:trace-id "0000000000000000000000000000000b"
+              :span-id "000000000000001d"
+              :name "status-only-rpc-error"
+              :kind :server
+              :start-time-ns (* (+ fixture-start 3000) 1000000)
+              :end-time-ns (* (+ fixture-start 3030) 1000000)
+              :attributes {"rpc.grpc.status_code" "2"}
+              :status :unset}]})
+
+  (h/export-metrics!
+    {:service-name "rpc-service"
+     :meter-name "test-meter"
+     :metrics [(h/build-histogram-metric
+                 {:name "rpc.server.call.duration"
+                  :description "RPC server call duration"
+                  :unit "ms"
+                  :temporality :delta
+                  :boundaries [10 20 30]
+                  :data-points
+                  [{:bucket-counts [1 2 0 0] :count 3 :sum 30
+                    :time-ns (* (+ fixture-start 1000) 1000000)
+                    :attributes {"rpc.service" "orders.OrderService"
+                                 "rpc.method" "GetOrder"
+                                 "rpc.grpc.status_code" "0"}}
+                   {:bucket-counts [0 0 4 1] :count 5 :sum 130
+                    :time-ns (* (+ fixture-start 1000) 1000000)
+                    :attributes {"rpc.service" "orders.OrderService"
+                                 "rpc.method" "GetOrder"
+                                 "rpc.grpc.status_code" "2"}}
+                   {:bucket-counts [2 0 0 0] :count 2 :sum 10
+                    :time-ns (* (+ fixture-start 1000) 1000000)
+                    :attributes {"rpc.service" "orders.OrderService"
+                                 "rpc.method" "ListOrders"
+                                 "rpc.response.status_code" "OK"}}]})]})
+
+  (h/export-metrics!
+    {:service-name "rpc-legacy-service"
+     :meter-name "test-meter"
+     :metrics [(h/build-histogram-metric
+                 {:name "rpc.server.duration"
+                  :description "Legacy RPC server duration"
+                  :unit "ms"
+                  :temporality :delta
+                  :boundaries [10 20 30]
+                  :data-points
+                  [{:bucket-counts [1 0 0 0] :count 1 :sum 5
+                    :time-ns (* (+ fixture-start 1000) 1000000)
+                    :attributes {"rpc.service" "legacy.LegacyService"
+                                 "rpc.method" "Call"
+                                 "rpc.grpc.status_code" "0"}}
+                   {:bucket-counts [0 0 1 0] :count 1 :sum 25
+                    :time-ns (* (+ fixture-start 1000) 1000000)
+                    :attributes {"rpc.service" "legacy.LegacyService"
+                                 "rpc.method" "Call"
+                                 "rpc.grpc.status_code" "9"}}]})]})
+
+  (-export-histogram!
+    "dual-signal-service"
+    [{:bucket-counts (-bucket-counts 2) :count 2 :sum 20
+      :attributes {"http.request.method" "GET"
+                   "http.route" "/dual"
+                   "http.response.status_code" "200"}}])
+
+  (h/export-traces!
+    {:service-name "dual-signal-service"
+     :tracer-name "test"
+     :spans [{:trace-id "00000000000000000000000000000004"
+              :span-id "0000000000000008"
+              :name "GET /dual"
+              :kind :server
+              :start-time-ns (* (+ fixture-start 1000) 1000000)
+              :end-time-ns (* (+ fixture-start 1100) 1000000)
+              :attributes {"http.request.method" "GET"
+                           "http.route" "/dual"
+                           "http.response.status_code" 500}
+              :status :error}
+             {:trace-id "00000000000000000000000000000004"
+              :span-id "0000000000000009"
+              :name "GET /dual"
+              :kind :server
+              :start-time-ns (* (+ fixture-start 1200) 1000000)
+              :end-time-ns (* (+ fixture-start 1300) 1000000)
+              :attributes {"http.request.method" "GET"
+                           "http.route" "/dual"
+                           "http.response.status_code" 200}
+              :status :ok}]})
+
   (h/export-logs!
     {:service-name "logs-only-service"
      :logger-name "test"
@@ -281,10 +446,102 @@
         (is (= "complete" (:operation_attrs coverage)))
         (is (= "complete" (:error_status coverage)))))
 
+    (testing "RPC metrics support gRPC status, aliases, and unit conversion"
+      (let [rpc (-find-service services "rpc-service")
+            summary (:summary rpc)
+            coverage (:coverage rpc)
+            provenance (:provenance rpc)]
+        (is (= 10 (:requests summary)))
+        (is (= 5 (:error_count summary)))
+        (is (< (Math/abs (- (:error_rate summary) 0.5)) 1e-9))
+        (is (nil? (:client_error_count summary)))
+        (is (nil? (:client_error_rate summary)))
+        (is (= "s" (:latency_unit summary)))
+        (is (-approx? 0.02 (:latency_p50 summary)))
+        (is (-approx? 0.03 (:latency_p90 summary)))
+        (is (= "metrics" (:source coverage)))
+        (is (= "complete" (:operation_attrs coverage)))
+        (is (= "complete" (:error_status coverage)))
+        (is (= "metrics" (:source provenance)))
+        (is (= ["rpc"] (:protocols provenance)))
+        (is (= ["rpc.server.call.duration"] (:metrics provenance)))
+        (is (= ["ms"] (:source_latency_units provenance)))
+        (is (nil? (:error_5xx_count summary)))
+        (is (nil? (:error_5xx_ratio summary))))
+
+      (let [legacy (-find-service services "rpc-legacy-service")
+            summary (:summary legacy)
+            provenance (:provenance legacy)]
+        (is (= 2 (:requests summary)))
+        (is (= 1 (:error_count summary)))
+        (is (< (Math/abs (- (:error_rate summary) 0.5)) 1e-9))
+        (is (= ["rpc.server.duration"] (:metrics provenance)))
+        (is (= ["ms"] (:source_latency_units provenance)))))
+
+    (testing "server spans are the fallback when no server metric exists"
+      (let [traces-only (-find-service services "traces-only-service")
+            summary (:summary traces-only)
+            coverage (:coverage traces-only)
+            provenance (:provenance traces-only)]
+        (is (= "ok" (:status coverage)))
+        (is (= "spans" (:source coverage)))
+        (is (= 1 (:requests summary)))
+        (is (= 0 (:error_count summary)))
+        (is (= 0.0 (:error_rate summary)))
+        (is (-approx? 0.1 (:latency_p50 summary)))
+        (is (= "spans" (:source provenance)))
+        (is (= ["http"] (:protocols provenance)))
+        (is (= "sampled" (:sampling provenance)))
+        (is (true? (:approximate provenance)))
+        (is (= ["ms"] (:source_latency_units provenance))))
+
+      (let [span-service (-find-service services "span-fallback-service")
+            summary (:summary span-service)
+            coverage (:coverage span-service)]
+        (is (= 3 (:requests summary)))
+        (is (= 1 (:error_count summary)))
+        (is (< (Math/abs (- (:error_rate summary) (/ 1.0 3.0))) 1e-9))
+        (is (= 1 (:client_error_count summary)))
+        (is (< (Math/abs (- (:client_error_rate summary) (/ 1.0 3.0))) 1e-9))
+        (is (-approx? 0.02 (:latency_p50 summary)))
+        (is (= "ok" (:status coverage)))
+        (is (= "spans" (:source coverage)))
+        (is (= "complete" (:operation_attrs coverage)))
+        (is (= "complete" (:error_status coverage)))))
+
+    (testing "protocol metrics take precedence over server spans without double counting"
+      (let [dual (-find-service services "dual-signal-service")
+            summary (:summary dual)
+            coverage (:coverage dual)]
+        (is (= 2 (:requests summary)))
+        (is (= 0 (:error_count summary)))
+        (is (= 0.0 (:error_rate summary)))
+        (is (= "metrics" (:source coverage)))
+        (is (= ["http"] (get-in dual [:provenance :protocols])))))
+
+    (testing "status-only HTTP/RPC spans classify errors in batch summaries"
+      (let [entry (-find-service services "status-only-spans-service")
+            summary (:summary entry)
+            coverage (:coverage entry)
+            provenance (:provenance entry)]
+        (is (= 3 (:requests summary)))
+        (is (= 2 (:error_count summary)))
+        (is (< (Math/abs (- (:error_rate summary) (/ 2.0 3.0))) 1e-9))
+        (is (= 1 (:client_error_count summary)))
+        (is (< (Math/abs (- (:client_error_rate summary) (/ 1.0 3.0))) 1e-9))
+        (is (= "ok" (:status coverage)))
+        (is (= "spans" (:source coverage)))
+        (is (= "complete" (:operation_attrs coverage)))
+        (is (= "complete" (:error_status coverage)))
+        (is (= ["http" "rpc"] (:protocols provenance)))
+        (is (false? (:server_metric coverage)))
+        (is (nil? (:error_5xx_count summary)))
+        (is (nil? (:error_5xx_ratio summary)))))
+
     (testing "telemetry-only services report missing server metric without zeroes"
       (doseq [[service-name expected]
-              [["traces-only-service" {:traces true :logs false}]
-               ["logs-only-service" {:traces false :logs true}]
+              [["logs-only-service" {:traces false :logs true}]
+               ["internal-span-service" {:traces true :logs false}]
                ["gauge-only-service" {:traces false :logs false}]]]
         (let [entry (-find-service services service-name)
               summary (:summary entry)

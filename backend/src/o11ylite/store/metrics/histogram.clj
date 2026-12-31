@@ -31,6 +31,78 @@
       (vec (apply map + valid-counts)))))
 
 ;; ---------------------------------------------------------
+;; Bucket Rebucketing
+
+(defn rebucket-counts
+  "Rebucket explicit histogram counts from `source-boundaries` onto
+   `target-boundaries`. Both boundary vectors must be sorted ascending and
+   `counts` must have one entry per source bucket (including the open-ended
+   bucket). Finite source buckets are distributed uniformly across overlapping
+   target buckets; the open-ended final source bucket maps to the final target
+   bucket. Returns nil for invalid inputs."
+  [source-boundaries counts target-boundaries]
+  (let [source-b (mapv double source-boundaries)
+        target-b (mapv double target-boundaries)
+        counts (when counts (mapv double counts))
+        n (count source-b)
+        m (count target-b)]
+    (when (and (seq source-b)
+               (seq target-b)
+               counts
+               (= (count counts) (inc n)))
+      (if (= source-b target-b)
+        counts
+        (let [target-counts (double-array (inc m))
+              target-intervals (mapv (fn [j]
+                                       (let [upper (nth target-b j)
+                                             lower (if (zero? j)
+                                                     (if (pos? upper) 0.0 upper)
+                                                     (nth target-b (dec j)))]
+                                         [lower upper]))
+                                     (range m))]
+          (dotimes [i n]
+            (let [c (nth counts i)
+                  upper (nth source-b i)
+                  lower (if (zero? i)
+                          (if (pos? upper) 0.0 upper)
+                          (nth source-b (dec i)))
+                  width (- upper lower)]
+              (when (not= 0.0 c)
+                (if (pos? width)
+                  (let [remaining
+                        (reduce
+                          (fn [rem [j [t-lower t-upper]]]
+                            (let [overlap (- (min upper t-upper)
+                                             (max lower t-lower))]
+                              (if (pos? overlap)
+                                (let [share (* c (/ overlap width))]
+                                  (aset target-counts j
+                                        (+ (aget target-counts j) share))
+                                  (- rem share))
+                                rem)))
+                          c
+                          (map-indexed vector target-intervals))
+                        boundary-idx (first (keep-indexed
+                                              (fn [j b] (when (== b upper) j))
+                                              target-b))]
+                    (when (> (Math/abs (double remaining)) 1e-9)
+                      (if boundary-idx
+                        (aset target-counts boundary-idx
+                              (+ (aget target-counts boundary-idx) remaining))
+                        (aset target-counts m
+                              (+ (aget target-counts m) remaining)))))
+                  (if-let [boundary-idx (first (keep-indexed
+                                                 (fn [j b] (when (== b upper) j))
+                                                 target-b))]
+                    (aset target-counts boundary-idx
+                          (+ (aget target-counts boundary-idx) c))
+                    (aset target-counts m (+ (aget target-counts m) c)))))))
+          (let [c (nth counts n)]
+            (when (not= 0.0 c)
+              (aset target-counts m (+ (aget target-counts m) c))))
+          (vec target-counts))))))
+
+;; ---------------------------------------------------------
 ;; Quantile Interpolation
 
 (defn quantile
@@ -90,6 +162,9 @@
 
   (quantile [10 20 30] [4 8 4 4] 0.9)
   ;; => 30.0
+
+  (rebucket-counts [10 20 30] [4 8 4 4] [10 15 20 30])
+  ;; => [4.0 4.0 4.0 4.0 4.0]
 
   #_()) ; End of rich comment block
 ;; ---------------------------------------------------------
