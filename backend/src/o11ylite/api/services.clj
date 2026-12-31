@@ -6,6 +6,7 @@
 ;;
 ;; Endpoints:
 ;;   GET /api/services                          - List discoverable services
+;;   GET /api/services/summary                  - Batch service summary
 ;;   GET /api/services/:service/overview        - Service overview
 ;; ---------------------------------------------------------
 
@@ -36,14 +37,11 @@
       (catch NumberFormatException _
         nil))))
 
-(defn- -parse-overview-params
-  "Validate overview query params. Returns {:start :end :bucket-ms} or
-   {:error message}."
+(defn- -parse-time-range
+  "Validate start/end query params. Returns {:start :end} or {:error message}."
   [request]
   (let [start (-parse-epoch-ms (get-in request [:query-params "start"]))
-        end (-parse-epoch-ms (get-in request [:query-params "end"]))
-        bucket-raw (get-in request [:query-params "bucket_ms"])
-        bucket-ms (when bucket-raw (-parse-epoch-ms bucket-raw))]
+        end (-parse-epoch-ms (get-in request [:query-params "end"]))]
     (cond
       (nil? start)
       {:error "start must be a non-negative epoch millisecond integer"}
@@ -54,11 +52,37 @@
       (<= end start)
       {:error "end must be greater than start"}
 
-      (and bucket-raw (or (nil? bucket-ms) (zero? bucket-ms)))
-      {:error "bucket_ms must be a positive integer"}
-
       :else
-      {:start start :end end :bucket-ms bucket-ms})))
+      {:start start :end end})))
+
+(defn- -parse-overview-params
+  "Validate overview query params. Returns {:start :end :bucket-ms} or
+   {:error message}."
+  [request]
+  (let [range (-parse-time-range request)]
+    (if (:error range)
+      range
+      (let [bucket-raw (get-in request [:query-params "bucket_ms"])
+            bucket-ms (when bucket-raw (-parse-epoch-ms bucket-raw))]
+        (cond
+          (and bucket-raw (or (nil? bucket-ms) (zero? bucket-ms)))
+          {:error "bucket_ms must be a positive integer"}
+
+          :else
+          (assoc range :bucket-ms bucket-ms))))))
+
+(defn- -summary-handler
+  "Get a batch summary for all discoverable services over a time range."
+  [duckdb sqlite]
+  (fn [request]
+    (let [params (-parse-time-range request)]
+      (if-let [error (:error params)]
+        (response/json 400 {:error error})
+        (response/json 200 (overview/services-summary
+                             duckdb
+                             sqlite
+                             (:start params)
+                             (:end params)))))))
 
 (defn- -overview-handler
   "Get service overview for a service and time range.
@@ -91,6 +115,7 @@
   [{:keys [sqlite duckdb]}]
   [["/services"
     ["" {:get {:handler (-list-handler sqlite)}}]
+    ["/summary" {:get {:handler (-summary-handler duckdb sqlite)}}]
     ["/:service/overview" {:get {:handler (-overview-handler duckdb sqlite)}}]]])
 
 ;; ---------------------------------------------------------

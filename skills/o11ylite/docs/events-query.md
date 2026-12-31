@@ -8,6 +8,7 @@ Query spans, logs, and traces stored in o11ylite.
 |--------|-------------------------------------------|------------------------------------------|
 | GET    | `/api/events/fields`                      | List all queryable fields with types      |
 | GET    | `/api/services`                           | List discoverable service names (excludes `unknown_service`, blank names) |
+| GET    | `/api/services/summary`                   | Batch summary for all services in a time range |
 | GET    | `/api/services/:service/overview`         | Service overview for a time range         |
 | POST   | `/api/query/events`                       | Query events (table, time series, trace) |
 
@@ -25,11 +26,24 @@ Returns request count/rate, 5xx count/ratio, latency p50/p90/p99 (from
 
 - `coverage.status`: `ok`, `no_data`, `missing_server_metric`, or `stale`
 - `coverage.traces` / `coverage.logs`: presence of spans/logs in the window
+- `coverage.has_metrics`: any metric rows in the window (mixed-signal coverage labels)
 - `coverage.route_attrs` / `coverage.status_codes`: `complete`, `partial`, or `missing`
 - `coverage.last_activity_at` and `coverage.issues`
 
 Values that cannot be derived are `null` (never fabricated zero). Responses include
 `latest_trace` when spans exist; unknown services return 404 `service_not_found`.
+
+### Batch service summary
+
+`GET /api/services/summary?start=<epoch_ms>&end=<epoch_ms>`
+
+Returns one response for all discoverable services over the range:
+`{"window": {"start_ms", "end_ms"}, "services": [{"name", "summary", "coverage", "last_telemetry_at"}]}`.
+`summary` has request count/rate, 5xx count/ratio, and p50/p90/p99; services
+without `http.server.request.duration` histogram data have `null` summary values.
+`coverage.status` distinguishes `ok`, `missing_server_metric`, `stale`, and
+`no_data`, with `traces`/`logs`/`has_metrics` flags; `last_telemetry_at` is the latest stored
+metric/event timestamp for the service (or `null`).
 
 ---
 

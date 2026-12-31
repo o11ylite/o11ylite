@@ -86,3 +86,18 @@
     (is (histogram-query/percentile-agg? "p50"))
     (is (histogram-query/percentile-agg? "p99"))
     (is (not (histogram-query/percentile-agg? "avg")))))
+
+(deftest quantiles-from-merged-counts-test
+  (testing "computes all percentiles from one merged count vector"
+    (is (= {:latency_p50 17.5
+            :latency_p90 30.0
+            :latency_p99 30.0}
+           (histogram-query/quantiles-from-merged-counts
+             {:hist_boundaries [10 20 30]}
+             [4 8 4 4]))))
+
+  (testing "returns nil values when boundaries or observations are missing"
+    (is (= {:latency_p50 nil :latency_p90 nil :latency_p99 nil}
+           (histogram-query/quantiles-from-merged-counts
+             {:hist_boundaries [10 20 30]}
+             [0 0 0 0])))))

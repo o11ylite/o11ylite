@@ -1,6 +1,11 @@
 import { createUnitFormatter } from "@/lib/format-metric-value"
 import { urlSafeEncode } from "@/lib/url-codec"
-import type { QueryBuilderState, SimpleFilter } from "@/types"
+import type {
+  QueryBuilderState,
+  ServiceCoverageStatus,
+  ServiceOverviewCoverage,
+  SimpleFilter,
+} from "@/types"
 
 // ============================================================================
 // Service Overview Formatting
@@ -96,4 +101,102 @@ export function buildServiceTraceHref(
 ): string {
   const params = new URLSearchParams({ from, to })
   return `/trace/${encodeURIComponent(traceId)}?${params.toString()}`
+}
+
+// ============================================================================
+// Coverage Display For Services List
+// ============================================================================
+
+export type CoverageTone = "ok" | "warning" | "muted"
+
+export interface ServiceCoverageDisplay {
+  label: string
+  detail: string
+  tone: CoverageTone
+}
+
+/**
+ * Describe a service's coverage state for list/table UIs. Missing server
+ * metrics are labelled by the telemetry that is present instead of looking
+ * like a healthy zero.
+ */
+export function describeServiceCoverage(
+  coverage: ServiceOverviewCoverage,
+): ServiceCoverageDisplay {
+  if (coverage.status === "ok") {
+    const warnings: string[] = []
+    if (coverage.route_attrs && coverage.route_attrs !== "complete") {
+      warnings.push(`route attrs ${coverage.route_attrs}`)
+    }
+    if (coverage.status_codes && coverage.status_codes !== "complete") {
+      warnings.push(`status codes ${coverage.status_codes}`)
+    }
+    if (!coverage.traces && !coverage.logs) {
+      warnings.push("no traces/logs")
+    } else if (!coverage.traces) {
+      warnings.push("no traces")
+    } else if (!coverage.logs) {
+      warnings.push("no logs")
+    }
+    const hasAttributeWarning =
+      (coverage.route_attrs !== null && coverage.route_attrs !== "complete") ||
+      (coverage.status_codes !== null && coverage.status_codes !== "complete")
+    return {
+      label: "HTTP metrics",
+      detail: warnings.join(" · "),
+      tone: hasAttributeWarning ? "warning" : "ok",
+    }
+  }
+
+  switch (coverage.status) {
+    case "missing_server_metric": {
+      const hasMetrics = coverage.has_metrics ?? false
+      let label = "No server metric"
+      if (coverage.traces && coverage.logs) {
+        label = hasMetrics ? "Traces + logs + metrics" : "Traces + logs"
+      } else if (coverage.traces) {
+        label = hasMetrics ? "Traces + metrics" : "Traces only"
+      } else if (coverage.logs) {
+        label = hasMetrics ? "Logs + metrics" : "Logs only"
+      } else if (hasMetrics) {
+        label = "Other metrics"
+      }
+      return { label, detail: "No HTTP server metric", tone: "warning" }
+    }
+    case "stale":
+      return { label: "Stale", detail: "No telemetry in range", tone: "warning" }
+    case "no_data":
+      return { label: "No data", detail: "No telemetry in range", tone: "muted" }
+  }
+}
+
+const coverageStatusOrder: Record<ServiceCoverageStatus, number> = {
+  ok: 0,
+  missing_server_metric: 1,
+  stale: 2,
+  no_data: 3,
+}
+
+export function coverageSortRank(status: ServiceCoverageStatus): number {
+  return coverageStatusOrder[status]
+}
+
+/**
+ * 5xx figures are only trustworthy when every request has a status code.
+ */
+export function canDisplayErrorMetrics(coverage: ServiceOverviewCoverage): boolean {
+  return coverage.status_codes === "complete"
+}
+
+export function buildServiceHref(
+  serviceName: string,
+  from: string,
+  to: string,
+  live = false,
+): string {
+  const params = new URLSearchParams({ from, to })
+  if (live) {
+    params.set("live", "true")
+  }
+  return `/services/${encodeURIComponent(serviceName)}?${params.toString()}`
 }

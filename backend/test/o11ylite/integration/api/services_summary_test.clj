@@ -1,0 +1,309 @@
+;; ---------------------------------------------------------
+;; o11ylite.integration.api.services-summary-test
+;;
+;; Integration tests for GET /api/services/summary batch endpoint.
+;; Uses the real OBI fixture plus seeded coverage-state cases.
+;; ---------------------------------------------------------
+
+(ns o11ylite.integration.api.services-summary-test
+  (:require
+    [clojure.java.io :as io]
+    [clojure.string :as str]
+    [clojure.test :refer [deftest is testing use-fixtures]]
+    [o11ylite.store.services :as services]
+    [o11ylite.test-helpers :as h]
+    [o11ylite.test-helpers.http :as http]))
+
+(use-fixtures :each (h/with-partial-system
+                      [:server/web :server/otel-grpc]
+                      {:router/routes {:scheduler-registry nil
+                                       :scheduler-executor nil}}))
+
+;; ---------------------------------------------------------
+;; Helpers
+
+(def ^:private fixture-start 1798532640000)
+(def ^:private fixture-end (+ fixture-start 60000))
+
+(defn- -summary-url
+  [params]
+  (let [query (str/join "&"
+                        (map (fn [[k v]]
+                               (str (name k) "=" (java.net.URLEncoder/encode (str v) "UTF-8")))
+                             params))]
+    (str "/api/services/summary?" query)))
+
+(defn- -summary
+  [start end]
+  (h/get-json (-summary-url {:start start :end end})))
+
+(defn- -find-service
+  [services name]
+  (first (filter #(= name (:name %)) services)))
+
+(defn- -fixture-file
+  [name]
+  (or (io/resource (str "o11ylite/fixtures/obi-kubernetes/" name))
+      (io/file "test/o11ylite/fixtures/obi-kubernetes/" name)))
+
+(defn- -post-fixture-lines!
+  [path lines]
+  (doseq [line lines]
+    (let [response (http/post path
+                              {:headers {"Content-Type" "application/json"}
+                               :body line})]
+      (is (= 200 (:status response))))))
+
+(def ^:private obi-boundaries
+  [0.0 0.005 0.01 0.025 0.05 0.075 0.1 0.25 0.5 0.75 1.0 2.5 5.0 7.5 10.0])
+
+(defn- -bucket-counts
+  "16 bucket counts matching the OBI fixture, all observations in (1.0, 2.5]."
+  [total]
+  (assoc (vec (repeat 16 0)) 11 total))
+
+(defn- -export-histogram!
+  "Export cumulative histogram snapshots matching the OBI fixture metadata.
+   First snapshot initializes normalizer state; second produces delta rows."
+  [service data-points]
+  (let [metric (fn [t-ms dps]
+                 (h/build-histogram-metric
+                   {:name "http.server.request.duration"
+                    :description "HTTP server request duration"
+                    :unit "s"
+                    :temporality :cumulative
+                    :boundaries obi-boundaries
+                    :data-points (mapv #(assoc % :time-ns (* t-ms 1000000))
+                                       dps)}))
+        zero-dps (mapv #(-> %
+                            (assoc :bucket-counts
+                                   (vec (repeat (count (:bucket-counts %)) 0))
+                                   :count 0
+                                   :sum 0))
+                       data-points)]
+    (h/export-metrics!
+      {:service-name service
+       :meter-name "test-meter"
+       :metrics [(metric (+ fixture-start 1000) zero-dps)]})
+    (h/export-metrics!
+      {:service-name service
+       :meter-name "test-meter"
+       :metrics [(metric (+ fixture-start 2000) data-points)]})))
+
+(defn- -approx?
+  [expected actual]
+  (and (number? actual)
+       (< (Math/abs (- (double expected) (double actual))) 1e-9)))
+
+(defn- -seed-summary-fixtures!
+  []
+  (-post-fixture-lines! "/v1/metrics"
+                        (str/split-lines (slurp (-fixture-file "metrics.jsonl"))))
+  (-post-fixture-lines! "/v1/traces"
+                        (str/split-lines (slurp (-fixture-file "traces.jsonl"))))
+
+  (-export-histogram!
+    "orders-api"
+    [{:bucket-counts (-bucket-counts 3) :count 3 :sum 30
+      :attributes {"http.request.method" "GET"
+                   "http.route" "/orders"
+                   "http.response.status_code" "200"}}
+     {:bucket-counts (-bucket-counts 5) :count 5 :sum 130
+      :attributes {"http.request.method" "GET"
+                   "http.route" "/orders"
+                   "http.response.status_code" "500"}}
+     {:bucket-counts (-bucket-counts 2) :count 2 :sum 10
+      :attributes {"http.request.method" "POST"
+                   "http.route" "/orders"
+                   "http.response.status_code" "404"}}
+     {:bucket-counts (-bucket-counts 1) :count 1 :sum 15
+      :attributes {"http.response.status_code" "503"}}])
+
+  (-export-histogram!
+    "idle-service"
+    [{:bucket-counts (-bucket-counts 0) :count 0 :sum 0
+      :attributes {"http.request.method" "GET"
+                   "http.route" "/idle"
+                   "http.response.status_code" "200"}}])
+
+  (-export-histogram!
+    "mixed-bucket-service"
+    [{:bucket-counts (-bucket-counts 5) :count 5 :sum 10
+      :attributes {"http.request.method" "GET"
+                   "http.route" "/valid"
+                   "http.response.status_code" "200"}}
+     {:bucket-counts [100 0 0 0] :count 100 :sum 1000
+      :attributes {"http.request.method" "GET"
+                   "http.route" "/malformed"
+                   "http.response.status_code" "200"}}])
+
+  (h/export-traces!
+    {:service-name "traces-only-service"
+     :tracer-name "test"
+     :spans [{:trace-id "00000000000000000000000000000001"
+              :span-id "0000000000000001"
+              :name "GET /x"
+              :kind :server
+              :start-time-ns (* (+ fixture-start 1000) 1000000)
+              :end-time-ns (* (+ fixture-start 1100) 1000000)
+              :attributes {"http.request.method" "GET"
+                           "http.route" "/x"}
+              :status :ok}]})
+
+  (h/export-logs!
+    {:service-name "logs-only-service"
+     :logger-name "test"
+     :logs [{:body "hello"
+             :time-ns (* (+ fixture-start 1000) 1000000)
+             :severity :info}]})
+
+  (h/export-metrics!
+    {:service-name "gauge-only-service"
+     :meter-name "test-meter"
+     :metrics [(h/build-gauge-metric
+                 {:name "other.gauge"
+                  :unit "1"
+                  :data-points [{:value 1.0
+                                 :time-ns (* (+ fixture-start 1000) 1000000)}]})]})
+
+  (h/export-metrics!
+    {:service-name "stale-service"
+     :meter-name "test-meter"
+     :metrics [(h/build-gauge-metric
+                 {:name "other.gauge"
+                  :unit "1"
+                  :data-points [{:value 1.0
+                                 :time-ns (* (- fixture-start 60000) 1000000)}]})]})
+
+  (services/upsert-services! (:db/sqlite h/*system*)
+                             ["catalog-only-service"]
+                             (System/currentTimeMillis)))
+
+;; ---------------------------------------------------------
+;; Tests
+
+(deftest services-summary-test
+  (-seed-summary-fixtures!)
+
+  (let [response (-summary fixture-start fixture-end)
+        body (:body response)
+        services (:services body)
+        headers (set (map :name services))]
+    (is (= 200 (h/status response)))
+    (is (h/json-response? response))
+    (is (= {:start_ms fixture-start :end_ms fixture-end} (:window body)))
+    (is (= (map :name services) (sort (map :name services))))
+    (is (not (contains? headers "unknown_service")))
+
+    (testing "OBI edge service summary merges instances and reports coverage"
+      (let [edge (-find-service services "edge")
+            summary (:summary edge)
+            coverage (:coverage edge)]
+        (is (some? edge))
+        (is (= 87 (:requests summary)))
+        (is (< (Math/abs (- 1.45 (:request_rate summary))) 1e-9))
+        (is (= 0 (:error_5xx_count summary)))
+        (is (= 0.0 (:error_5xx_ratio summary)))
+        (is (= "s" (:latency_unit summary)))
+        (is (-approx? 0.0025 (:latency_p50 summary)))
+        (is (-approx? 0.0045 (:latency_p90 summary)))
+        (is (-approx? 0.00495 (:latency_p99 summary)))
+        (is (= "ok" (:status coverage)))
+        (is (true? (:server_metric coverage)))
+        (is (true? (:traces coverage)))
+        (is (false? (:logs coverage)))
+        (is (true? (:has_metrics coverage)))
+        (is (= "complete" (:route_attrs coverage)))
+        (is (= "complete" (:status_codes coverage)))
+        (is (some #{"missing_logs"} (:issues coverage)))
+        (is (number? (:last_telemetry_at edge)))
+        (is (= (:last_telemetry_at edge) (:last_activity_at coverage)))))
+
+    (testing "orders-api applies 5xx classification and endpoint coverage"
+      (let [orders (-find-service services "orders-api")
+            summary (:summary orders)
+            coverage (:coverage orders)]
+        (is (= 11 (:requests summary)))
+        (is (< (Math/abs (- (:request_rate summary) (/ 11.0 60.0))) 1e-9))
+        (is (= 6 (:error_5xx_count summary)))
+        (is (< (Math/abs (- (:error_5xx_ratio summary) (/ 6.0 11.0))) 1e-9))
+        (is (= "s" (:latency_unit summary)))
+        (is (-approx? 1.75 (:latency_p50 summary)))
+        (is (-approx? 2.35 (:latency_p90 summary)))
+        (is (-approx? 2.485 (:latency_p99 summary)))
+        (is (= "ok" (:status coverage)))
+        (is (= "partial" (:route_attrs coverage)))
+        (is (= "complete" (:status_codes coverage)))
+        (is (some #{"missing_route_attrs"} (:issues coverage)))))
+
+    (testing "malformed histogram bucket vectors are excluded from batch quantiles"
+      (let [entry (-find-service services "mixed-bucket-service")
+            summary (:summary entry)]
+        (is (= 105 (:requests summary)))
+        (is (-approx? 1.75 (:latency_p50 summary)))
+        (is (-approx? 2.35 (:latency_p90 summary)))
+        (is (-approx? 2.485 (:latency_p99 summary)))))
+
+    (testing "idle histogram remains healthy with zero requests"
+      (let [idle (-find-service services "idle-service")
+            summary (:summary idle)
+            coverage (:coverage idle)]
+        (is (= "ok" (:status coverage)))
+        (is (= 0 (:requests summary)))
+        (is (= 0.0 (:request_rate summary)))
+        (is (nil? (:error_5xx_count summary)))
+        (is (nil? (:error_5xx_ratio summary)))
+        (is (= "complete" (:route_attrs coverage)))
+        (is (= "complete" (:status_codes coverage)))))
+
+    (testing "telemetry-only services report missing server metric without zeroes"
+      (doseq [[service-name expected]
+              [["traces-only-service" {:traces true :logs false}]
+               ["logs-only-service" {:traces false :logs true}]
+               ["gauge-only-service" {:traces false :logs false}]]]
+        (let [entry (-find-service services service-name)
+              summary (:summary entry)
+              coverage (:coverage entry)]
+          (is (some? entry) service-name)
+          (is (= "missing_server_metric" (:status coverage)) service-name)
+          (is (false? (:server_metric coverage)) service-name)
+          (is (= (:traces expected) (:traces coverage)) service-name)
+          (is (= (:logs expected) (:logs coverage)) service-name)
+          (is (= (= service-name "gauge-only-service")
+                 (:has_metrics coverage))
+              service-name)
+          (is (nil? (:requests summary)) service-name)
+          (is (nil? (:request_rate summary)) service-name)
+          (is (nil? (:error_5xx_ratio summary)) service-name)
+          (is (nil? (:latency_p99 summary)) service-name)
+          (is (number? (:last_telemetry_at entry)) service-name))))
+
+    (testing "stale and catalog-only services"
+      (let [stale (-find-service services "stale-service")
+            catalog-only (-find-service services "catalog-only-service")]
+        (is (= "stale" (get-in stale [:coverage :status])))
+        (is (= (- fixture-start 60000) (:last_telemetry_at stale)))
+        (is (nil? (get-in stale [:summary :requests])))
+
+        (is (= "no_data" (get-in catalog-only [:coverage :status])))
+        (is (nil? (:last_telemetry_at catalog-only)))
+        (is (nil? (get-in catalog-only [:summary :requests])))
+        (is (nil? (get-in catalog-only [:summary :request_rate])))
+        (is (nil? (get-in catalog-only [:summary :latency_p99])))))
+
+    (testing "invalid query params return 400"
+      (is (= 400 (h/status (h/get-json (-summary-url {:start fixture-start})))))
+      (is (= 400 (h/status (h/get-json (-summary-url {:start fixture-end
+                                                      :end fixture-start})))))
+      (is (= 400 (h/status (h/get-json (-summary-url {:start "bad"
+                                                      :end fixture-end}))))))))
+
+;; ---------------------------------------------------------
+;; Rich Comment
+(comment
+
+  (require '[kaocha.repl :as k])
+  (k/run #'services-summary-test)
+
+  #_()) ; End of rich comment block
+;; ---------------------------------------------------------

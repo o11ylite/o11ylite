@@ -22,6 +22,14 @@
    this placeholder; it is not a real service."
   "unknown_service")
 
+(defn discoverable-service-name?
+  "Whether a service name should appear in discovery lists.
+   Excludes the OTel `unknown_service` placeholder and whitespace-only names."
+  [service]
+  (and (string? service)
+       (not= service placeholder-service-name)
+       (not (str/blank? service))))
+
 (defn get-services
   "Get all registered services.
    Returns a list of {:name, :first_seen_at, :updated_at, :last_seen_at}."
@@ -43,11 +51,9 @@
          sqlite
          ["SELECT service AS name, first_seen_at, updated_at, last_seen_at
            FROM service_metadata
-           WHERE service <> ?
-           ORDER BY service"
-          placeholder-service-name]
+           ORDER BY service"]
          {:builder-fn rs/as-unqualified-lower-maps})
-       (remove #(str/blank? (:name %)))
+       (filter #(discoverable-service-name? (:name %)))
        vec))
 
 (defn get-service
