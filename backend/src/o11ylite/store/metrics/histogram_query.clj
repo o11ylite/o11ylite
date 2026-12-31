@@ -66,6 +66,23 @@
             rows)
       [])))
 
+(defn quantiles-from-merged-counts
+  "Compute all supported percentile values from one already-merged bucket count
+   vector using stored metadata boundaries.
+
+   Returns a map of :latency_p50 / :latency_p90 / :latency_p99. Values are nil
+   when boundaries or merged counts are missing or quantiles are undefined."
+  [metric-meta merged-counts]
+  (let [boundaries (:hist_boundaries metric-meta)]
+    (reduce-kv
+      (fn [acc agg q]
+        (assoc acc
+               (keyword (str "latency_" agg))
+               (when (and (seq boundaries) merged-counts)
+                 (some-> (histogram/quantile boundaries merged-counts q) double))))
+      {}
+      percentile-quantiles)))
+
 ;; ---------------------------------------------------------
 ;; Rich Comment
 (comment
@@ -78,6 +95,9 @@
                         {:hist_boundaries [10 20 30]}
                         "p50"))
   ;; => [{:bucket 1000, :value 17.5}]
+
+  (quantiles-from-merged-counts {:hist_boundaries [10 20 30]} [4 8 4 4])
+  ;; => {:latency_p50 17.5, :latency_p90 30.0, :latency_p99 30.0}
 
   #_()) ; End of rich comment block
 ;; ---------------------------------------------------------

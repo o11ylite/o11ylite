@@ -121,26 +121,122 @@
        " AND \"timestamp\" >= EPOCH_MS(?)"
        " AND \"timestamp\" < EPOCH_MS(?)"))
 
+(defn- -summary-aggregate-select-sql
+  "Aggregate select list for server histogram rows. Shared by the per-service
+   overview and the batch service summary. The batch query excludes the raw
+   hist.counts list and merges buckets in SQL instead."
+  ([fields]
+   (-summary-aggregate-select-sql fields true))
+  ([fields include-hist-counts?]
+   (let [has-status? (-has-field? fields status-field)]
+     (str "COUNT(*) AS row_count,"
+          " COALESCE(SUM(\"hist.count\"), 0) AS request_count,"
+          " " (-error-5xx-sql has-status?) " AS error_5xx_count,"
+          " " (-status-known-sql has-status?) " AS status_known_count,"
+          " " (-status-known-rows-sql has-status?) " AS status_known_rows,"
+          " " (-missing-route-sum-sql fields) " AS missing_route_requests,"
+          " " (-missing-route-rows-sql fields) " AS missing_route_rows,"
+          " COUNT(\"hist.count\") AS hist_count_rows"
+          (when include-hist-counts?
+            ", list(\"hist.counts\") AS hist_counts")))))
+
 ;; ---------------------------------------------------------
 ;; Queries
 
 (defn- -summary-query
   [duckdb service start end fields]
-  (let [has-status? (-has-field? fields status-field)]
-    (jdbc/execute-one!
+  (jdbc/execute-one!
+    duckdb
+    [(str "SELECT " (-summary-aggregate-select-sql fields)
+          " FROM o11ylite.metrics "
+          (-where-sql))
+     server-request-metric service start end]))
+
+(defn- -services-summary-query
+  [duckdb start end fields]
+  (jdbc/execute!
+    duckdb
+    [(str "SELECT \"service\" AS service, "
+          (-summary-aggregate-select-sql fields false)
+          " FROM o11ylite.metrics"
+          " WHERE \"name\" = ?"
+          " AND \"timestamp\" >= EPOCH_MS(?)"
+          " AND \"timestamp\" < EPOCH_MS(?)"
+          " GROUP BY \"service\""
+          " ORDER BY \"service\"")
+     server-request-metric start end]))
+
+(defn- -services-histogram-counts-query
+  "Merge histogram bucket counts by service and bucket index in DuckDB.
+   Returns at most services x (boundaries + 1) rows instead of every stored
+   histogram observation in the window. Bucket vectors whose length does not
+   match the metric boundaries are ignored, matching merge-bucket-counts."
+  [duckdb start end expected-bucket-count]
+  (if-not expected-bucket-count
+    []
+    (jdbc/execute!
       duckdb
-      [(str "SELECT COUNT(*) AS row_count,"
-            " COALESCE(SUM(\"hist.count\"), 0) AS request_count,"
-            " " (-error-5xx-sql has-status?) " AS error_5xx_count,"
-            " " (-status-known-sql has-status?) " AS status_known_count,"
-            " " (-status-known-rows-sql has-status?) " AS status_known_rows,"
-            " " (-missing-route-sum-sql fields) " AS missing_route_requests,"
-            " " (-missing-route-rows-sql fields) " AS missing_route_rows,"
-            " COUNT(\"hist.count\") AS hist_count_rows,"
-            " list(\"hist.counts\") AS hist_counts"
-            " FROM o11ylite.metrics "
-            (-where-sql))
-       server-request-metric service start end])))
+      [(str "SELECT t.\"service\" AS service,"
+            " u.ordinality AS bucket_idx,"
+            " SUM(u.bucket_count) AS bucket_count"
+            " FROM o11ylite.metrics t,"
+            " UNNEST(t.\"hist.counts\") WITH ORDINALITY AS u(bucket_count, ordinality)"
+            " WHERE t.\"name\" = ?"
+            " AND t.\"timestamp\" >= EPOCH_MS(?)"
+            " AND t.\"timestamp\" < EPOCH_MS(?)"
+            " AND t.\"hist.counts\" IS NOT NULL"
+            " AND len(t.\"hist.counts\") = ?"
+            " GROUP BY t.\"service\", u.ordinality"
+            " ORDER BY t.\"service\", u.ordinality")
+       server-request-metric start end expected-bucket-count])))
+
+(defn- -services-metrics-window-activity
+  [duckdb start end]
+  (jdbc/execute!
+    duckdb
+    [(str "SELECT \"service\" AS service,"
+          " COUNT(*) AS row_count,"
+          " EPOCH_MS(MAX(\"timestamp\")) AS last_ts"
+          " FROM o11ylite.metrics"
+          " WHERE \"timestamp\" >= EPOCH_MS(?)"
+          " AND \"timestamp\" < EPOCH_MS(?)"
+          " AND \"service\" IS NOT NULL"
+          " GROUP BY \"service\"")
+     start end]))
+
+(defn- -services-events-window-activity
+  [duckdb start end]
+  (jdbc/execute!
+    duckdb
+    [(str "SELECT \"service\" AS service,"
+          " \"meta.signal_type\" AS signal_type,"
+          " COUNT(*) AS event_count,"
+          " EPOCH_MS(MAX(CAST(\"timestamp\" AS TIMESTAMP))) AS last_ts"
+          " FROM o11ylite.events"
+          " WHERE \"timestamp\" >= EPOCH_MS(?)"
+          " AND \"timestamp\" < EPOCH_MS(?)"
+          " AND \"service\" IS NOT NULL"
+          " GROUP BY 1, 2")
+     start end]))
+
+(defn- -services-last-telemetry
+  [duckdb]
+  (jdbc/execute!
+    duckdb
+    [(str "SELECT t.service AS service, MAX(t.last_ts) AS last_ts"
+          " FROM ("
+          "   SELECT \"service\" AS service, EPOCH_MS(MAX(\"timestamp\")) AS last_ts"
+          "   FROM o11ylite.metrics"
+          "   WHERE \"service\" IS NOT NULL"
+          "   GROUP BY \"service\""
+          "   UNION ALL"
+          "   SELECT \"service\" AS service,"
+          "          EPOCH_MS(MAX(CAST(\"timestamp\" AS TIMESTAMP))) AS last_ts"
+          "   FROM o11ylite.events"
+          "   WHERE \"service\" IS NOT NULL"
+          "   GROUP BY \"service\""
+          " ) AS t"
+          " GROUP BY t.service")]))
 
 (defn- -bucket-query
   [duckdb service start end bucket-ms fields]
@@ -301,8 +397,8 @@
        :error_5xx_ratio (when (and (some? error-count) (pos? requests))
                           (/ (double error-count) requests))})))
 
-(defn- -summary-metrics
-  [metric-meta row duration-ms]
+(defn- -summary-metrics-with-quantiles
+  [row duration-ms quantiles]
   (let [requests (or (-long (:request_count row)) 0)
         status-known (-long (:status_known_count row))
         error-summary (-error-summary requests status-known (:error_5xx_count row))]
@@ -313,7 +409,13 @@
        :error_5xx_count nil
        :error_5xx_ratio nil}
       error-summary
-      (-quantiles metric-meta (:hist_counts row)))))
+      quantiles)))
+
+(defn- -summary-metrics
+  [metric-meta row duration-ms]
+  (-summary-metrics-with-quantiles row
+                                   duration-ms
+                                   (-quantiles metric-meta (:hist_counts row))))
 
 (defn- -bucket-point
   [metric-meta row {:keys [start end bucket_ms]}]
@@ -384,6 +486,117 @@
     (not traces) (conj "missing_traces")
     (not logs) (conj "missing_logs")))
 
+(defn- -max-ts
+  [a b]
+  (let [a (-long a)
+        b (-long b)]
+    (cond
+      (and a b) (max a b)
+      a a
+      b b
+      :else nil)))
+
+(defn- -metrics-activity-by-service
+  [rows]
+  (into {}
+        (map (fn [row]
+               [(:service row)
+                {:row_count (or (-long (:row_count row)) 0)
+                 :last_ts (-long (:last_ts row))}]))
+        rows))
+
+(defn- -histogram-counts-by-service
+  [rows]
+  (->> rows
+       (group-by :service)
+       (into {}
+             (map (fn [[service bucket-rows]]
+                    [service
+                     (mapv (fn [row]
+                             (or (-long (:bucket_count row)) 0))
+                           (sort-by #(-long (:bucket_idx %)) bucket-rows))])))))
+
+(defn- -events-activity-by-service
+  [rows]
+  (reduce
+    (fn [acc {:keys [service signal_type last_ts]}]
+      (let [cur (get acc service)]
+        (assoc acc service
+               {:traces (or (:traces cur)
+                            (contains? trace-signal-types signal_type))
+                :logs (or (:logs cur) (= "log" signal_type))
+                :last_ts (-max-ts (:last_ts cur) last_ts)})))
+    {}
+    rows))
+
+(defn- -last-telemetry-by-service
+  [rows]
+  (into {}
+        (keep (fn [row]
+                (when-let [last-ts (-long (:last_ts row))]
+                  [(:service row) last-ts])))
+        rows))
+
+(defn- -summary-entry
+  [service-name {:keys [server-row metrics-row events-row last-telemetry
+                        catalog? metric-meta fields duration-ms merged-hist-counts]}]
+  (let [row-count (or (-long (:row_count server-row)) 0)
+        request-count (or (-long (:request_count server-row)) 0)
+        hist-count-rows (or (-long (:hist_count_rows server-row)) 0)
+        server-metric? (and (= :histogram (:metric_type metric-meta))
+                            (pos? hist-count-rows))
+        other-metrics? (pos? (or (-long (:row_count metrics-row)) 0))
+        traces? (boolean (:traces events-row))
+        logs? (boolean (:logs events-row))
+        window-empty? (and (not other-metrics?) (not traces?) (not logs?))
+        status (cond
+                 server-metric? "ok"
+                 (not window-empty?) "missing_server_metric"
+                 last-telemetry "stale"
+                 catalog? "no_data"
+                 :else nil)
+        last-ts (or (-long last-telemetry)
+                    (:last_ts metrics-row)
+                    (:last_ts events-row))
+        route-attrs (when server-metric?
+                      (-route-coverage fields
+                                       row-count
+                                       request-count
+                                       (or (-long (:missing_route_requests server-row)) 0)
+                                       (or (-long (:missing_route_rows server-row)) 0)))
+        status-codes (when server-metric?
+                       (-status-coverage (-has-field? fields status-field)
+                                         row-count
+                                         request-count
+                                         (-long (:status_known_count server-row))
+                                         (-long (:status_known_rows server-row))))
+        quantiles (when server-metric?
+                    (histogram-query/quantiles-from-merged-counts
+                      metric-meta
+                      merged-hist-counts))
+        summary (if server-metric?
+                  (assoc (-summary-metrics-with-quantiles server-row duration-ms quantiles)
+                         :latency_unit (:unit metric-meta))
+                  (-empty-summary metric-meta))]
+    (when status
+      {:name service-name
+       :summary summary
+       :coverage {:status status
+                  :server_metric server-metric?
+                  :traces traces?
+                  :logs logs?
+                  :has_metrics other-metrics?
+                  :route_attrs route-attrs
+                  :status_codes status-codes
+                  :last_activity_at last-ts
+                  :issues (-issues status
+                                   server-metric?
+                                   route-attrs
+                                   status-codes
+                                   traces?
+                                   logs?)}
+       :last_telemetry_at last-ts})))
+
 ;; ---------------------------------------------------------
 ;; Public API
 
@@ -446,6 +659,7 @@
                           :server_metric true
                           :traces traces?
                           :logs logs?
+                          :has_metrics other-metrics?
                           :route_attrs route-attrs
                           :status_codes status-codes
                           :last_activity_at (when (pos? last-activity) last-activity)
@@ -482,6 +696,7 @@
                               :server_metric false
                               :traces traces?
                               :logs logs?
+                              :has_metrics other-metrics?
                               :route_attrs nil
                               :status_codes nil
                               :last_activity_at last-activity
@@ -489,6 +704,57 @@
                    :summary (-empty-summary metric-meta)
                    :series []
                    :endpoints [])))))))
+
+(defn services-summary
+  "Build batch service summaries for all discoverable services over
+   [start, end) epoch ms.
+
+   Runs a fixed number of grouped queries rather than one detail query per
+   service. Returns {:window {:start_ms start :end_ms end} :services [...]}
+   sorted by service name. Each entry carries :name, :summary, :coverage and
+   :last_telemetry_at. Services without server histogram data get nil summary
+   values rather than fabricated zeroes."
+  [duckdb sqlite start end]
+  (let [fields (schema/fetch-metrics-field-names duckdb)
+        metric-meta (metadata/get-metric sqlite server-request-metric)
+        expected-bucket-count (when (seq (:hist_boundaries metric-meta))
+                                (inc (count (:hist_boundaries metric-meta))))
+        summary-rows (-services-summary-query duckdb start end fields)
+        histogram-counts-rows (-services-histogram-counts-query
+                                duckdb start end expected-bucket-count)
+        metrics-rows (-services-metrics-window-activity duckdb start end)
+        event-rows (-services-events-window-activity duckdb start end)
+        last-telemetry-rows (-services-last-telemetry duckdb)
+        catalog-names (into #{} (map :name) (services/get-discoverable-services sqlite))
+        summary-by-service (into {} (map (juxt :service identity) summary-rows))
+        histogram-counts-by-service (-histogram-counts-by-service histogram-counts-rows)
+        metrics-by-service (-metrics-activity-by-service metrics-rows)
+        events-by-service (-events-activity-by-service event-rows)
+        last-telemetry-by-service (-last-telemetry-by-service last-telemetry-rows)
+        service-names (->> (concat catalog-names
+                                   (keys summary-by-service)
+                                   (keys metrics-by-service)
+                                   (keys events-by-service)
+                                   (keys last-telemetry-by-service))
+                           (filter services/discoverable-service-name?)
+                           distinct
+                           sort)
+        duration-ms (- end start)
+        entries (keep (fn [service-name]
+                        (-summary-entry
+                          service-name
+                          {:server-row (get summary-by-service service-name)
+                           :metrics-row (get metrics-by-service service-name)
+                           :events-row (get events-by-service service-name)
+                           :last-telemetry (get last-telemetry-by-service service-name)
+                           :merged-hist-counts (get histogram-counts-by-service service-name)
+                           :catalog? (contains? catalog-names service-name)
+                           :metric-meta metric-meta
+                           :fields fields
+                           :duration-ms duration-ms}))
+                      service-names)]
+    {:window {:start_ms start :end_ms end}
+     :services (vec entries)}))
 
 ;; ---------------------------------------------------------
 ;; Rich Comment

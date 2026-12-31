@@ -1,36 +1,29 @@
-import { Link } from "@inertiajs/react"
-
 import ApplicationLayout from "@/components/layouts/application-layout"
 import { ResultsError } from "@/components/results"
+import { ServicesOverviewTable } from "@/components/services/services-overview-table"
 import { Skeleton } from "@/components/ui/skeleton"
-import {
-  Table,
-  TableBody,
-  TableCell,
-  TableHead,
-  TableHeader,
-  TableRow,
-} from "@/components/ui/table"
-import { useServicesQuery } from "@/hooks/use-services-query"
-import { formatRelativeTime, useNow } from "@/lib/datetime"
+import { useServicesSummary } from "@/hooks/use-services-summary"
+import { useTimeRange } from "@/hooks/use-time-range"
 
 export default function Services() {
-  const { services, isLoading, error } = useServicesQuery({ staleTime: 0 })
-  const now = useNow(30_000)
+  const { from, to, live } = useTimeRange()
+  const { data, isLoading, error } = useServicesSummary({ from, to, live })
+  const services = data?.services ?? []
 
   return (
-    <ApplicationLayout title="Services">
+    <ApplicationLayout title="Services" showTimeRange>
       <div className="space-y-4">
         <div>
           <h1 className="text-lg font-semibold">Services</h1>
           <p className="text-sm text-muted-foreground">
-            Services discovered from recently ingested telemetry.
+            Request rate, 5xx ratio, p99 latency, and telemetry coverage for the
+            selected time range.
           </p>
         </div>
 
         {error instanceof Error ? (
           <ResultsError message={error.message} />
-        ) : isLoading ? (
+        ) : isLoading || !data ? (
           <div className="space-y-2" aria-label="Loading services">
             <Skeleton className="h-10 w-full" />
             <Skeleton className="h-10 w-full" />
@@ -42,33 +35,12 @@ export default function Services() {
             <span className="font-mono"> service.name</span> resource attribute.
           </div>
         ) : (
-          <div className="rounded-md border">
-            <Table>
-              <TableHeader>
-                <TableRow>
-                  <TableHead>Name</TableHead>
-                  <TableHead className="w-48">Last Seen</TableHead>
-                </TableRow>
-              </TableHeader>
-              <TableBody>
-                {services.map((service) => (
-                  <TableRow key={service.name}>
-                    <TableCell>
-                      <Link
-                        href={`/services/${encodeURIComponent(service.name)}`}
-                        className="font-mono text-sm font-medium hover:underline"
-                      >
-                        {service.name}
-                      </Link>
-                    </TableCell>
-                    <TableCell className="text-sm text-muted-foreground">
-                      {formatRelativeTime(service.last_seen_at ?? null, now)}
-                    </TableCell>
-                  </TableRow>
-                ))}
-              </TableBody>
-            </Table>
-          </div>
+          <ServicesOverviewTable
+            services={services}
+            from={from}
+            to={to}
+            live={live}
+          />
         )}
       </div>
     </ApplicationLayout>

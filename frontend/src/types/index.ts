@@ -23,6 +23,7 @@ export interface ServiceOverviewCoverage {
   server_metric: boolean
   traces: boolean
   logs: boolean
+  has_metrics?: boolean
   route_attrs: ServiceAttrCoverage | null
   status_codes: ServiceAttrCoverage | null
   last_activity_at: number | null
@@ -82,6 +83,21 @@ export interface ServiceOverview {
     trace_id: string
     timestamp: number
   } | null
+}
+
+export interface ServiceSummaryEntry {
+  name: string
+  summary: ServiceOverviewSummary
+  coverage: ServiceOverviewCoverage
+  last_telemetry_at: number | null
+}
+
+export interface ServicesSummaryResponse {
+  window: {
+    start_ms: number
+    end_ms: number
+  }
+  services: ServiceSummaryEntry[]
 }
 
 // ============================================================================

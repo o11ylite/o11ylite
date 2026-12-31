@@ -9,7 +9,7 @@ only what sits between the agent and the running app.
 ## Routes
 
 `/` redirects (302) to `/explore`. Navigate to a real Inertia route:
-`/explore`, `/alert-rules`, `/notebooks`.
+`/explore`, `/services`, `/alert-rules`, `/notebooks`.
 
 ## Demo data
 
