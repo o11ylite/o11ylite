@@ -9,11 +9,11 @@ async function fetchServices(): Promise<Service[]> {
   return response.json() as Promise<Service[]>
 }
 
-export function useServicesQuery() {
+export function useServicesQuery(options: { staleTime?: number } = {}) {
   const { data: services, isLoading, error } = useQuery({
     queryKey: ["services"],
     queryFn: fetchServices,
-    staleTime: 5 * 60 * 1000,
+    staleTime: options.staleTime ?? 5 * 60 * 1000,
   })
 
   return {

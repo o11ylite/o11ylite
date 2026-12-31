@@ -25,6 +25,7 @@
     [o11ylite.otel-http :as otel-http]
     [o11ylite.routes.home :as home]
     [o11ylite.routes.explore :as explore]
+    [o11ylite.routes.services :as services]
     [o11ylite.routes.trace :as trace]
     [o11ylite.routes.notebooks :as notebooks]
     [o11ylite.routes.alert-rules :as alert-rules]
@@ -195,6 +196,7 @@
      (oauth/authorize-routes {:auth-config auth-config})
      (home/routes {})
      (explore/routes {})
+     (services/routes {})
      (trace/routes {})
      (notebooks/routes {:sqlite sqlite})
      (alert-rules/routes {:sqlite sqlite

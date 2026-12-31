@@ -9,6 +9,7 @@ import {
   Database,
   Info,
   KeyRound,
+  Server,
   Settings,
   type LucideIcon,
 } from "lucide-react"
@@ -46,6 +47,7 @@ type NavItem = {
 
 const navigation: NavItem[] = [
   { title: "Explore", url: "/explore", icon: Search },
+  { title: "Services", url: "/services", icon: Server },
   { title: "Notebooks", url: "/notebooks", icon: BookText },
   { title: "Alert Rules", url: "/alert-rules", icon: ShieldAlert },
 ]
