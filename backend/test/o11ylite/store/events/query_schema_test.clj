@@ -145,6 +145,20 @@
                  :filter {:field "service" :op "starts-with" :value "api"}
                  :visualization {:type "table"}})))
 
+  (testing "not-in operator"
+    (is (valid? {:time_range {:start 1702000000000 :end 1702003600000}
+                 :filter {:field "attr.messaging.operation.type"
+                          :op "not-in"
+                          :value ["receive" "settle"]}
+                 :visualization {:type "table"}}))
+    (doseq [bad-value ["receive" [] [nil] ["receive" nil]]]
+      (is (invalid? {:time_range {:start 1702000000000 :end 1702003600000}
+                     :filter {:field "attr.messaging.operation.type"
+                              :op "not-in"
+                              :value bad-value}
+                     :visualization {:type "table"}})
+          (str "not-in should reject invalid value " (pr-str bad-value)))))
+
   (testing "invalid filter op"
     (is (invalid? {:time_range {:start 1702000000000 :end 1702003600000}
                    :filter {:field "service" :op "like" :value "api"}

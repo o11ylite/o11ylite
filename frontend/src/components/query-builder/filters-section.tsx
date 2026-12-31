@@ -1,7 +1,8 @@
-import { Plus } from "lucide-react"
+import { Plus, X } from "lucide-react"
 
 import { Button } from "@/components/ui/button"
-import { type Field, type SimpleFilter } from "@/types"
+import { describeFilter, isSimpleFilter } from "@/lib/query-helpers"
+import { type Field, type QueryFilter, type SimpleFilter } from "@/types"
 import { FilterChip } from "./filter-chip"
 
 export function FiltersSection({
@@ -9,9 +10,9 @@ export function FiltersSection({
   fields,
   onFiltersChange,
 }: {
-  filters: SimpleFilter[]
+  filters: QueryFilter[]
   fields: Field[]
-  onFiltersChange: (filters: SimpleFilter[]) => void
+  onFiltersChange: (filters: QueryFilter[]) => void
 }) {
   const addFilter = () => {
     onFiltersChange([...filters, { field: "", op: "=", value: "" }])
@@ -40,12 +41,32 @@ export function FiltersSection({
                 and
               </span>
             )}
-            <FilterChip
-              filter={filter}
-              fields={fields}
-              onUpdate={(f) => updateFilter(i, f)}
-              onRemove={() => removeFilter(i)}
-            />
+            {isSimpleFilter(filter) && filter.op !== "not-in" ? (
+              <FilterChip
+                filter={filter}
+                fields={fields}
+                onUpdate={(f) => updateFilter(i, f)}
+                onRemove={() => removeFilter(i)}
+              />
+            ) : (
+              <div
+                className="flex items-center gap-1 rounded-md border px-2 py-1 text-xs"
+                title={describeFilter(filter)}
+              >
+                <span className="max-w-[420px] truncate font-mono text-[11px]">
+                  {describeFilter(filter)}
+                </span>
+                <Button
+                  variant="ghost"
+                  size="icon-sm"
+                  onClick={() => removeFilter(i)}
+                  className="text-muted-foreground hover:text-foreground"
+                  aria-label="Remove filter"
+                >
+                  <X />
+                </Button>
+              </div>
+            )}
           </div>
         ))}
         <Button

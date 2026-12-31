@@ -66,6 +66,26 @@
                  :eval_interval_ms 60000
                  :alert_on "no_result"}))))
 
+(deftest not-in-filter-save-validation-test
+  (let [base {:name "Not-in rule"
+              :enabled true
+              :query_mode "events"
+              :eval_window_ms 300000
+              :eval_interval_ms 60000
+              :alert_on "result"}
+        rule-with-filter (fn [value]
+                           (assoc base
+                                  :query {:filter {:field "attr.messaging.operation.type"
+                                                   :op "not-in"
+                                                   :value value}
+                                          :visualization {:type "table"}}))]
+    (testing "valid not-in list saves"
+      (is (valid? (rule-with-filter ["receive" "settle"]))))
+    (testing "invalid not-in values are rejected at save time"
+      (doseq [bad-value ["receive" [] [nil] ["receive" nil]]]
+        (is (invalid? (rule-with-filter bad-value))
+            (str "alert rule should reject not-in value " (pr-str bad-value)))))))
+
 ;; ---------------------------------------------------------
 ;; Rule-Level Validation
 

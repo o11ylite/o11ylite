@@ -9,8 +9,11 @@ import * as React from "react"
 import { urlSafeDecode } from "@/lib/url-codec"
 import type {
   QueryBuilderState,
+  ServiceActivityDetail,
   ServiceOverview,
+  ServiceOverviewOperation,
   ServiceOverviewSummary,
+  QueryFilter,
   ServiceProvenance,
   ServiceRedDefinitions,
 } from "@/types"
@@ -20,30 +23,106 @@ const FIXED_TO = "2024-01-01T01:00:00.000Z"
 const WINDOW_START = Date.parse(FIXED_FROM)
 const WINDOW_END = Date.parse(FIXED_TO)
 
-const definitions: ServiceRedDefinitions = {
-  request: {
+const httpDefinitions: ServiceRedDefinitions = {
+  rate: {
     name: "Request rate",
+    unit: "requests",
     definition:
-      "One count per inbound server request or operation. Protocol server metrics are preferred; server spans are used only when no supported server metrics exist. Client spans are excluded.",
-    source_priority: ["protocol_server_metrics", "server_spans"],
+      "One count per inbound HTTP server request. Client requests and other activity kinds are excluded; activity kinds are never summed.",
+    source_priority: ["http.server.request.duration", "server_spans"],
   },
   error: {
     name: "Error rate",
     definition:
-      "Failed server requests. HTTP 5xx responses and non-OK RPC/gRPC statuses count as errors; HTTP 4xx responses are client errors and are excluded from Error rate. Application errors from logs or exceptions are not included.",
+      "Failed server requests. HTTP 5xx responses count as errors; HTTP 4xx responses are client errors and are excluded from Error rate. Application errors from logs or exceptions are not included.",
     rules: [],
-    span_fallback_rule:
-      "HTTP/RPC server spans use their protocol status attribute when present; otherwise span.status_code = ERROR counts as a failed request.",
-    client_errors_excluded: true,
+    client_errors_classified: true,
     application_errors_included: false,
   },
   latency: {
     name: "Request latency",
     definition:
-      "Server-side request latency from the same source as request rate. Client latency is excluded.",
+      "Server-side HTTP request latency from the same source as Request rate. Client latency is excluded.",
     unit: "s",
     quantiles: ["p50", "p90", "p99"],
-    source_priority: ["protocol_server_metrics", "server_spans"],
+    source_priority: ["http.server.request.duration", "server_spans"],
+  },
+}
+
+const rpcDefinitions: ServiceRedDefinitions = {
+  rate: {
+    name: "Request rate",
+    unit: "requests",
+    definition:
+      "One count per inbound RPC/gRPC server call. Client calls and other activity kinds are excluded; activity kinds are never summed.",
+    source_priority: ["rpc.server.call.duration", "server_spans"],
+  },
+  error: {
+    name: "Error rate",
+    definition:
+      "Failed server requests. Any non-OK RPC/gRPC status counts as an error. HTTP 4xx client-error classification does not apply. Application errors from logs or exceptions are not included.",
+    rules: [],
+    client_errors_classified: false,
+    application_errors_included: false,
+  },
+  latency: {
+    name: "Request latency",
+    definition:
+      "Server-side RPC/gRPC request latency from the same source as Request rate.",
+    unit: "s",
+    quantiles: ["p50", "p90", "p99"],
+    source_priority: ["rpc.server.call.duration", "server_spans"],
+  },
+}
+
+const messagingDefinitions: ServiceRedDefinitions = {
+  rate: {
+    name: "Message rate",
+    unit: "messages",
+    definition:
+      "One count per consumed/processed message operation. Producer/sent messages are excluded; activity kinds are never summed.",
+    source_priority: ["messaging.process.duration", "consumer_spans"],
+  },
+  error: {
+    name: "Error rate",
+    definition:
+      "Failed consumer processing operations: error.type is set on the messaging metric or a consumer span has error.type or span.status_code = ERROR. Producer/sent messages are excluded.",
+    rules: [],
+    client_errors_classified: false,
+    application_errors_included: false,
+  },
+  latency: {
+    name: "Processing latency",
+    definition:
+      "Consumer-side message processing latency from the same source as Message rate.",
+    unit: "s",
+    quantiles: ["p50", "p90", "p99"],
+    source_priority: ["messaging.process.duration", "consumer_spans"],
+  },
+}
+
+const genericDefinitions: ServiceRedDefinitions = {
+  rate: {
+    name: "Operation rate",
+    unit: "operations",
+    definition:
+      "One count per server span operation without HTTP, RPC, or messaging activity classification. Activity kinds are never summed.",
+    source_priority: ["server_spans"],
+  },
+  error: {
+    name: "Error rate",
+    definition:
+      "Failed server spans: span.status_code = ERROR. Application errors from logs or exceptions are not included.",
+    rules: [],
+    client_errors_classified: false,
+    application_errors_included: false,
+  },
+  latency: {
+    name: "Operation latency",
+    definition: "Server span duration from the same source as Operation rate.",
+    unit: "s",
+    quantiles: ["p50", "p90", "p99"],
+    source_priority: ["server_spans"],
   },
 }
 
@@ -55,48 +134,188 @@ const httpProvenance: ServiceProvenance = {
   approximate: false,
   latency_unit: "s",
   source_latency_units: ["s"],
-  request_source: "http.server.request.duration",
+  rate_source: "http.server.request.duration",
   error_source: "http.response.status_code",
   latency_source: "http.server.request.duration",
 }
 
-const spansProvenance: ServiceProvenance = {
+const rpcSpansProvenance: ServiceProvenance = {
   source: "spans",
-  protocols: ["http", "rpc", "span"],
+  protocols: ["rpc"],
   metrics: [],
   sampling: "sampled",
   approximate: true,
   latency_unit: "s",
   source_latency_units: ["ms"],
-  request_source: "server_spans",
-  error_source: "server_span_status",
+  rate_source: "server_spans",
+  error_source: "rpc.status/span.status_code",
   latency_source: "server_spans",
 }
 
-const noSourceProvenance: ServiceProvenance = {
-  source: null,
-  protocols: [],
-  metrics: [],
-  sampling: "unknown",
+const messagingProvenance: ServiceProvenance = {
+  source: "metrics",
+  protocols: ["messaging"],
+  metrics: ["messaging.process.duration"],
+  sampling: "complete",
   approximate: false,
   latency_unit: "s",
-  source_latency_units: [],
-  request_source: null,
-  error_source: null,
-  latency_source: null,
+  source_latency_units: ["s"],
+  rate_source: "messaging.process.duration",
+  error_source: "error.type",
+  latency_source: "messaging.process.duration",
 }
 
-const emptySummary: ServiceOverviewSummary = {
-  requests: null,
-  request_rate: null,
-  error_count: null,
-  error_rate: null,
-  client_error_count: null,
-  client_error_rate: null,
-  latency_p50: null,
-  latency_p90: null,
-  latency_p99: null,
+const genericSpansProvenance: ServiceProvenance = {
+  source: "spans",
+  protocols: ["span"],
+  metrics: [],
+  sampling: "sampled",
+  approximate: true,
   latency_unit: "s",
+  source_latency_units: ["ms"],
+  rate_source: "server_spans",
+  error_source: "span.status_code",
+  latency_source: "server_spans",
+}
+
+const excludedProcessOperations = [
+  "receive",
+  "create",
+  "send",
+  "send_batch",
+  "publish",
+  "settle",
+  "create_batch",
+]
+
+function processPredicate(fields: string[]): QueryFilter {
+  return {
+    or: [
+      {
+        and: [
+          { field: "span.kind", op: "=", value: "consumer" },
+          ...fields.map((field) => ({
+            field,
+            op: "not-in" as const,
+            value: excludedProcessOperations,
+          })),
+        ],
+      },
+      {
+        and: [
+          { field: "span.kind", op: "!=", value: "consumer" },
+          fields.length === 1
+            ? { field: fields[0], op: "=", value: "process" }
+            : {
+                or: fields.map((field) => ({
+                  field,
+                  op: "=",
+                  value: "process",
+                })),
+              },
+        ],
+      },
+    ],
+  }
+}
+
+function operation(
+  overrides: Partial<ServiceOverviewOperation> = {},
+): ServiceOverviewOperation {
+  return {
+    operation: null,
+    http_method: null,
+    http_route: null,
+    rpc_service: null,
+    rpc_method: null,
+    messaging_system: null,
+    messaging_destination: null,
+    messaging_subscription: null,
+    messaging_consumer_group: null,
+    messaging_operation_type: null,
+    span_name: null,
+    count: 0,
+    rate: 0,
+    error_count: null,
+    error_rate: null,
+    client_error_count: null,
+    client_error_rate: null,
+    latency_p50: null,
+    latency_p90: null,
+    latency_p99: null,
+    ...overrides,
+  }
+}
+
+function httpOperation(
+  overrides: Partial<ServiceOverviewOperation> = {},
+): ServiceOverviewOperation {
+  return operation({
+    operation: "GET /api/items",
+    http_method: "GET",
+    http_route: "/api/items",
+    count: 29,
+    rate: 0.48,
+    error_count: 0,
+    error_rate: 0,
+    client_error_count: 0,
+    client_error_rate: 0,
+    latency_p50: 0.0025,
+    latency_p90: 0.0045,
+    latency_p99: 0.00495,
+    ...overrides,
+  })
+}
+
+const baseSummary: ServiceOverviewSummary = {
+  count: 87,
+  rate: 1.45,
+  error_count: 0,
+  error_rate: 0,
+  client_error_count: 0,
+  client_error_rate: 0,
+  latency_p50: 0.0025,
+  latency_p90: 0.0045,
+  latency_p99: 0.00495,
+  latency_unit: "s",
+}
+
+const baseSeries = {
+  timestamp: WINDOW_START,
+  count: 87,
+  rate: 1.45,
+  error_count: 0,
+  error_rate: 0,
+  client_error_count: 0,
+  client_error_rate: 0,
+  latency_p50: 0.0025,
+  latency_p90: 0.0045,
+  latency_p99: 0.00495,
+}
+
+function httpActivity(
+  overrides: Partial<ServiceActivityDetail> = {},
+): ServiceActivityDetail {
+  return {
+    kind: "http_server",
+    label: "HTTP server",
+    unit: "requests",
+    rate_label: "Request rate",
+    latency_label: "Request latency",
+    definitions: httpDefinitions,
+    provenance: httpProvenance,
+    coverage: {
+      status: "ok",
+      source: "metrics",
+      operation_attrs: "complete",
+      error_status: "complete",
+      issues: [],
+    },
+    summary: baseSummary,
+    series: [baseSeries],
+    operations: [httpOperation()],
+    ...overrides,
+  }
 }
 
 const okOverview: ServiceOverview = {
@@ -106,79 +325,228 @@ const okOverview: ServiceOverview = {
     end_ms: WINDOW_END,
     bucket_ms: 60000,
   },
-  definitions,
-  provenance: httpProvenance,
   coverage: {
     status: "ok",
-    source: "metrics",
     traces: true,
     logs: true,
     has_metrics: true,
-    operation_attrs: "complete",
-    error_status: "complete",
     last_activity_at: WINDOW_END - 1000,
     issues: [],
   },
-  summary: {
-    requests: 87,
-    request_rate: 1.45,
-    error_count: 0,
-    error_rate: 0,
-    client_error_count: 0,
-    client_error_rate: 0,
-    latency_p50: 0.0025,
-    latency_p90: 0.0045,
-    latency_p99: 0.00495,
-    latency_unit: "s",
-  },
-  series: [
-    {
-      timestamp: WINDOW_START,
-      requests: 87,
-      request_rate: 1.45,
-      error_count: 0,
-      error_rate: 0,
-      client_error_count: 0,
-      client_error_rate: 0,
-      latency_p50: 0.0025,
-      latency_p90: 0.0045,
-      latency_p99: 0.00495,
-    },
-  ],
-  operations: [
-    {
-      protocol: "http",
-      operation: "GET /api/items",
-      http_method: "GET",
-      http_route: "/api/items",
-      rpc_service: null,
-      rpc_method: null,
-      span_name: null,
-      requests: 29,
-      request_rate: 0.48,
-      error_count: 0,
-      error_rate: 0,
-      client_error_count: 0,
-      client_error_rate: 0,
-      latency_p50: 0.0025,
-      latency_p90: 0.0045,
-      latency_p99: 0.00495,
-    },
-  ],
+  activities: [httpActivity()],
   latest_trace: {
     trace_id: "abcdef123456",
     timestamp: WINDOW_END - 2000,
   },
 }
 
+function rpcActivity(): ServiceActivityDetail {
+  return {
+    kind: "rpc_server",
+    label: "RPC/gRPC server",
+    unit: "requests",
+    rate_label: "Request rate",
+    latency_label: "Request latency",
+    definitions: rpcDefinitions,
+    provenance: rpcSpansProvenance,
+    coverage: {
+      status: "ok",
+      source: "spans",
+      operation_attrs: "complete",
+      error_status: "complete",
+      issues: [],
+    },
+    summary: {
+      count: 2,
+      rate: 2 / 60,
+      error_count: 1,
+      error_rate: 0.5,
+      client_error_count: null,
+      client_error_rate: null,
+      latency_p50: 0.045,
+      latency_p90: 0.049,
+      latency_p99: 0.0499,
+      latency_unit: "s",
+    },
+    series: [
+      {
+        timestamp: WINDOW_START,
+        count: 2,
+        rate: 2 / 60,
+        error_count: 1,
+        error_rate: 0.5,
+        client_error_count: null,
+        client_error_rate: null,
+        latency_p50: 0.045,
+        latency_p90: 0.049,
+        latency_p99: 0.0499,
+      },
+    ],
+    operations: [
+      operation({
+        operation: "orders.OrderService/GetOrder",
+        rpc_service: "orders.OrderService",
+        rpc_method: "GetOrder",
+        count: 2,
+        rate: 2 / 60,
+        error_count: 1,
+        error_rate: 0.5,
+        latency_p50: 0.045,
+        latency_p90: 0.049,
+        latency_p99: 0.0499,
+      }),
+    ],
+  }
+}
+
+function messagingActivity(
+  overrides: Partial<ServiceActivityDetail> = {},
+): ServiceActivityDetail {
+  return {
+    kind: "messaging_consumer",
+    label: "Messaging consumer",
+    unit: "messages",
+    rate_label: "Message rate",
+    latency_label: "Processing latency",
+    definitions: messagingDefinitions,
+    provenance: messagingProvenance,
+    coverage: {
+      status: "ok",
+      source: "metrics",
+      operation_attrs: "complete",
+      error_status: "complete",
+      issues: [],
+    },
+    summary: {
+      count: 8,
+      rate: 8 / 60,
+      error_count: 2,
+      error_rate: 0.25,
+      client_error_count: null,
+      client_error_rate: null,
+      latency_p50: 0.0166666667,
+      latency_p90: 0.026,
+      latency_p99: 0.0296,
+      latency_unit: "s",
+    },
+    series: [
+      {
+        timestamp: WINDOW_START,
+        count: 8,
+        rate: 8 / 60,
+        error_count: 2,
+        error_rate: 0.25,
+        client_error_count: null,
+        client_error_rate: null,
+        latency_p50: 0.0166666667,
+        latency_p90: 0.026,
+        latency_p99: 0.0296,
+      },
+    ],
+    operations: [
+      operation({
+        operation: "kafka/orders/orders-sub/orders-cg",
+        messaging_system: "kafka",
+        messaging_destination: "orders",
+        messaging_subscription: "orders-sub",
+        messaging_consumer_group: "orders-cg",
+        messaging_operation_type: "process",
+        count: 8,
+        rate: 8 / 60,
+        error_count: 2,
+        error_rate: 0.25,
+        latency_p50: 0.02,
+        latency_p90: 0.03,
+        latency_p99: 0.03,
+      }),
+    ],
+    ...overrides,
+  }
+}
+
+function genericActivity(): ServiceActivityDetail {
+  return {
+    kind: "generic",
+    label: "Other server spans",
+    unit: "operations",
+    rate_label: "Operation rate",
+    latency_label: "Operation latency",
+    definitions: genericDefinitions,
+    provenance: genericSpansProvenance,
+    coverage: {
+      status: "ok",
+      source: "spans",
+      operation_attrs: "complete",
+      error_status: "complete",
+      issues: [],
+    },
+    summary: {
+      count: 1,
+      rate: 1 / 60,
+      error_count: 1,
+      error_rate: 1,
+      client_error_count: null,
+      client_error_rate: null,
+      latency_p50: 0.06,
+      latency_p90: 0.06,
+      latency_p99: 0.06,
+      latency_unit: "s",
+    },
+    series: [
+      {
+        timestamp: WINDOW_START,
+        count: 1,
+        rate: 1 / 60,
+        error_count: 1,
+        error_rate: 1,
+        client_error_count: null,
+        client_error_rate: null,
+        latency_p50: 0.06,
+        latency_p90: 0.06,
+        latency_p99: 0.06,
+      },
+    ],
+    operations: [
+      operation({
+        operation: "background-job",
+        span_name: "background-job",
+        count: 1,
+        rate: 1 / 60,
+        error_count: 1,
+        error_rate: 1,
+        latency_p50: 0.06,
+        latency_p90: 0.06,
+        latency_p99: 0.06,
+      }),
+    ],
+  }
+}
+
+const defaultEventFields = [
+  "meta.signal_type",
+  "name",
+  "span.kind",
+  "attr.http.request.method",
+  "attr.http.route",
+  "attr.rpc.service",
+  "attr.rpc.method",
+  "attr.messaging.system.name",
+  "attr.messaging.destination.name",
+  "attr.messaging.destination.subscription.name",
+  "attr.messaging.consumer.group.name",
+  "attr.messaging.operation.type",
+].map((name) => ({ name, type: "string" as const }))
+
 const server = setupServer(
   http.get("/api/services/:service/overview", () =>
     HttpResponse.json(okOverview),
   ),
+  http.get("/api/events/fields", () => HttpResponse.json(defaultEventFields)),
 )
 
 const inertiaState = {
   url: `https://localhost/services/edge?from=${encodeURIComponent(FIXED_FROM)}&to=${encodeURIComponent(FIXED_TO)}`,
+  serviceName: "edge",
 }
 
 beforeAll(() => server.listen())
@@ -186,13 +554,14 @@ afterEach(() => {
   server.resetHandlers()
   window.localStorage.clear()
   inertiaState.url = `https://localhost/services/edge?from=${encodeURIComponent(FIXED_FROM)}&to=${encodeURIComponent(FIXED_TO)}`
+  inertiaState.serviceName = "edge"
 })
 afterAll(() => server.close())
 
 vi.mock("@inertiajs/react", () => ({
   usePage: () => ({
     url: inertiaState.url,
-    props: { service_name: "edge" },
+    props: { service_name: inertiaState.serviceName },
   }),
   router: {
     push: vi.fn(),
@@ -224,7 +593,7 @@ function decodeExploreHref(href: string): QueryBuilderState {
 }
 
 describe("ServiceDetail page", () => {
-  it("renders RED KPIs, operations, definitions, and drilldown links", async () => {
+  it("renders HTTP activity KPIs, operations, definitions, and drilldown links", async () => {
     const user = userEvent.setup()
     let requestedUrl: URL | null = null
     server.use(
@@ -236,7 +605,7 @@ describe("ServiceDetail page", () => {
 
     renderServiceDetail()
 
-    expect(await screen.findByText("1.45 req/s")).toBeInTheDocument()
+    expect(await screen.findByText("1.45 requests/s")).toBeInTheDocument()
     expect(screen.getByText("87 requests")).toBeInTheDocument()
     expect(screen.getByText("0 failed requests")).toBeInTheDocument()
     expect(screen.getByText("0 client errors excluded")).toBeInTheDocument()
@@ -246,7 +615,14 @@ describe("ServiceDetail page", () => {
     expect(screen.getAllByText("Latency p90").length).toBeGreaterThan(0)
     expect(screen.getAllByText("Latency p99").length).toBeGreaterThan(0)
     expect(screen.getByRole("heading", { name: "edge" })).toBeInTheDocument()
+    expect(screen.getByText("Request rate over time")).toBeInTheDocument()
     expect(screen.getByText("Request latency quantiles over time")).toBeInTheDocument()
+    expect(screen.getByText("Request metrics: Available")).toBeInTheDocument()
+    expect(
+      screen.getByText(
+        /Source: HTTP server metrics \(http\.server\.request\.duration\) · Protocols: HTTP · Source latency units: s/,
+      ),
+    ).toBeInTheDocument()
 
     for (const header of [
       "Operation",
@@ -259,7 +635,9 @@ describe("ServiceDetail page", () => {
       "Latency p99",
       "Drilldown",
     ]) {
-      expect(screen.getByRole("columnheader", { name: new RegExp(header) })).toBeInTheDocument()
+      expect(
+        screen.getByRole("columnheader", { name: new RegExp(header) }),
+      ).toBeInTheDocument()
     }
 
     await user.click(
@@ -268,7 +646,12 @@ describe("ServiceDetail page", () => {
     expect(
       await screen.findByText(/HTTP 4xx responses are client errors and are excluded/i),
     ).toBeInTheDocument()
-    expect(screen.getByText(/Error status source: http\.response\.status_code/i)).toBeInTheDocument()
+    expect(
+      screen.getByText(/Application error logs and exceptions are not included/i),
+    ).toBeInTheDocument()
+    expect(
+      screen.getByText(/Error status source: http\.response\.status_code/i),
+    ).toBeInTheDocument()
 
     await waitFor(() => {
       expect(requestedUrl).not.toBeNull()
@@ -279,6 +662,7 @@ describe("ServiceDetail page", () => {
     const row = screen.getByRole("row", { name: /GET \/api\/items/ })
     expect(within(row).getByText("29")).toBeInTheDocument()
     expect(within(row).getByText("HTTP")).toBeInTheDocument()
+    expect(within(row).getByText("0.48 requests/s")).toBeInTheDocument()
 
     const tracesHref = within(row).getByRole("link", { name: "Traces" }).getAttribute("href")
     const tracesState = decodeExploreHref(tracesHref!)
@@ -293,11 +677,11 @@ describe("ServiceDetail page", () => {
     const logsHref = within(row).getByRole("link", { name: "Logs" }).getAttribute("href")
     const logsState = decodeExploreHref(logsHref!)
     expect(logsState.service).toBe("edge")
-    expect(logsState.filters?.[0]).toEqual({
-      field: "meta.signal_type",
-      op: "=",
-      value: "log",
-    })
+    expect(logsState.filters).toEqual([
+      { field: "meta.signal_type", op: "=", value: "log" },
+      { field: "attr.http.request.method", op: "=", value: "GET" },
+      { field: "attr.http.route", op: "=", value: "/api/items" },
+    ])
 
     expect(screen.getByRole("link", { name: /open latest trace/i })).toHaveAttribute(
       "href",
@@ -305,74 +689,99 @@ describe("ServiceDetail page", () => {
     )
   })
 
-  it("renders RPC and span operations with generalized drilldowns", async () => {
-    const multiProtocolOverview: ServiceOverview = {
+  it("switches between multiple activities with kind-specific labels and drilldowns", async () => {
+    const user = userEvent.setup()
+    inertiaState.serviceName = "mixed"
+    inertiaState.url = `https://localhost/services/mixed?from=${encodeURIComponent(FIXED_FROM)}&to=${encodeURIComponent(FIXED_TO)}&activity=messaging_consumer`
+    const mixedOverview: ServiceOverview = {
       ...okOverview,
-      definitions,
-      provenance: spansProvenance,
+      service: "mixed",
       coverage: {
-        ...okOverview.coverage,
-        source: "spans",
+        status: "ok",
+        traces: true,
+        logs: false,
+        has_metrics: true,
+        last_activity_at: WINDOW_END - 1000,
+        issues: ["missing_logs"],
       },
-      summary: {
-        ...okOverview.summary,
-        requests: 3,
-        request_rate: 0.05,
-        error_count: 1,
-        error_rate: 1 / 3,
-        client_error_count: 1,
-        client_error_rate: 1 / 3,
-      },
-      operations: [
-        {
-          ...okOverview.operations[0],
-          protocol: "rpc",
-          operation: "orders.OrderService/GetOrder",
-          http_method: null,
-          http_route: null,
-          rpc_service: "orders.OrderService",
-          rpc_method: "GetOrder",
-          requests: 2,
-          error_count: 1,
-          error_rate: 0.5,
-          client_error_count: null,
-          client_error_rate: null,
-        },
-        {
-          ...okOverview.operations[0],
-          protocol: "span",
-          operation: "background-job",
-          http_method: null,
-          http_route: null,
-          span_name: "background-job",
-          requests: 1,
-          error_count: 0,
-          error_rate: 0,
-          client_error_count: null,
-          client_error_rate: null,
-        },
+      activities: [
+        httpActivity({
+          summary: { ...baseSummary, count: 5, rate: 5 / 60, error_count: 1, error_rate: 0.2 },
+          operations: [
+            httpOperation({ count: 5, rate: 5 / 60, error_count: 1, error_rate: 0.2 }),
+          ],
+        }),
+        rpcActivity(),
+        messagingActivity(),
+        genericActivity(),
       ],
       latest_trace: null,
     }
     server.use(
       http.get("/api/services/:service/overview", () =>
-        HttpResponse.json(multiProtocolOverview),
+        HttpResponse.json(mixedOverview),
       ),
     )
 
     renderServiceDetail()
 
-    expect(await screen.findByText("3 requests (sampled)")).toBeInTheDocument()
+    // Initial selection comes from the ?activity= query parameter.
+    expect((await screen.findAllByText("Message rate")).length).toBeGreaterThan(0)
+    expect(
+      screen.getByRole("button", { name: "Messaging consumer" }),
+    ).toHaveAttribute("aria-pressed", "true")
+    expect(screen.getByRole("button", { name: "HTTP server" })).toBeInTheDocument()
+    expect(screen.getByRole("button", { name: "RPC/gRPC server" })).toBeInTheDocument()
+    expect(screen.getByRole("button", { name: "Other server spans" })).toBeInTheDocument()
+
+    expect(screen.getAllByText("0.13 messages/s").length).toBeGreaterThan(0)
+    expect(screen.getByText("8 messages")).toBeInTheDocument()
+    expect(screen.getByText("2 failed messages")).toBeInTheDocument()
+    expect(screen.getByText("Processing latency")).toBeInTheDocument()
+    expect(screen.getByText("Message rate over time")).toBeInTheDocument()
+    expect(screen.getByText("Processing latency quantiles over time")).toBeInTheDocument()
+    expect(screen.getByRole("columnheader", { name: "Messages" })).toBeInTheDocument()
+    expect(screen.getByRole("columnheader", { name: "Message rate" })).toBeInTheDocument()
+    expect(screen.getByText("Messaging metrics: Available")).toBeInTheDocument()
+
+    const messagingRow = screen.getByRole("row", { name: /kafka\/orders\/orders-sub\/orders-cg/ })
+    expect(within(messagingRow).getByText("Messaging")).toBeInTheDocument()
+    expect(within(messagingRow).getByText("8")).toBeInTheDocument()
+    expect(within(messagingRow).getByText("0.13 messages/s")).toBeInTheDocument()
+    const messagingTracesLink = await within(messagingRow).findByRole("link", {
+      name: "Traces",
+    })
+    const messagingTraces = decodeExploreHref(
+      messagingTracesLink.getAttribute("href")!,
+    )
+    expect(messagingTraces.filters).toEqual([
+      { field: "meta.signal_type", op: "=", value: "span" },
+      { field: "attr.messaging.system.name", op: "=", value: "kafka" },
+      { field: "attr.messaging.destination.name", op: "=", value: "orders" },
+      {
+        field: "attr.messaging.destination.subscription.name",
+        op: "=",
+        value: "orders-sub",
+      },
+      {
+        field: "attr.messaging.consumer.group.name",
+        op: "=",
+        value: "orders-cg",
+      },
+      { field: "span.kind", op: "!=", value: "producer" },
+      processPredicate(["attr.messaging.operation.type"]),
+    ])
+    expect(
+      within(messagingRow).queryByRole("link", { name: "Logs" }),
+    ).not.toBeInTheDocument()
+    expect(within(messagingRow).getByText("Logs unavailable")).toBeInTheDocument()
+
+    await user.click(screen.getByRole("button", { name: "RPC/gRPC server" }))
+    expect(await screen.findByText("2 requests (sampled)")).toBeInTheDocument()
     expect(
       screen.getByRole("columnheader", { name: "Requests (sampled)" }),
     ).toBeInTheDocument()
-    expect(
-      screen.getByText(
-        "Source: Server spans (sampled, approximate; counts are not extrapolated) · Protocols: HTTP, RPC/gRPC, Span · Source latency units: ms",
-      ),
-    ).toBeInTheDocument()
     expect(screen.getByText("Server spans (sampled): Available")).toBeInTheDocument()
-
     const rpcRow = screen.getByRole("row", { name: /orders\.OrderService\/GetOrder/ })
     expect(within(rpcRow).getByText("RPC/gRPC")).toBeInTheDocument()
     const rpcTraces = decodeExploreHref(
@@ -393,44 +802,151 @@ describe("ServiceDetail page", () => {
       { field: "attr.rpc.method", op: "=", value: "GetOrder" },
     ])
 
-    const spanRow = screen.getByRole("row", { name: /background-job/ })
-    expect(within(spanRow).getByText("Span")).toBeInTheDocument()
-    const spanTraces = decodeExploreHref(
-      within(spanRow).getByRole("link", { name: "Traces" }).getAttribute("href")!,
+    await user.click(screen.getByRole("button", { name: "Other server spans" }))
+    expect(
+      await screen.findByRole("columnheader", { name: "Operations (sampled)" }),
+    ).toBeInTheDocument()
+    expect(screen.getByRole("columnheader", { name: "Operation rate" })).toBeInTheDocument()
+    const genericRow = screen.getByRole("row", { name: /background-job/ })
+    expect(within(genericRow).getByText("Span")).toBeInTheDocument()
+    const genericTraces = decodeExploreHref(
+      within(genericRow).getByRole("link", { name: "Traces" }).getAttribute("href")!,
     )
-    expect(spanTraces.filters).toEqual([
+    expect(genericTraces.filters).toEqual([
       { field: "meta.signal_type", op: "=", value: "span" },
       { field: "span.kind", op: "=", value: "server" },
       { field: "name", op: "=", value: "background-job" },
     ])
     expect(
-      within(spanRow).queryByRole("link", { name: "Logs" }),
+      within(genericRow).queryByRole("link", { name: "Logs" }),
     ).not.toBeInTheDocument()
-    expect(within(spanRow).getByText("Logs unavailable")).toBeInTheDocument()
+    expect(within(genericRow).getByText("Logs unavailable")).toBeInTheDocument()
+
+    await user.click(screen.getByRole("button", { name: "HTTP server" }))
+    expect(await screen.findByText("5 requests")).toBeInTheDocument()
+    expect(screen.getByRole("columnheader", { name: "Requests" })).toBeInTheDocument()
+    expect(screen.queryByText("13 requests")).not.toBeInTheDocument()
   })
 
-  it("shows missing request source without fake zero KPIs", async () => {
-    const missingServerMetric: ServiceOverview = {
+  it("uses legacy messaging attribute aliases and consumer-scoped filters in trace drilldowns", async () => {
+    inertiaState.serviceName = "legacy-consumer"
+    inertiaState.url = `https://localhost/services/legacy-consumer?from=${encodeURIComponent(FIXED_FROM)}&to=${encodeURIComponent(FIXED_TO)}&activity=messaging_consumer`
+    server.use(
+      http.get("/api/events/fields", () =>
+        HttpResponse.json([
+          { name: "meta.signal_type", type: "string" },
+          { name: "name", type: "string" },
+          { name: "span.kind", type: "string" },
+          { name: "attr.messaging.system", type: "string" },
+          { name: "attr.messaging.destination", type: "string" },
+          { name: "attr.messaging.operation", type: "string" },
+        ]),
+      ),
+    )
+    const legacyOverview: ServiceOverview = {
       ...okOverview,
-      provenance: noSourceProvenance,
+      service: "legacy-consumer",
       coverage: {
-        status: "missing_server_metric",
-        source: null,
-        traces: false,
+        status: "ok",
+        traces: true,
         logs: false,
-        operation_attrs: null,
-        error_status: null,
-        last_activity_at: WINDOW_END - 5000,
-        issues: ["missing_server_metric", "missing_traces", "missing_logs"],
+        has_metrics: true,
+        last_activity_at: WINDOW_END - 1000,
+        issues: ["missing_logs"],
       },
-      summary: emptySummary,
-      series: [],
-      operations: [],
+      activities: [
+        messagingActivity({
+          operations: [
+            operation({
+              operation: "kafka/orders",
+              messaging_system: "kafka",
+              messaging_destination: "orders",
+              messaging_operation_type: "process",
+              count: 2,
+              rate: 2 / 60,
+              error_count: 1,
+              error_rate: 0.5,
+              latency_p50: 0.02,
+              latency_p90: 0.03,
+              latency_p99: 0.03,
+            }),
+            operation({
+              operation: "aws_sqs/jobs",
+              messaging_system: "aws_sqs",
+              messaging_destination: "jobs",
+              messaging_operation_type: "receive",
+              count: 3,
+              rate: 3 / 60,
+              error_count: 0,
+              error_rate: 0,
+              latency_p50: 0.01,
+              latency_p90: 0.02,
+              latency_p99: 0.02,
+            }),
+          ],
+        }),
+      ],
       latest_trace: null,
     }
     server.use(
       http.get("/api/services/:service/overview", () =>
-        HttpResponse.json(missingServerMetric),
+        HttpResponse.json(legacyOverview),
+      ),
+    )
+
+    renderServiceDetail()
+
+    const processRow = await screen.findByRole("row", { name: /kafka\/orders/ })
+    expect(within(processRow).getByText("Messaging")).toBeInTheDocument()
+    const processTraceLink = await within(processRow).findByRole("link", {
+      name: "Traces",
+    })
+    expect(
+      decodeExploreHref(processTraceLink.getAttribute("href")!).filters,
+    ).toEqual([
+      { field: "meta.signal_type", op: "=", value: "span" },
+      { field: "attr.messaging.system", op: "=", value: "kafka" },
+      { field: "attr.messaging.destination", op: "=", value: "orders" },
+      { field: "span.kind", op: "!=", value: "producer" },
+      processPredicate(["attr.messaging.operation"]),
+    ])
+
+    const receiveRow = screen.getByRole("row", { name: /aws_sqs\/jobs/ })
+    const receiveTraceLink = await within(receiveRow).findByRole("link", {
+      name: "Traces",
+    })
+    expect(
+      decodeExploreHref(receiveTraceLink.getAttribute("href")!).filters,
+    ).toEqual([
+      { field: "meta.signal_type", op: "=", value: "span" },
+      { field: "attr.messaging.system", op: "=", value: "aws_sqs" },
+      { field: "attr.messaging.destination", op: "=", value: "jobs" },
+      { field: "span.kind", op: "!=", value: "producer" },
+      { field: "attr.messaging.operation", op: "=", value: "receive" },
+    ])
+    expect(
+      within(processRow).queryByRole("link", { name: "Logs" }),
+    ).not.toBeInTheDocument()
+    expect(within(processRow).getByText("Logs unavailable")).toBeInTheDocument()
+  })
+
+  it("shows missing activity source without fake zero KPIs", async () => {
+    const missingActivitySource: ServiceOverview = {
+      ...okOverview,
+      coverage: {
+        status: "missing_activity_source",
+        traces: false,
+        logs: false,
+        has_metrics: false,
+        last_activity_at: WINDOW_END - 5000,
+        issues: ["missing_activity_source", "missing_traces", "missing_logs"],
+      },
+      activities: [],
+      latest_trace: null,
+    }
+    server.use(
+      http.get("/api/services/:service/overview", () =>
+        HttpResponse.json(missingActivitySource),
       ),
     )
 
@@ -438,13 +954,13 @@ describe("ServiceDetail page", () => {
 
     expect(
       await screen.findByText(
-        /no supported server request metric or server span/i,
+        /no supported activity metric or span/i,
       ),
     ).toBeInTheDocument()
-    expect(screen.getByText("Request metrics: Missing")).toBeInTheDocument()
+    expect(screen.getByText("missing activity source")).toBeInTheDocument()
     expect(screen.getByText("Traces: Missing")).toBeInTheDocument()
     expect(screen.getByText("Logs: Missing")).toBeInTheDocument()
-    expect(screen.getByText("Source: No request source")).toBeInTheDocument()
+    expect(screen.getByText("Source: No activity source")).toBeInTheDocument()
     expect(screen.queryByText("Request rate")).not.toBeInTheDocument()
     expect(screen.queryByText("0.00%")).not.toBeInTheDocument()
     expect(screen.getByRole("link", { name: /browse traces/i })).toBeInTheDocument()
@@ -454,20 +970,15 @@ describe("ServiceDetail page", () => {
   it("shows stale state with last activity and no fake KPIs", async () => {
     const staleOverview: ServiceOverview = {
       ...okOverview,
-      provenance: noSourceProvenance,
       coverage: {
         status: "stale",
-        source: null,
         traces: false,
         logs: false,
-        operation_attrs: null,
-        error_status: null,
+        has_metrics: false,
         last_activity_at: WINDOW_START - 60_000,
         issues: ["stale", "missing_traces", "missing_logs"],
       },
-      summary: emptySummary,
-      series: [],
-      operations: [],
+      activities: [],
       latest_trace: null,
     }
     server.use(
@@ -487,20 +998,15 @@ describe("ServiceDetail page", () => {
   it("shows no_data state without fabricating metrics", async () => {
     const noDataOverview: ServiceOverview = {
       ...okOverview,
-      provenance: noSourceProvenance,
       coverage: {
         status: "no_data",
-        source: null,
         traces: false,
         logs: false,
-        operation_attrs: null,
-        error_status: null,
+        has_metrics: false,
         last_activity_at: null,
         issues: ["no_data", "missing_traces", "missing_logs"],
       },
-      summary: emptySummary,
-      series: [],
-      operations: [],
+      activities: [],
       latest_trace: null,
     }
     server.use(
@@ -522,46 +1028,40 @@ describe("ServiceDetail page", () => {
       ...okOverview,
       coverage: {
         status: "ok",
-        source: "metrics",
         traces: false,
         logs: false,
-        operation_attrs: "partial",
-        error_status: "missing",
+        has_metrics: true,
         last_activity_at: WINDOW_END - 1000,
-        issues: [
-          "missing_operation_attrs",
-          "missing_error_status",
-          "missing_traces",
-          "missing_logs",
-        ],
+        issues: ["missing_traces", "missing_logs"],
       },
-      summary: {
-        ...okOverview.summary,
-        requests: 11,
-        error_count: null,
-        error_rate: null,
-        client_error_count: null,
-        client_error_rate: null,
-      },
-      operations: [
-        {
-          protocol: "http",
-          operation: null,
-          http_method: null,
-          http_route: null,
-          rpc_service: null,
-          rpc_method: null,
-          span_name: null,
-          requests: 1,
-          request_rate: 0.02,
-          error_count: null,
-          error_rate: null,
-          client_error_count: null,
-          client_error_rate: null,
-          latency_p50: 0.015,
-          latency_p90: 0.019,
-          latency_p99: 0.0199,
-        },
+      activities: [
+        httpActivity({
+          coverage: {
+            status: "ok",
+            source: "metrics",
+            operation_attrs: "partial",
+            error_status: "missing",
+            issues: ["missing_operation_attrs", "missing_error_status"],
+          },
+          summary: {
+            ...baseSummary,
+            count: 11,
+            rate: 11 / 60,
+            error_count: null,
+            error_rate: null,
+            client_error_count: null,
+            client_error_rate: null,
+          },
+          operations: [
+            operation({
+              count: 1,
+              rate: 0.02,
+              latency_p50: 0.015,
+              latency_p90: 0.019,
+              latency_p99: 0.0199,
+            }),
+          ],
+        }),
       ],
     }
     server.use(
@@ -574,14 +1074,14 @@ describe("ServiceDetail page", () => {
 
     expect(
       await screen.findByText(
-        /Some requests are missing HTTP method\/route, RPC service\/method, or span name/i,
+        /Some operations are missing HTTP method\/route, RPC service\/method, messaging destination, or span name/i,
       ),
     ).toBeInTheDocument()
     expect(
       screen.getByText(/Partial identities keep the fields that are available/i),
     ).toBeInTheDocument()
     expect(
-      screen.getByText(/Some requests are missing error status attributes/i),
+      screen.getByText(/Some operations are missing error status attributes/i),
     ).toBeInTheDocument()
     expect(screen.getByText("Operation attrs: partial")).toBeInTheDocument()
     expect(screen.getByText("Error status: missing")).toBeInTheDocument()
@@ -604,28 +1104,35 @@ describe("ServiceDetail page", () => {
   it("hides error figures when error status coverage is partial", async () => {
     const partialStatusOverview: ServiceOverview = {
       ...okOverview,
-      coverage: {
-        ...okOverview.coverage,
-        error_status: "partial",
-        issues: ["missing_error_status"],
-      },
-      summary: {
-        ...okOverview.summary,
-        requests: 100,
-        error_count: null,
-        error_rate: null,
-        client_error_count: null,
-        client_error_rate: null,
-      },
-      operations: [
-        {
-          ...okOverview.operations[0],
-          requests: 100,
-          error_count: null,
-          error_rate: null,
-          client_error_count: null,
-          client_error_rate: null,
-        },
+      activities: [
+        httpActivity({
+          coverage: {
+            status: "ok",
+            source: "metrics",
+            operation_attrs: "complete",
+            error_status: "partial",
+            issues: ["missing_error_status"],
+          },
+          summary: {
+            ...baseSummary,
+            count: 100,
+            rate: 100 / 3600,
+            error_count: null,
+            error_rate: null,
+            client_error_count: null,
+            client_error_rate: null,
+          },
+          operations: [
+            httpOperation({
+              count: 100,
+              rate: 100 / 3600,
+              error_count: null,
+              error_rate: null,
+              client_error_count: null,
+              client_error_rate: null,
+            }),
+          ],
+        }),
       ],
     }
     server.use(

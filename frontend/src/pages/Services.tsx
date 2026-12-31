@@ -16,8 +16,9 @@ export default function Services() {
         <div>
           <h1 className="text-lg font-semibold">Services</h1>
           <p className="text-sm text-muted-foreground">
-            Request rate, error rate, latency p99, and telemetry coverage for the
-            selected time range.
+            Per-activity RED signals — requests, messages, and operations — with
+            error rate, latency p99, and telemetry coverage. Activity kinds are
+            shown separately and never summed.
           </p>
         </div>
 
@@ -37,7 +38,6 @@ export default function Services() {
         ) : (
           <ServicesOverviewTable
             services={services}
-            definitions={data.definitions}
             from={from}
             to={to}
             live={live}

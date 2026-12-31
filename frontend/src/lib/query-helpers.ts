@@ -1,6 +1,7 @@
 import type { FormDataConvertible } from "@inertiajs/core"
 import type {
   FilterExpr,
+  QueryFilter,
   SimpleFilter,
   QueryBuilderState,
   QueryMode,
@@ -39,20 +40,50 @@ export const DEFAULT_QUERY_STATE: QueryBuilderState = {
 // Filter conversions
 // ============================================================================
 
-/** Convert a backend FilterExpr to a flat SimpleFilter array. */
-export function filtersFromExpr(expr: unknown): SimpleFilter[] {
-  if (!expr || typeof expr !== "object") return []
-  if ("and" in expr) return (expr as { and: SimpleFilter[] }).and
-  return [expr as SimpleFilter]
+export function isSimpleFilter(filter: QueryFilter): filter is SimpleFilter {
+  return !("and" in filter) && !("or" in filter)
 }
 
-/** Convert a SimpleFilter array to a backend FilterExpr. */
+export function describeFilter(filter: QueryFilter): string {
+  if ("and" in filter) {
+    return `(${filter.and.map(describeFilter).join(" and ")})`
+  }
+  if ("or" in filter) {
+    return `(${filter.or.map(describeFilter).join(" or ")})`
+  }
+  if (filter.op === "exists") return `${filter.field} exists`
+  if (Array.isArray(filter.value)) {
+    return `${filter.field} ${filter.op} [${filter.value.join(", ")}]`
+  }
+  return `${filter.field} ${filter.op} ${String(filter.value)}`
+}
+
+export function isQueryFilterComplete(filter: QueryFilter): boolean {
+  if ("and" in filter) {
+    return filter.and.length > 0 && filter.and.every(isQueryFilterComplete)
+  }
+  if ("or" in filter) {
+    return filter.or.length > 0 && filter.or.every(isQueryFilterComplete)
+  }
+  return filter.field !== "" && (filter.op === "exists" || filter.value !== "")
+}
+
+/** Convert a backend FilterExpr to a flat QueryFilter array. */
+export function filtersFromExpr(expr: unknown): QueryFilter[] {
+  if (!expr || typeof expr !== "object") return []
+  if ("and" in expr && Array.isArray((expr as { and: unknown[] }).and)) {
+    return (expr as { and: unknown[] }).and.flatMap(filtersFromExpr)
+  }
+  if ("or" in expr) return [expr as QueryFilter]
+  if ("field" in expr) return [expr as SimpleFilter]
+  return []
+}
+
+/** Convert a QueryFilter array to a backend FilterExpr. */
 export function buildFilterExpr(
-  filters: SimpleFilter[],
+  filters: QueryFilter[],
 ): FilterExpr | undefined {
-  const valid = filters.filter(
-    (f) => f.field && (f.op === "exists" || f.value !== ""),
-  )
+  const valid = filters.filter(isQueryFilterComplete)
   if (valid.length === 0) return undefined
   if (valid.length === 1) return valid[0]
   return { and: valid }

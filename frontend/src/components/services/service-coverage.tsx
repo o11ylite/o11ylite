@@ -6,12 +6,13 @@ import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { formatDateTime } from "@/lib/datetime"
 import {
+  activitySourceLabel,
   buildExploreHref,
   buildServiceTraceHref,
   describeSignalSource,
   protocolLabel,
 } from "@/lib/service-overview"
-import type { ServiceOverview } from "@/types"
+import type { ServiceActivityDetail, ServiceOverview } from "@/types"
 
 function coverageMessage(overview: ServiceOverview): string {
   const { coverage } = overview
@@ -22,34 +23,40 @@ function coverageMessage(overview: ServiceOverview): string {
       return coverage.last_activity_at
         ? `No telemetry in this range. Last activity: ${formatDateTime(coverage.last_activity_at)}.`
         : "No telemetry in this range, but this service has historical telemetry outside it."
-    case "missing_server_metric":
-      return "This service has telemetry in range, but no supported server request metric or server span. Request rate, error rate, and latency are unavailable."
+    case "missing_activity_source":
+      return "This service has telemetry in range, but no supported activity metric or span. Rates, error rates, and latencies are unavailable."
     default:
       return ""
   }
 }
 
+function statusLabel(status: ServiceOverview["coverage"]["status"]): string {
+  return status.replace(/_/g, " ")
+}
+
 export function ServiceCoveragePanel({
   overview,
+  activity,
   service,
   from,
   to,
 }: {
   overview: ServiceOverview
+  activity?: ServiceActivityDetail | null
   service: string
   from: string
   to: string
 }) {
-  const { coverage, latest_trace, provenance } = overview
+  const { coverage, latest_trace } = overview
   const tracesHref = buildExploreHref({ service, from, to, signal: "span" })
   const logsHref = buildExploreHref({ service, from, to, signal: "log" })
   const traceFrom = new Date(overview.window.start_ms).toISOString()
   const traceTo = new Date(overview.window.end_ms).toISOString()
   const message = coverageMessage(overview)
   const operationAttrsIncomplete =
-    coverage.source !== null && coverage.operation_attrs !== "complete"
+    activity != null && activity.coverage.operation_attrs !== "complete"
   const errorStatusIncomplete =
-    coverage.source !== null && coverage.error_status !== "complete"
+    activity != null && activity.coverage.error_status !== "complete"
 
   return (
     <Card>
@@ -57,7 +64,7 @@ export function ServiceCoveragePanel({
         <div className="flex flex-wrap items-center gap-2">
           <CardTitle>Telemetry coverage</CardTitle>
           {coverage.status !== "ok" && (
-            <Badge variant="destructive">{coverage.status}</Badge>
+            <Badge variant="destructive">{statusLabel(coverage.status)}</Badge>
           )}
         </div>
       </CardHeader>
@@ -67,7 +74,7 @@ export function ServiceCoveragePanel({
             role="status"
             className="flex items-start gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-sm"
           >
-            {coverage.status === "missing_server_metric" ? (
+            {coverage.status === "missing_activity_source" ? (
               <AlertTriangle className="mt-0.5 size-4 shrink-0" />
             ) : (
               <Info className="mt-0.5 size-4 shrink-0" />
@@ -77,20 +84,14 @@ export function ServiceCoveragePanel({
         )}
 
         <div className="flex flex-wrap gap-2">
-          <Badge
-            variant={
-              coverage.source === "metrics"
-                ? "secondary"
-                : coverage.source === "spans"
-                  ? "outline"
-                  : "destructive"
-            }
-          >
-            Request metrics:{" "}
-            {coverage.source === "metrics" ? "Available" : "Missing"}
-          </Badge>
-          {coverage.source === "spans" && (
-            <Badge variant="secondary">Server spans (sampled): Available</Badge>
+          {activity && (
+            <Badge
+              variant={
+                activity.coverage.source === "metrics" ? "secondary" : "outline"
+              }
+            >
+              {activitySourceLabel(activity)}: Available
+            </Badge>
           )}
           <Badge variant={coverage.traces ? "secondary" : "outline"}>
             Traces: {coverage.traces ? "Available" : "Missing"}
@@ -98,47 +99,57 @@ export function ServiceCoveragePanel({
           <Badge variant={coverage.logs ? "secondary" : "outline"}>
             Logs: {coverage.logs ? "Available" : "Missing"}
           </Badge>
-          {coverage.operation_attrs !== null && (
+          {activity && (
             <Badge
               variant={
-                coverage.operation_attrs === "complete" ? "secondary" : "destructive"
+                activity.coverage.operation_attrs === "complete"
+                  ? "secondary"
+                  : "destructive"
               }
             >
-              Operation attrs: {coverage.operation_attrs}
+              Operation attrs: {activity.coverage.operation_attrs}
             </Badge>
           )}
-          {coverage.error_status !== null && (
+          {activity && (
             <Badge
               variant={
-                coverage.error_status === "complete" ? "secondary" : "destructive"
+                activity.coverage.error_status === "complete"
+                  ? "secondary"
+                  : "destructive"
               }
             >
-              Error status: {coverage.error_status}
+              Error status: {activity.coverage.error_status}
             </Badge>
           )}
         </div>
 
-        <p className="text-sm text-muted-foreground">
-          Source: {describeSignalSource(provenance)}
-          {provenance.protocols.length > 0 &&
-            ` · Protocols: ${provenance.protocols.map(protocolLabel).join(", ")}`}
-          {provenance.source_latency_units.length > 0 &&
-            ` · Source latency units: ${provenance.source_latency_units.join(", ")}`}
-        </p>
+        {activity ? (
+          <p className="text-sm text-muted-foreground">
+            Source: {describeSignalSource(activity.provenance, activity.kind)}
+            {activity.provenance.protocols.length > 0 &&
+              ` · Protocols: ${activity.provenance.protocols.map(protocolLabel).join(", ")}`}
+            {activity.provenance.source_latency_units.length > 0 &&
+              ` · Source latency units: ${activity.provenance.source_latency_units.join(", ")}`}
+          </p>
+        ) : (
+          <p className="text-sm text-muted-foreground">
+            Source: No activity source
+          </p>
+        )}
 
         {operationAttrsIncomplete && (
           <p className="text-sm text-muted-foreground">
-            Some requests are missing HTTP method/route, RPC service/method, or
-            span name. Partial identities keep the fields that are available;
-            only requests with no operation identity appear under “Unknown
-            operation”.
+            Some operations are missing HTTP method/route, RPC service/method,
+            messaging destination, or span name. Partial identities keep the
+            fields that are available; only operations with no operation
+            identity appear under “Unknown operation”.
           </p>
         )}
         {errorStatusIncomplete && (
           <p className="text-sm text-muted-foreground">
-            {coverage.error_status === "partial"
-              ? "Some requests are missing error status attributes; error count and rate are hidden because partial coverage would undercount failures."
-              : "Some requests are missing error status attributes; error metrics are omitted rather than reported as zero."}
+            {activity?.coverage.error_status === "partial"
+              ? "Some operations are missing error status attributes; error count and rate are hidden because partial coverage would undercount failures."
+              : "Some operations are missing error status attributes; error metrics are omitted rather than reported as zero."}
           </p>
         )}
 

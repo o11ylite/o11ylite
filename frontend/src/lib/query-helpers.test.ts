@@ -20,6 +20,48 @@ describe("buildFilterExpr", () => {
       ]),
     ).toBeUndefined()
   })
+
+  it("preserves compound OR filters alongside simple filters", () => {
+    expect(
+      buildFilterExpr([
+        { field: "service", op: "=", value: "edge" },
+        {
+          or: [
+            { field: "attr.messaging.system.name", op: "=", value: "kafka" },
+            { field: "attr.messaging.system", op: "=", value: "kafka" },
+          ],
+        },
+      ]),
+    ).toEqual({
+      and: [
+        { field: "service", op: "=", value: "edge" },
+        {
+          or: [
+            { field: "attr.messaging.system.name", op: "=", value: "kafka" },
+            { field: "attr.messaging.system", op: "=", value: "kafka" },
+          ],
+        },
+      ],
+    })
+    expect(
+      buildFilterExpr([
+        {
+          or: [
+            { field: "span.kind", op: "=", value: "consumer" },
+            { field: "attr.messaging.operation.type", op: "=", value: "process" },
+          ],
+        },
+      ]),
+    ).toEqual({
+      or: [
+        { field: "span.kind", op: "=", value: "consumer" },
+        { field: "attr.messaging.operation.type", op: "=", value: "process" },
+      ],
+    })
+    expect(
+      buildFilterExpr([{ or: [{ field: "", op: "=", value: "x" }] }]),
+    ).toBeUndefined()
+  })
 })
 
 describe("queryStateFromEntity", () => {

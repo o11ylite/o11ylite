@@ -13,15 +13,22 @@ export interface Service {
 export type ServiceCoverageStatus =
   | "ok"
   | "no_data"
-  | "missing_server_metric"
+  | "missing_activity_source"
   | "stale"
 
 export type ServiceAttrCoverage = "complete" | "partial" | "missing"
 
 export type ServiceSignalSource = "metrics" | "spans"
 
+export type ServiceActivityKind =
+  | "http_server"
+  | "rpc_server"
+  | "messaging_consumer"
+  | "generic"
+
 export interface ServiceErrorRule {
-  protocol: string
+  activity_kind?: string
+  protocol?: string
   attribute?: string
   attributes?: string[]
   match: string
@@ -30,8 +37,9 @@ export interface ServiceErrorRule {
 }
 
 export interface ServiceRedDefinitions {
-  request: {
+  rate: {
     name: string
+    unit: string
     definition: string
     source_priority: string[]
   }
@@ -39,8 +47,7 @@ export interface ServiceRedDefinitions {
     name: string
     definition: string
     rules: ServiceErrorRule[]
-    span_fallback_rule?: string
-    client_errors_excluded: boolean
+    client_errors_classified: boolean
     application_errors_included: boolean
   }
   latency: {
@@ -60,26 +67,31 @@ export interface ServiceProvenance {
   approximate: boolean
   latency_unit: string | null
   source_latency_units: string[]
-  request_source: string | null
+  rate_source: string | null
   error_source: string | null
   latency_source: string | null
 }
 
 export interface ServiceOverviewCoverage {
   status: ServiceCoverageStatus
-  source: ServiceSignalSource | null
   traces: boolean
   logs: boolean
   has_metrics?: boolean
-  operation_attrs: ServiceAttrCoverage | null
-  error_status: ServiceAttrCoverage | null
   last_activity_at: number | null
   issues: string[]
 }
 
+export interface ServiceActivityCoverage {
+  status: "ok"
+  source: ServiceSignalSource
+  operation_attrs: ServiceAttrCoverage
+  error_status: ServiceAttrCoverage
+  issues: string[]
+}
+
 export interface ServiceOverviewSummary {
-  requests: number | null
-  request_rate: number | null
+  count: number | null
+  rate: number | null
   error_count: number | null
   error_rate: number | null
   client_error_count: number | null
@@ -92,8 +104,8 @@ export interface ServiceOverviewSummary {
 
 export interface ServiceOverviewPoint {
   timestamp: number
-  requests: number
-  request_rate: number
+  count: number
+  rate: number
   error_count: number | null
   error_rate: number | null
   client_error_count: number | null
@@ -104,15 +116,19 @@ export interface ServiceOverviewPoint {
 }
 
 export interface ServiceOverviewOperation {
-  protocol: string
   operation: string | null
   http_method: string | null
   http_route: string | null
   rpc_service: string | null
   rpc_method: string | null
+  messaging_system: string | null
+  messaging_destination: string | null
+  messaging_subscription: string | null
+  messaging_consumer_group: string | null
+  messaging_operation_type: string | null
   span_name: string | null
-  requests: number
-  request_rate: number
+  count: number
+  rate: number
   error_count: number | null
   error_rate: number | null
   client_error_count: number | null
@@ -122,6 +138,23 @@ export interface ServiceOverviewOperation {
   latency_p99: number | null
 }
 
+export interface ServiceActivity {
+  kind: ServiceActivityKind
+  label: string
+  unit: string
+  rate_label: string
+  latency_label: string
+  definitions: ServiceRedDefinitions
+  provenance: ServiceProvenance
+  coverage: ServiceActivityCoverage
+  summary: ServiceOverviewSummary
+}
+
+export interface ServiceActivityDetail extends ServiceActivity {
+  series: ServiceOverviewPoint[]
+  operations: ServiceOverviewOperation[]
+}
+
 export interface ServiceOverview {
   service: string
   window: {
@@ -129,12 +162,8 @@ export interface ServiceOverview {
     end_ms: number
     bucket_ms: number
   }
-  definitions: ServiceRedDefinitions
-  provenance: ServiceProvenance
   coverage: ServiceOverviewCoverage
-  summary: ServiceOverviewSummary
-  series: ServiceOverviewPoint[]
-  operations: ServiceOverviewOperation[]
+  activities: ServiceActivityDetail[]
   latest_trace: {
     trace_id: string
     timestamp: number
@@ -143,8 +172,7 @@ export interface ServiceOverview {
 
 export interface ServiceSummaryEntry {
   name: string
-  summary: ServiceOverviewSummary
-  provenance: ServiceProvenance
+  activities: ServiceActivity[]
   coverage: ServiceOverviewCoverage
   last_telemetry_at: number | null
 }
@@ -154,7 +182,6 @@ export interface ServicesSummaryResponse {
     start_ms: number
     end_ms: number
   }
-  definitions: ServiceRedDefinitions
   services: ServiceSummaryEntry[]
 }
 
@@ -177,12 +204,12 @@ export interface Field {
 // ============================================================================
 // Maps to backend schema: query_schema.clj#filter-op, simple-filter, filter-expr
 
-export type FilterOp = "=" | "!=" | ">" | "<" | ">=" | "<=" | "contains" | "exists" | "starts-with"
+export type FilterOp = "=" | "!=" | ">" | "<" | ">=" | "<=" | "contains" | "exists" | "starts-with" | "not-in"
 
 export interface SimpleFilter {
   field: string
   op: FilterOp
-  value: string | number | boolean
+  value: string | number | boolean | Array<string | number | boolean>
 }
 
 export interface AndFilter {
@@ -194,6 +221,8 @@ export interface OrFilter {
 }
 
 export type FilterExpr = SimpleFilter | AndFilter | OrFilter
+
+export type QueryFilter = FilterExpr
 
 // ============================================================================
 // Aggregation Types
@@ -382,7 +411,7 @@ export interface QueryBuilderState {
   mode: QueryMode
   service?: string // selected service name, undefined means no filter
   // Events mode fields
-  filters: SimpleFilter[]
+  filters: QueryFilter[]
   aggregations: Aggregation[]
   groupBy: string[]
   having?: SimpleHaving

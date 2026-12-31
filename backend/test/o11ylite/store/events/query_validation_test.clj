@@ -34,7 +34,14 @@
   (testing "string fields accept string operators"
     (doseq [op ["=" "!=" "contains" "exists" "starts-with"]]
       (is (type-valid? {:filter {:field "service" :op op :value "api"}})
-          (str "string field should accept operator: " op))))
+          (str "string field should accept operator: " op)))
+    (is (type-valid? {:filter {:field "service" :op "not-in" :value ["api" "web"]}})))
+
+  (testing "not-in requires a non-empty list of non-null scalar values"
+    (is (type-invalid? {:filter {:field "service" :op "not-in" :value "api"}}))
+    (is (type-invalid? {:filter {:field "service" :op "not-in" :value []}}))
+    (is (type-invalid? {:filter {:field "service" :op "not-in" :value [nil]}}))
+    (is (type-invalid? {:filter {:field "service" :op "not-in" :value ["api" nil]}})))
 
   (testing "string fields reject numeric operators"
     (doseq [op [">" "<" ">=" "<="]]
@@ -44,7 +51,8 @@
   (testing "integer fields accept numeric operators"
     (doseq [op ["=" "!=" ">" "<" ">=" "<=" "exists"]]
       (is (type-valid? {:filter {:field "status" :op op :value 500}})
-          (str "integer field should accept operator: " op))))
+          (str "integer field should accept operator: " op)))
+    (is (type-valid? {:filter {:field "status" :op "not-in" :value [404 500]}})))
 
   (testing "integer fields reject string operators"
     (doseq [op ["contains" "starts-with"]]

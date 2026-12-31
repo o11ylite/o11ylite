@@ -55,6 +55,26 @@
       (is (re-find #"trace_id <> ''" stmt))
       (is (re-find #"error IS NOT NULL" stmt)))))
 
+(deftest not-in-filter-test
+  (testing "string fields use null/empty-inclusive NOT IN"
+    (let [sql (where-sql
+                (normalize {:attr.messaging.operation.type {:type :string}}
+                           {:field "attr.messaging.operation.type"
+                            :op "not-in"
+                            :value ["receive" "settle"]}))]
+      (is (re-find #"IS NULL" sql))
+      (is (re-find #"= ''" sql))
+      (is (re-find #"NOT IN \(\?, \?\)" sql))))
+
+  (testing "non-string fields coerce list values and keep NULL-inclusive semantics"
+    (let [normalized (normalize {:status {:type :integer}}
+                                {:field "status" :op "not-in" :value ["404" 500]})
+          sql (where-sql normalized)]
+      (is (= "_not-in" (:op normalized)))
+      (is (= [404 500] (:value normalized)))
+      (is (re-find #"IS NULL" sql))
+      (is (re-find #"NOT IN \(\?, \?\)" sql)))))
+
 (deftest normalize-filter-test
   (testing "value coercion still works for non-exists ops"
     (let [normalized (normalize {:error {:type :boolean}}

@@ -1,3 +1,4 @@
+import { useState } from "react"
 import { usePage } from "@inertiajs/react"
 
 import ApplicationLayout from "@/components/layouts/application-layout"
@@ -6,19 +7,36 @@ import { ServiceCoveragePanel } from "@/components/services/service-coverage"
 import { ServiceOverviewCharts } from "@/components/services/service-overview-charts"
 import { ServiceOperationsTable } from "@/components/services/service-operations-table"
 import { ServiceSummaryCards } from "@/components/services/service-summary-cards"
+import { Button } from "@/components/ui/button"
 import { Skeleton } from "@/components/ui/skeleton"
 import { useServiceOverview } from "@/hooks/use-service-overview"
 import { useTimeRange } from "@/hooks/use-time-range"
 
+function activityKindFromUrl(url: string): string | null {
+  try {
+    return new URL(url, "https://localhost").searchParams.get("activity")
+  } catch {
+    return null
+  }
+}
+
 export default function ServiceDetail() {
-  const { service_name } = usePage<{ service_name: string }>().props
+  const page = usePage<{ service_name: string }>()
+  const { service_name } = page.props
   const { from, to, live } = useTimeRange()
+  const [selectedKind, setSelectedKind] = useState<string | null>(() =>
+    activityKindFromUrl(page.url),
+  )
   const { overview, isLoading, error } = useServiceOverview({
     service: service_name,
     from,
     to,
     live,
   })
+
+  const selectedActivity =
+    overview?.activities.find((activity) => activity.kind === selectedKind) ??
+    overview?.activities[0]
 
   const title = [
     { label: "Services", href: "/services" },
@@ -46,16 +64,44 @@ export default function ServiceDetail() {
             </div>
             <ServiceCoveragePanel
               overview={overview}
+              activity={selectedActivity}
               service={service_name}
               from={from}
               to={to}
             />
-            {overview.coverage.status === "ok" && (
+            {overview.coverage.status === "ok" && selectedActivity && (
               <>
-                <ServiceSummaryCards overview={overview} />
-                <ServiceOverviewCharts overview={overview} />
+                {overview.activities.length > 1 && (
+                  <div
+                    className="flex flex-wrap items-center gap-2"
+                    role="group"
+                    aria-label="Service activities"
+                  >
+                    {overview.activities.map((activity) => (
+                      <Button
+                        key={activity.kind}
+                        type="button"
+                        size="sm"
+                        variant={
+                          activity.kind === selectedActivity.kind
+                            ? "default"
+                            : "outline"
+                        }
+                        aria-pressed={activity.kind === selectedActivity.kind}
+                        onClick={() => setSelectedKind(activity.kind)}
+                      >
+                        {activity.label}
+                      </Button>
+                    ))}
+                  </div>
+                )}
+                <ServiceSummaryCards activity={selectedActivity} />
+                <ServiceOverviewCharts
+                  activity={selectedActivity}
+                  window={overview.window}
+                />
                 <ServiceOperationsTable
-                  overview={overview}
+                  activity={selectedActivity}
                   service={service_name}
                   from={from}
                   to={to}

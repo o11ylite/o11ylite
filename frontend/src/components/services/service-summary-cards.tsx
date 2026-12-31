@@ -3,18 +3,22 @@ import {
   formatLatency,
   latencyUnit,
   signalInfo,
+  summarizeActivityRate,
   summarizeError,
-  summarizeRequestRate,
 } from "@/lib/service-overview"
-import type { ServiceOverview } from "@/types"
+import type { ServiceActivityDetail } from "@/types"
 
 import { RedSignalInfo } from "./red-signal-info"
 
-export function ServiceSummaryCards({ overview }: { overview: ServiceOverview }) {
-  const { summary, provenance, coverage } = overview
+export function ServiceSummaryCards({
+  activity,
+}: {
+  activity: ServiceActivityDetail
+}) {
+  const { summary, provenance } = activity
   const unit = latencyUnit(summary, provenance)
-  const requests = summarizeRequestRate(summary, coverage, provenance)
-  const errors = summarizeError(summary, coverage)
+  const rate = summarizeActivityRate(activity)
+  const errors = summarizeError(activity)
 
   return (
     <div className="grid gap-4 md:grid-cols-3">
@@ -22,16 +26,16 @@ export function ServiceSummaryCards({ overview }: { overview: ServiceOverview })
         <CardHeader>
           <div className="flex items-center gap-1">
             <CardTitle className="text-sm font-medium text-muted-foreground">
-              Request rate
+              {activity.rate_label}
             </CardTitle>
-            <RedSignalInfo info={signalInfo(overview, "request")} />
+            <RedSignalInfo info={signalInfo(activity, "rate")} />
           </div>
         </CardHeader>
         <CardContent className="space-y-1">
           <div className="text-2xl font-semibold tabular-nums">
-            {requests.value}
+            {rate.value}
           </div>
-          <p className="text-xs text-muted-foreground">{requests.detail}</p>
+          <p className="text-xs text-muted-foreground">{rate.detail}</p>
         </CardContent>
       </Card>
 
@@ -41,7 +45,7 @@ export function ServiceSummaryCards({ overview }: { overview: ServiceOverview })
             <CardTitle className="text-sm font-medium text-muted-foreground">
               Error rate
             </CardTitle>
-            <RedSignalInfo info={signalInfo(overview, "error")} />
+            <RedSignalInfo info={signalInfo(activity, "error")} />
           </div>
         </CardHeader>
         <CardContent className="space-y-1">
@@ -59,9 +63,9 @@ export function ServiceSummaryCards({ overview }: { overview: ServiceOverview })
         <CardHeader>
           <div className="flex items-center gap-1">
             <CardTitle className="text-sm font-medium text-muted-foreground">
-              Request latency
+              {activity.latency_label}
             </CardTitle>
-            <RedSignalInfo info={signalInfo(overview, "latency")} />
+            <RedSignalInfo info={signalInfo(activity, "latency")} />
           </div>
         </CardHeader>
         <CardContent>

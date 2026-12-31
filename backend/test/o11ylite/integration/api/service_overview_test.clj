@@ -2,8 +2,8 @@
 ;; o11ylite.integration.api.service-overview-test
 ;;
 ;; Integration tests for GET /api/services/:service/overview.
-;; Covers OBI real fixture metrics/traces, 5xx classification, missing
-;; route/status attributes, and all coverage states.
+;; Covers OBI fixture metrics/traces, HTTP/RPC/messaging activities,
+;; span fallback, partial/unknown coverage, and no cross-activity summing.
 ;; ---------------------------------------------------------
 
 (ns o11ylite.integration.api.service-overview-test
@@ -72,11 +72,36 @@
                                                     1000000)))
                                      data-points)})]}))
 
+(defn- -export-delta-histogram!
+  [service metric-name unit boundaries data-points]
+  (h/export-metrics!
+    {:service-name service
+     :meter-name "test-meter"
+     :metrics [(h/build-histogram-metric
+                 {:name metric-name
+                  :description metric-name
+                  :unit unit
+                  :temporality :delta
+                  :boundaries boundaries
+                  :data-points
+                  (mapv (fn [dp]
+                          (update dp :time-ns
+                                  #(or % (* (+ fixture-start 1000) 1000000))))
+                        data-points)})]}))
+
+(defn- -activity
+  [body kind]
+  (first (filter #(= kind (:kind %)) (:activities body))))
+
 (defn- -find-operation
   [operations method route]
   (first (filter #(and (= method (:http_method %))
                        (= route (:http_route %)))
                  operations)))
+
+(defn- -find-by-operation
+  [activity operation]
+  (first (filter #(= operation (:operation %)) (:operations activity))))
 
 (defn- -approx?
   [expected actual]
@@ -87,49 +112,68 @@
 ;; Tests
 
 (deftest service-overview-obi-fixture-test
-  (testing "overview derives RED signals and endpoints from OBI fixture"
+  (testing "overview derives per-activity RED signals from OBI fixture"
     (-post-fixture-lines! "/v1/metrics"
                           (str/split-lines (slurp (-fixture-file "metrics.jsonl"))))
     (-post-fixture-lines! "/v1/traces"
                           (str/split-lines (slurp (-fixture-file "traces.jsonl"))))
 
     (let [response (-overview "edge" fixture-start fixture-end {:bucket_ms 60000})
-          body (:body response)]
+          body (:body response)
+          http (-activity body "http_server")
+          coverage (:coverage body)]
       (is (= 200 (h/status response)))
       (is (= "edge" (:service body)))
       (is (= {:start_ms fixture-start :end_ms fixture-end :bucket_ms 60000}
              (:window body)))
-      (is (= "metrics" (get-in body [:provenance :source])))
-      (is (= ["http"] (get-in body [:provenance :protocols])))
-      (is (= ["http.server.request.duration"] (get-in body [:provenance :metrics])))
-      (is (= "complete" (get-in body [:provenance :sampling])))
-      (is (false? (get-in body [:provenance :approximate])))
-      (is (= "s" (get-in body [:provenance :latency_unit])))
-      (is (= ["s"] (get-in body [:provenance :source_latency_units])))
+      (is (= 1 (count (:activities body))))
+      (is (= "http_server" (:kind http)))
+      (is (= "HTTP server" (:label http)))
+      (is (= "requests" (:unit http)))
+      (is (= "Request rate" (:rate_label http)))
+      (is (= "Request latency" (:latency_label http)))
 
-      (testing "RED definitions explain what is included and excluded"
-        (is (= "Request rate" (get-in body [:definitions :request :name])))
-        (is (= "Error rate" (get-in body [:definitions :error :name])))
-        (is (true? (get-in body [:definitions :error :client_errors_excluded])))
-        (is (false? (get-in body [:definitions :error :application_errors_included])))
-        (is (= "s" (get-in body [:definitions :latency :unit]))))
+      (testing "activity provenance describes metric source and units"
+        (let [provenance (:provenance http)]
+          (is (= "metrics" (:source provenance)))
+          (is (= ["http"] (:protocols provenance)))
+          (is (= ["http.server.request.duration"] (:metrics provenance)))
+          (is (= "complete" (:sampling provenance)))
+          (is (false? (:approximate provenance)))
+          (is (= "s" (:latency_unit provenance)))
+          (is (= ["s"] (:source_latency_units provenance)))
+          (is (= "http.server.request.duration" (:rate_source provenance)))
+          (is (= "http.response.status_code" (:error_source provenance)))
+          (is (= "http.server.request.duration" (:latency_source provenance)))))
 
-      (testing "coverage reflects present metrics/traces and missing logs"
-        (let [coverage (:coverage body)]
-          (is (= "ok" (:status coverage)))
-          (is (= "metrics" (:source coverage)))
-          (is (true? (:traces coverage)))
-          (is (false? (:logs coverage)))
-          (is (= "complete" (:operation_attrs coverage)))
-          (is (= "complete" (:error_status coverage)))
-          (is (number? (:last_activity_at coverage)))
-          (is (some #{"missing_logs"} (:issues coverage)))
-          (is (not-any? #{"missing_operation_attrs"} (:issues coverage)))))
+      (testing "activity definitions explain what is included and excluded"
+        (let [definitions (:definitions http)]
+          (is (= "Request rate" (get-in definitions [:rate :name])))
+          (is (= "requests" (get-in definitions [:rate :unit])))
+          (is (= "Error rate" (get-in definitions [:error :name])))
+          (is (true? (get-in definitions [:error :client_errors_classified])))
+          (is (false? (get-in definitions [:error :application_errors_included])))
+          (is (= "s" (get-in definitions [:latency :unit])))))
 
-      (testing "summary counts all requests and errors"
-        (let [summary (:summary body)]
-          (is (= 87 (:requests summary)))
-          (is (< (Math/abs (- (:request_rate summary) 1.45)) 1e-9))
+      (testing "service and activity coverage reflect present metrics/traces"
+        (is (= "ok" (:status coverage)))
+        (is (true? (:traces coverage)))
+        (is (false? (:logs coverage)))
+        (is (true? (:has_metrics coverage)))
+        (is (number? (:last_activity_at coverage)))
+        (is (some #{"missing_logs"} (:issues coverage)))
+        (is (not-any? #{"missing_operation_attrs" "missing_error_status"}
+                      (:issues coverage)))
+        (is (= "ok" (get-in http [:coverage :status])))
+        (is (= "metrics" (get-in http [:coverage :source])))
+        (is (= "complete" (get-in http [:coverage :operation_attrs])))
+        (is (= "complete" (get-in http [:coverage :error_status])))
+        (is (empty? (get-in http [:coverage :issues]))))
+
+      (testing "activity summary counts all requests and errors"
+        (let [summary (:summary http)]
+          (is (= 87 (:count summary)))
+          (is (< (Math/abs (- (:rate summary) 1.45)) 1e-9))
           (is (= 0 (:error_count summary)))
           (is (= 0.0 (:error_rate summary)))
           (is (= 0 (:client_error_count summary)))
@@ -139,25 +183,28 @@
           (is (-approx? 0.0045 (:latency_p90 summary)))
           (is (-approx? 0.00495 (:latency_p99 summary)))))
 
-      (testing "series collapses into the single 60s bucket"
-        (let [series (:series body)]
+      (testing "activity series collapses into the single 60s bucket"
+        (let [series (:series http)]
           (is (= 1 (count series)))
           (is (= fixture-start (:timestamp (first series))))
-          (is (= 87 (:requests (first series))))
-          (is (< (Math/abs (- (:request_rate (first series)) 1.45)) 1e-9))
+          (is (= 87 (:count (first series))))
+          (is (< (Math/abs (- (:rate (first series)) 1.45)) 1e-9))
           (is (= 0 (:error_count (first series))))
           (is (= 0.0 (:error_rate (first series))))
           (is (-approx? 0.0025 (:latency_p50 (first series))))))
 
       (testing "operations group by method + route"
-        (let [operations (:operations body)]
+        (let [operations (:operations http)]
           (is (= 3 (count operations)))
           (doseq [route ["/" "/api/items" "/api/users/*"]]
             (let [operation (-find-operation operations "GET" route)]
               (is (some? operation) (str "missing operation " route))
-              (is (= "http" (:protocol operation)))
               (is (= (str "GET " route) (:operation operation)))
-              (is (= 29 (:requests operation)))
+              (is (= "GET" (:http_method operation)))
+              (is (= route (:http_route operation)))
+              (is (nil? (:rpc_service operation)))
+              (is (nil? (:span_name operation)))
+              (is (= 29 (:count operation)))
               (is (= 0 (:error_count operation)))
               (is (= 0.0 (:error_rate operation)))
               (is (-approx? 0.0025 (:latency_p50 operation)))))))
@@ -196,27 +243,36 @@
 
     (let [response (-overview "orders-api" fixture-start fixture-end {:bucket_ms 60000})
           body (:body response)
-          summary (:summary body)
-          operations (:operations body)]
+          http (-activity body "http_server")
+          summary (:summary http)
+          operations (:operations http)]
       (is (= 200 (h/status response)))
       (is (= "ok" (get-in body [:coverage :status])))
+      (is (= 1 (count (:activities body))))
 
       (testing "4xx is classified as a client error, excluded from error rate"
-        (is (= 11 (:requests summary)))
+        (is (= 11 (:count summary)))
         (is (= 6 (:error_count summary)))
         (is (< (Math/abs (- (:error_rate summary) (/ 6.0 11.0))) 1e-9))
         (is (= 2 (:client_error_count summary)))
         (is (< (Math/abs (- (:client_error_rate summary) (/ 2.0 11.0))) 1e-9))
-        (is (= 6 (:error_count (first (:series body)))))
-        (is (= 2 (:client_error_count (first (:series body))))))
+        (is (= 6 (:error_count (first (:series http)))))
+        (is (= 2 (:client_error_count (first (:series http))))))
 
       (testing "millisecond histogram units are normalized to seconds"
         (is (= "s" (:latency_unit summary)))
-        (is (= ["ms"] (get-in body [:provenance :source_latency_units]))))
+        (is (= ["ms"] (get-in http [:provenance :source_latency_units])))
+        (is (= "metrics" (get-in http [:provenance :source])))
+        (is (= ["http"] (get-in http [:provenance :protocols])))
+        (is (= ["http.server.request.duration"]
+               (get-in http [:provenance :metrics]))))
 
-      (testing "missing route/method attrs yield a partial coverage warning"
-        (is (= "partial" (get-in body [:coverage :operation_attrs])))
-        (is (some #{"missing_operation_attrs"} (get-in body [:coverage :issues]))))
+      (testing "missing route/method attrs yield a partial activity coverage warning"
+        (is (= "partial" (get-in http [:coverage :operation_attrs])))
+        (is (= "complete" (get-in http [:coverage :error_status])))
+        (is (some #{"missing_operation_attrs"} (get-in http [:coverage :issues])))
+        (is (not-any? #{"missing_operation_attrs"}
+                      (get-in body [:coverage :issues]))))
 
       (testing "last activity includes non-server metrics"
         (is (= (+ fixture-start 40000)
@@ -226,7 +282,7 @@
         (let [get-orders (-find-operation operations "GET" "/orders")
               post-orders (-find-operation operations "POST" "/orders")
               unknown (-find-operation operations nil nil)]
-          (is (= 8 (:requests get-orders)))
+          (is (= 8 (:count get-orders)))
           (is (= "GET /orders" (:operation get-orders)))
           (is (= 5 (:error_count get-orders)))
           (is (< (Math/abs (- (:error_rate get-orders) (/ 5.0 8.0))) 1e-9))
@@ -235,14 +291,14 @@
           (is (-approx? 0.03 (:latency_p90 get-orders)))
           (is (-approx? 0.03 (:latency_p99 get-orders)))
 
-          (is (= 2 (:requests post-orders)))
+          (is (= 2 (:count post-orders)))
           (is (= 0 (:error_count post-orders)))
           (is (= 0.0 (:error_rate post-orders)))
           (is (= 2 (:client_error_count post-orders)))
           (is (= 1.0 (:client_error_rate post-orders)))
           (is (-approx? 0.005 (:latency_p50 post-orders)))
 
-          (is (= 1 (:requests unknown)))
+          (is (= 1 (:count unknown)))
           (is (= 1 (:error_count unknown)))
           (is (= 1.0 (:error_rate unknown)))
           (is (nil? (:operation unknown)))
@@ -255,10 +311,12 @@
         [{:bucket-counts [1 0 0 0] :count 1 :sum 5
           :attributes {"http.response.status_code" "200"}}])
       (let [body (:body (-overview "no-route-service"
-                                   fixture-start fixture-end {:bucket_ms 60000}))]
-        (is (= "missing" (get-in body [:coverage :operation_attrs])))
-        (let [operation (first (:operations body))]
-          (is (= 1 (:requests operation)))
+                                   fixture-start fixture-end {:bucket_ms 60000}))
+            http (-activity body "http_server")]
+        (is (= "missing" (get-in http [:coverage :operation_attrs])))
+        (is (some #{"missing_operation_attrs"} (get-in http [:coverage :issues])))
+        (let [operation (first (:operations http))]
+          (is (= 1 (:count operation)))
           (is (nil? (:operation operation)))
           (is (nil? (:http_method operation)))
           (is (nil? (:http_route operation))))))
@@ -272,12 +330,15 @@
       (let [response (-overview "no-status-service"
                                 fixture-start fixture-end {:bucket_ms 60000})
             body (:body response)
-            summary (:summary body)
-            operation (first (:operations body))]
+            http (-activity body "http_server")
+            summary (:summary http)
+            operation (first (:operations http))]
         (is (= 200 (h/status response)))
-        (is (= "missing" (get-in body [:coverage :error_status])))
-        (is (some #{"missing_error_status"} (get-in body [:coverage :issues])))
-        (is (= 1 (:requests summary)))
+        (is (= "missing" (get-in http [:coverage :error_status])))
+        (is (some #{"missing_error_status"} (get-in http [:coverage :issues])))
+        (is (not-any? #{"missing_error_status"}
+                      (get-in body [:coverage :issues])))
+        (is (= 1 (:count summary)))
         (is (nil? (:error_count summary)))
         (is (nil? (:error_rate summary)))
         (is (nil? (:client_error_count summary)))
@@ -300,18 +361,19 @@
                      "http.response.status_code" " 500 "}}])
     (let [body (:body (-overview "whitespace-attrs-service"
                                  fixture-start fixture-end {:bucket_ms 60000}))
-          operations (:operations body)
+          http (-activity body "http_server")
+          operations (:operations http)
           unknown (-find-operation operations nil nil)
           padded (-find-operation operations "GET" "/padded")]
-      (is (= "partial" (get-in body [:coverage :operation_attrs])))
-      (is (= "partial" (get-in body [:coverage :error_status])))
-      (is (= 2 (get-in body [:summary :requests])))
-      (is (nil? (get-in body [:summary :error_count])))
-      (is (nil? (get-in body [:summary :error_rate])))
+      (is (= "partial" (get-in http [:coverage :operation_attrs])))
+      (is (= "partial" (get-in http [:coverage :error_status])))
+      (is (= 2 (get-in http [:summary :count])))
+      (is (nil? (get-in http [:summary :error_count])))
+      (is (nil? (get-in http [:summary :error_rate])))
       (is (nil? (:error_count unknown)))
       (is (nil? (:error_rate unknown)))
       (is (some? padded))
-      (is (= 1 (:requests padded)))
+      (is (= 1 (:count padded)))
       (is (= 1 (:error_count padded)))
       (is (= 1.0 (:error_rate padded)))
       (is (= 0 (:client_error_count padded)))
@@ -332,12 +394,13 @@
     (let [start (+ fixture-start 25000)
           end (+ fixture-start 85000)
           body (:body (-overview "unaligned-window-service"
-                                 start end {:bucket_ms 30000}))]
-      (is (= 60 (get-in body [:summary :requests])))
-      (is (< (Math/abs (- 1.0 (get-in body [:summary :request_rate]))) 1e-9))
-      (is (= 3 (count (:series body))))
-      (is (every? #(< (Math/abs (- 1.0 (:request_rate %))) 1e-9)
-                  (:series body)))))
+                                 start end {:bucket_ms 30000}))
+          http (-activity body "http_server")]
+      (is (= 60 (get-in http [:summary :count])))
+      (is (< (Math/abs (- 1.0 (get-in http [:summary :rate]))) 1e-9))
+      (is (= 3 (count (:series http))))
+      (is (every? #(< (Math/abs (- 1.0 (:rate %))) 1e-9)
+                  (:series http)))))
 
   (testing "idle zero-request histograms derive coverage from row attribute presence"
     (-export-histogram!
@@ -348,13 +411,14 @@
                      "http.response.status_code" "200"}}])
     (let [body (:body (-overview "idle-populated-service"
                                  fixture-start fixture-end {:bucket_ms 60000}))
-          issues (set (get-in body [:coverage :issues]))]
+          http (-activity body "http_server")
+          issues (set (get-in http [:coverage :issues]))]
       (is (= "ok" (get-in body [:coverage :status])))
-      (is (= 0 (get-in body [:summary :requests])))
-      (is (nil? (get-in body [:summary :error_count])))
-      (is (nil? (get-in body [:summary :error_rate])))
-      (is (= "complete" (get-in body [:coverage :operation_attrs])))
-      (is (= "complete" (get-in body [:coverage :error_status])))
+      (is (= 0 (get-in http [:summary :count])))
+      (is (nil? (get-in http [:summary :error_count])))
+      (is (nil? (get-in http [:summary :error_rate])))
+      (is (= "complete" (get-in http [:coverage :operation_attrs])))
+      (is (= "complete" (get-in http [:coverage :error_status])))
       (is (not (contains? issues "missing_operation_attrs")))
       (is (not (contains? issues "missing_error_status"))))
 
@@ -364,14 +428,15 @@
         :attributes {"custom.attr" "x"}}])
     (let [body (:body (-overview "idle-absent-service"
                                  fixture-start fixture-end {:bucket_ms 60000}))
-          issues (set (get-in body [:coverage :issues]))]
+          http (-activity body "http_server")
+          issues (set (get-in http [:coverage :issues]))]
       (is (= "ok" (get-in body [:coverage :status])))
-      (is (= "missing" (get-in body [:coverage :operation_attrs])))
-      (is (= "missing" (get-in body [:coverage :error_status])))
+      (is (= "missing" (get-in http [:coverage :operation_attrs])))
+      (is (= "missing" (get-in http [:coverage :error_status])))
       (is (contains? issues "missing_operation_attrs"))
       (is (contains? issues "missing_error_status"))))
 
-  (testing "missing server metric with traces/logs present"
+  (testing "missing activity metric falls back to server spans"
     (h/export-traces!
       {:service-name "traces-only-service"
        :tracer-name "test"
@@ -386,39 +451,42 @@
                 :status :ok}]})
     (let [response (-overview "traces-only-service"
                               fixture-start fixture-end {:bucket_ms 60000})
-          body (:body response)]
+          body (:body response)
+          http (-activity body "http_server")
+          provenance (:provenance http)]
       (is (= 200 (h/status response)))
       (is (= "ok" (get-in body [:coverage :status])))
-      (is (= "spans" (get-in body [:coverage :source])))
-      (is (= "complete" (get-in body [:coverage :operation_attrs])))
-      (is (= "complete" (get-in body [:coverage :error_status])))
-      (is (= "spans" (get-in body [:provenance :source])))
-      (is (= ["http"] (get-in body [:provenance :protocols])))
-      (is (= [] (get-in body [:provenance :metrics])))
-      (is (= "sampled" (get-in body [:provenance :sampling])))
-      (is (true? (get-in body [:provenance :approximate])))
-      (is (= ["ms"] (get-in body [:provenance :source_latency_units])))
+      (is (= "spans" (get-in http [:coverage :source])))
+      (is (= "complete" (get-in http [:coverage :operation_attrs])))
+      (is (= "complete" (get-in http [:coverage :error_status])))
+      (is (= "spans" (:source provenance)))
+      (is (= ["http"] (:protocols provenance)))
+      (is (= [] (:metrics provenance)))
+      (is (= "sampled" (:sampling provenance)))
+      (is (true? (:approximate provenance)))
+      (is (= ["ms"] (:source_latency_units provenance)))
+      (is (= "server_spans" (:rate_source provenance)))
+      (is (= "http.response.status_code/span.status_code" (:error_source provenance)))
       (is (true? (get-in body [:coverage :traces])))
       (is (false? (get-in body [:coverage :logs])))
-      (is (= 1 (get-in body [:summary :requests])))
-      (is (< (Math/abs (- (get-in body [:summary :request_rate]) (/ 1.0 60.0))) 1e-9))
-      (is (= 0 (get-in body [:summary :error_count])))
-      (is (= 0.0 (get-in body [:summary :error_rate])))
-      (is (= 0 (get-in body [:summary :client_error_count])))
-      (is (= 0.0 (get-in body [:summary :client_error_rate])))
-      (is (-approx? 0.1 (get-in body [:summary :latency_p50])))
-      (is (-approx? 0.1 (get-in body [:summary :latency_p90])))
-      (is (-approx? 0.1 (get-in body [:summary :latency_p99])))
-      (is (= 1 (count (:series body))))
-      (is (= 0 (:error_count (first (:series body)))))
-      (is (-approx? 0.1 (:latency_p50 (first (:series body)))))
-      (is (= 1 (count (:operations body))))
-      (let [operation (first (:operations body))]
-        (is (= "http" (:protocol operation)))
+      (is (= 1 (get-in http [:summary :count])))
+      (is (< (Math/abs (- (get-in http [:summary :rate]) (/ 1.0 60.0))) 1e-9))
+      (is (= 0 (get-in http [:summary :error_count])))
+      (is (= 0.0 (get-in http [:summary :error_rate])))
+      (is (= 0 (get-in http [:summary :client_error_count])))
+      (is (= 0.0 (get-in http [:summary :client_error_rate])))
+      (is (-approx? 0.1 (get-in http [:summary :latency_p50])))
+      (is (-approx? 0.1 (get-in http [:summary :latency_p90])))
+      (is (-approx? 0.1 (get-in http [:summary :latency_p99])))
+      (is (= 1 (count (:series http))))
+      (is (= 0 (:error_count (first (:series http)))))
+      (is (-approx? 0.1 (:latency_p50 (first (:series http)))))
+      (is (= 1 (count (:operations http))))
+      (let [operation (first (:operations http))]
         (is (= "GET /x" (:operation operation)))
         (is (= "GET" (:http_method operation)))
         (is (= "/x" (:http_route operation)))
-        (is (= 1 (:requests operation)))
+        (is (= 1 (:count operation)))
         (is (= 0 (:error_count operation)))
         (is (= 0.0 (:error_rate operation)))
         (is (-approx? 0.1 (:latency_p50 operation))))
@@ -432,13 +500,14 @@
                :time-ns (* (+ fixture-start 1000) 1000000)
                :severity :info}]})
     (let [body (:body (-overview "logs-only-service"
-                                 fixture-start fixture-end {:bucket_ms 60000}))]
-      (is (= "missing_server_metric" (get-in body [:coverage :status])))
-      (is (nil? (get-in body [:coverage :source])))
-      (is (false? (get-in body [:coverage :traces])))
-      (is (true? (get-in body [:coverage :logs])))
-      (is (nil? (get-in body [:latest_trace])))
-      (is (empty? (:operations body)))))
+                                 fixture-start fixture-end {:bucket_ms 60000}))
+          coverage (:coverage body)]
+      (is (= "missing_activity_source" (:status coverage)))
+      (is (empty? (:activities body)))
+      (is (false? (:traces coverage)))
+      (is (true? (:logs coverage)))
+      (is (some #{"missing_activity_source"} (:issues coverage)))
+      (is (nil? (:latest_trace body)))))
 
   (testing "stale, no_data, unknown and invalid requests"
     (let [stale-ts (- fixture-start 60000)]
@@ -452,25 +521,24 @@
                                      :time-ns (* stale-ts 1000000)}]})]})
       (let [response (-overview "stale-service"
                                 fixture-start fixture-end {:bucket_ms 60000})
-            body (:body response)]
+            body (:body response)
+            coverage (:coverage body)]
         (is (= 200 (h/status response)))
-        (is (= "stale" (get-in body [:coverage :status])))
-        (is (nil? (get-in body [:coverage :source])))
-        (is (= stale-ts (get-in body [:coverage :last_activity_at])))
-        (is (nil? (get-in body [:summary :requests])))
-        (is (nil? (get-in body [:summary :error_rate])))
-        (is (empty? (:series body)))
-        (is (empty? (:operations body)))))
+        (is (= "stale" (:status coverage)))
+        (is (empty? (:activities body)))
+        (is (= stale-ts (:last_activity_at coverage)))
+        (is (some #{"stale"} (:issues coverage)))))
 
     (services/upsert-services! (:db/sqlite h/*system*)
                                ["catalog-only-service"]
                                (System/currentTimeMillis))
     (let [body (:body (-overview "catalog-only-service"
-                                 fixture-start fixture-end {:bucket_ms 60000}))]
-      (is (= "no_data" (get-in body [:coverage :status])))
-      (is (nil? (get-in body [:coverage :source])))
-      (is (nil? (get-in body [:coverage :last_activity_at])))
-      (is (nil? (get-in body [:summary :requests]))))
+                                 fixture-start fixture-end {:bucket_ms 60000}))
+          coverage (:coverage body)]
+      (is (= "no_data" (:status coverage)))
+      (is (empty? (:activities body)))
+      (is (nil? (:last_activity_at coverage)))
+      (is (some #{"no_data"} (:issues coverage))))
 
     (let [response (-overview "never-seen-service"
                               fixture-start fixture-end {:bucket_ms 60000})]
@@ -486,7 +554,7 @@
                                                      :bucket_ms 0}))))))))
 
 (deftest service-overview-non-histogram-server-metric-test
-  (testing "a gauge named like the server histogram is not treated as server metric"
+  (testing "a gauge named like the server histogram is not a supported activity source"
     (h/export-metrics!
       {:service-name "gauge-server-metric-service"
        :meter-name "test-meter"
@@ -497,20 +565,16 @@
                                    :time-ns (* (+ fixture-start 1000) 1000000)}]})]})
     (let [response (-overview "gauge-server-metric-service"
                               fixture-start fixture-end {:bucket_ms 60000})
-          body (:body response)]
+          body (:body response)
+          coverage (:coverage body)]
       (is (= 200 (h/status response)))
-      (is (= "missing_server_metric" (get-in body [:coverage :status])))
-      (is (nil? (get-in body [:coverage :source])))
-      (is (nil? (get-in body [:coverage :operation_attrs])))
-      (is (nil? (get-in body [:coverage :error_status])))
-      (is (nil? (get-in body [:provenance :source])))
-      (is (some #{"missing_server_metric"} (get-in body [:coverage :issues])))
-      (is (nil? (get-in body [:summary :requests])))
-      (is (nil? (get-in body [:summary :request_rate])))
-      (is (nil? (get-in body [:summary :error_count])))
-      (is (nil? (get-in body [:summary :error_rate])))
-      (is (empty? (:series body)))
-      (is (empty? (:operations body))))))
+      (is (= "missing_activity_source" (:status coverage)))
+      (is (empty? (:activities body)))
+      (is (true? (:has_metrics coverage)))
+      (is (false? (:traces coverage)))
+      (is (false? (:logs coverage)))
+      (is (some #{"missing_activity_source"} (:issues coverage)))
+      (is (number? (:last_activity_at coverage))))))
 
 (deftest service-overview-unsupported-unit-test
   (testing "unsupported duration units preserve provenance and omit latency"
@@ -533,34 +597,18 @@
     (let [response (-overview "unknown-unit-service"
                               fixture-start fixture-end {:bucket_ms 60000})
           body (:body response)
-          summary (:summary body)]
+          http (-activity body "http_server")
+          summary (:summary http)]
       (is (= 200 (h/status response)))
-      (is (= 20 (:requests summary)))
+      (is (= 20 (:count summary)))
       (is (= 0 (:error_count summary)))
       (is (= "s" (:latency_unit summary)))
       (is (nil? (:latency_p50 summary)))
       (is (nil? (:latency_p90 summary)))
       (is (nil? (:latency_p99 summary)))
-      (is (= ["furlongs"] (get-in body [:provenance :source_latency_units])))
-      (is (nil? (:latency_p50 (first (:series body)))))
-      (is (nil? (:latency_p50 (first (:operations body))))))))
-
-(defn- -export-delta-histogram!
-  [service metric-name unit boundaries data-points]
-  (h/export-metrics!
-    {:service-name service
-     :meter-name "test-meter"
-     :metrics [(h/build-histogram-metric
-                 {:name metric-name
-                  :description metric-name
-                  :unit unit
-                  :temporality :delta
-                  :boundaries boundaries
-                  :data-points
-                  (mapv (fn [dp]
-                          (update dp :time-ns
-                                  #(or % (* (+ fixture-start 1000) 1000000))))
-                        data-points)})]}))
+      (is (= ["furlongs"] (get-in http [:provenance :source_latency_units])))
+      (is (nil? (:latency_p50 (first (:series http)))))
+      (is (nil? (:latency_p50 (first (:operations http))))))))
 
 (deftest service-overview-rpc-metrics-test
   (testing "RPC server metrics use gRPC status semantics and aliases"
@@ -606,14 +654,19 @@
     (let [response (-overview "rpc-detail-service"
                               fixture-start fixture-end {:bucket_ms 60000})
           body (:body response)
-          summary (:summary body)
-          operations (:operations body)
+          rpc (-activity body "rpc_server")
+          summary (:summary rpc)
+          operations (:operations rpc)
           get-order (first (filter #(= "orders.OrderService/GetOrder" (:operation %))
                                    operations))
           list-orders (first (filter #(= "orders.OrderService/ListOrders" (:operation %))
                                      operations))]
       (is (= 200 (h/status response)))
-      (is (= 10 (:requests summary)))
+      (is (= 1 (count (:activities body))))
+      (is (= "rpc_server" (:kind rpc)))
+      (is (= "RPC/gRPC server" (:label rpc)))
+      (is (= "requests" (:unit rpc)))
+      (is (= 10 (:count summary)))
       (is (= 5 (:error_count summary)))
       (is (< (Math/abs (- (:error_rate summary) 0.5)) 1e-9))
       (is (nil? (:client_error_count summary)))
@@ -622,26 +675,26 @@
       (is (-approx? 0.02 (:latency_p50 summary)))
       (is (-approx? 0.03 (:latency_p90 summary)))
       (is (-approx? 0.03 (:latency_p99 summary)))
-      (is (= "metrics" (get-in body [:provenance :source])))
-      (is (= ["rpc"] (get-in body [:provenance :protocols])))
-      (is (= ["rpc.server.call.duration"] (get-in body [:provenance :metrics])))
-      (is (= ["ms"] (get-in body [:provenance :source_latency_units])))
-      (is (= "complete" (get-in body [:coverage :operation_attrs])))
-      (is (= "complete" (get-in body [:coverage :error_status])))
+      (is (= "metrics" (get-in rpc [:provenance :source])))
+      (is (= ["rpc"] (get-in rpc [:provenance :protocols])))
+      (is (= ["rpc.server.call.duration"] (get-in rpc [:provenance :metrics])))
+      (is (= ["ms"] (get-in rpc [:provenance :source_latency_units])))
+      (is (= "complete" (get-in rpc [:coverage :operation_attrs])))
+      (is (= "complete" (get-in rpc [:coverage :error_status])))
+      (is (false? (get-in rpc [:definitions :error :client_errors_classified])))
       (is (= 2 (count operations)))
-      (is (= "rpc" (:protocol get-order)))
       (is (= "orders.OrderService/GetOrder" (:operation get-order)))
       (is (nil? (:http_method get-order)))
       (is (= "orders.OrderService" (:rpc_service get-order)))
       (is (= "GetOrder" (:rpc_method get-order)))
-      (is (= 8 (:requests get-order)))
+      (is (= 8 (:count get-order)))
       (is (= 5 (:error_count get-order)))
-      (is (= 2 (:requests list-orders)))
+      (is (= 2 (:count list-orders)))
       (is (= 0 (:error_count list-orders)))
       (is (= 0.0 (:error_rate list-orders)))
-      (is (= 1 (count (:series body))))
-      (is (= 10 (:requests (first (:series body)))))
-      (is (= 5 (:error_count (first (:series body)))))))
+      (is (= 1 (count (:series rpc))))
+      (is (= 10 (:count (first (:series rpc)))))
+      (is (= 5 (:error_count (first (:series rpc)))))))
 
   (testing "RPC legacy metric alias and non-OK response status"
     (-export-delta-histogram!
@@ -659,13 +712,14 @@
                      "rpc.response.status_code" "UNAVAILABLE"}}])
     (let [body (:body (-overview "rpc-legacy-detail-service"
                                  fixture-start fixture-end {:bucket_ms 60000}))
-          summary (:summary body)]
-      (is (= 2 (:requests summary)))
+          rpc (-activity body "rpc_server")
+          summary (:summary rpc)]
+      (is (= 2 (:count summary)))
       (is (= 1 (:error_count summary)))
       (is (= 0.5 (:error_rate summary)))
-      (is (= ["rpc.server.duration"] (get-in body [:provenance :metrics])))
-      (is (= ["ms"] (get-in body [:provenance :source_latency_units])))
-      (is (= "legacy.Service/Call" (:operation (first (:operations body)))))))
+      (is (= ["rpc.server.duration"] (get-in rpc [:provenance :metrics])))
+      (is (= ["ms"] (get-in rpc [:provenance :source_latency_units])))
+      (is (= "legacy.Service/Call" (:operation (first (:operations rpc)))))))
 
   (testing "partial and missing RPC status coverage never fabricates zero errors"
     (-export-delta-histogram!
@@ -682,11 +736,12 @@
                      "rpc.method" "GetOrder"}}])
     (let [body (:body (-overview "rpc-partial-status-service"
                                  fixture-start fixture-end {:bucket_ms 60000}))
-          summary (:summary body)
-          operation (first (:operations body))]
-      (is (= "partial" (get-in body [:coverage :error_status])))
-      (is (some #{"missing_error_status"} (get-in body [:coverage :issues])))
-      (is (= 2 (:requests summary)))
+          rpc (-activity body "rpc_server")
+          summary (:summary rpc)
+          operation (first (:operations rpc))]
+      (is (= "partial" (get-in rpc [:coverage :error_status])))
+      (is (some #{"missing_error_status"} (get-in rpc [:coverage :issues])))
+      (is (= 2 (:count summary)))
       (is (nil? (:error_count summary)))
       (is (nil? (:error_rate summary)))
       (is (nil? (:client_error_count summary)))
@@ -702,13 +757,14 @@
         :attributes {"rpc.service" "orders.OrderService"
                      "rpc.method" "Ping"}}])
     (let [body (:body (-overview "rpc-missing-status-service"
-                                 fixture-start fixture-end {:bucket_ms 60000}))]
-      (is (= "missing" (get-in body [:coverage :error_status])))
-      (is (nil? (get-in body [:summary :error_count])))
-      (is (nil? (get-in body [:summary :error_rate]))))))
+                                 fixture-start fixture-end {:bucket_ms 60000}))
+          rpc (-activity body "rpc_server")]
+      (is (= "missing" (get-in rpc [:coverage :error_status])))
+      (is (nil? (get-in rpc [:summary :error_count])))
+      (is (nil? (get-in rpc [:summary :error_rate]))))))
 
 (deftest service-overview-span-fallback-test
-  (testing "server-span fallback uses only server spans and generalizes operations"
+  (testing "span fallback splits HTTP, RPC, and generic activities without summing"
     (h/export-traces!
       {:service-name "span-only-service"
        :tracer-name "test"
@@ -785,123 +841,161 @@
     (let [response (-overview "span-only-service"
                               fixture-start fixture-end {:bucket_ms 60000})
           body (:body response)
-          summary (:summary body)
-          operations (:operations body)
-          get-orders (first (filter #(= "GET /orders" (:operation %)) operations))
-          post-orders (first (filter #(= "POST /orders" (:operation %)) operations))
-          rpc-op (first (filter #(= "orders.OrderService/GetOrder" (:operation %))
-                                operations))
-          background (first (filter #(= "background-job" (:operation %)) operations))]
+          http (-activity body "http_server")
+          rpc (-activity body "rpc_server")
+          generic (-activity body "generic")]
       (is (= 200 (h/status response)))
       (is (= "ok" (get-in body [:coverage :status])))
-      (is (= "spans" (get-in body [:coverage :source])))
-      (is (= "complete" (get-in body [:coverage :operation_attrs])))
-      (is (= "complete" (get-in body [:coverage :error_status])))
-      (is (= "spans" (get-in body [:provenance :source])))
-      (is (= ["http" "rpc" "span"] (get-in body [:provenance :protocols])))
-      (is (= "sampled" (get-in body [:provenance :sampling])))
-      (is (true? (get-in body [:provenance :approximate])))
-      (is (= ["ms"] (get-in body [:provenance :source_latency_units])))
-      (is (= 6 (:requests summary)))
-      (is (< (Math/abs (- (:request_rate summary) 0.1)) 1e-9))
-      (is (= 3 (:error_count summary)))
-      (is (= 0.5 (:error_rate summary)))
-      (is (= 1 (:client_error_count summary)))
-      (is (< (Math/abs (- (:client_error_rate summary) (/ 1.0 6.0))) 1e-9))
-      (is (= "s" (:latency_unit summary)))
-      (is (-approx? 0.035 (:latency_p50 summary)))
-      (is (-approx? 0.055 (:latency_p90 summary)))
-      (is (-approx? 0.0595 (:latency_p99 summary)))
-      (is (= 1 (count (:series body))))
-      (is (= 6 (:requests (first (:series body)))))
-      (is (= 3 (:error_count (first (:series body)))))
-      (is (-approx? 0.035 (:latency_p50 (first (:series body)))))
-      (is (= 4 (count operations)))
-      (is (= "GET /orders" (:operation get-orders)))
-      (is (= "http" (:protocol get-orders)))
-      (is (= 2 (:requests get-orders)))
-      (is (= 1 (:error_count get-orders)))
-      (is (= 0.5 (:error_rate get-orders)))
-      (is (= 0 (:client_error_count get-orders)))
-      (is (= "POST /orders" (:operation post-orders)))
-      (is (= 1 (:requests post-orders)))
-      (is (= 0 (:error_count post-orders)))
-      (is (= 1 (:client_error_count post-orders)))
-      (is (= 1.0 (:client_error_rate post-orders)))
-      (is (= "orders.OrderService/GetOrder" (:operation rpc-op)))
-      (is (= "rpc" (:protocol rpc-op)))
-      (is (= "orders.OrderService" (:rpc_service rpc-op)))
-      (is (= "GetOrder" (:rpc_method rpc-op)))
-      (is (= 2 (:requests rpc-op)))
-      (is (= 1 (:error_count rpc-op)))
-      (is (= 0.5 (:error_rate rpc-op)))
-      (is (nil? (:client_error_count rpc-op)))
-      (is (= "background-job" (:operation background)))
-      (is (= "span" (:protocol background)))
-      (is (= "background-job" (:span_name background)))
-      (is (= 1 (:error_count background)))
-      (is (= 1.0 (:error_rate background)))))
-
-  (testing "traces without server spans do not fabricate request signals"
-    (h/export-traces!
-      {:service-name "client-only-traces-service"
-       :tracer-name "test"
-       :spans [{:trace-id "00000000000000000000000000000007"
-                :span-id "0000000000000013"
-                :name "GET downstream"
-                :kind :client
-                :start-time-ns (* (+ fixture-start 1000) 1000000)
-                :end-time-ns (* (+ fixture-start 2000) 1000000)
-                :status :ok}]})
-    (let [body (:body (-overview "client-only-traces-service"
-                                 fixture-start fixture-end {:bucket_ms 60000}))]
-      (is (= "missing_server_metric" (get-in body [:coverage :status])))
-      (is (nil? (get-in body [:coverage :source])))
       (is (true? (get-in body [:coverage :traces])))
-      (is (nil? (get-in body [:summary :requests])))
-      (is (empty? (:operations body)))))
+      (is (false? (get-in body [:coverage :logs])))
+      (is (some #{"missing_logs"} (get-in body [:coverage :issues])))
+      (is (= 3 (count (:activities body))))
+      (is (= "spans" (get-in http [:coverage :source])))
+      (is (= "complete" (get-in http [:coverage :operation_attrs])))
+      (is (= "complete" (get-in http [:coverage :error_status])))
+      (is (= "sampled" (get-in http [:provenance :sampling])))
+      (is (true? (get-in http [:provenance :approximate])))
+      (is (= ["http"] (get-in http [:provenance :protocols])))
+      (is (= ["ms"] (get-in http [:provenance :source_latency_units])))
+      (is (= "server_spans" (get-in http [:provenance :rate_source])))
+      (is (= "http.response.status_code/span.status_code"
+             (get-in http [:provenance :error_source])))
 
-  (testing "metrics win over server spans for the same service"
-    (-export-delta-histogram!
-      "dual-signal-detail-service"
-      "http.server.request.duration"
-      "s"
-      [0.01 0.02 0.03]
-      [{:bucket-counts [2 0 0 0] :count 2 :sum 0.01
-        :attributes {"http.request.method" "GET"
-                     "http.route" "/dual"
-                     "http.response.status_code" "200"}}])
-    (-export-delta-histogram!
-      "dual-signal-detail-service"
-      "http.client.request.duration"
-      "s"
-      [0.01 0.02 0.03]
-      [{:bucket-counts [100 0 0 0] :count 100 :sum 0.5
-        :attributes {"http.request.method" "GET"
-                     "http.route" "/dual"
-                     "http.response.status_code" "500"}}])
-    (h/export-traces!
-      {:service-name "dual-signal-detail-service"
-       :tracer-name "test"
-       :spans [{:trace-id "00000000000000000000000000000008"
-                :span-id "0000000000000014"
-                :name "GET /dual"
-                :kind :server
-                :start-time-ns (* (+ fixture-start 1000) 1000000)
-                :end-time-ns (* (+ fixture-start 1100) 1000000)
-                :attributes {"http.request.method" "GET"
-                             "http.route" "/dual"
-                             "http.response.status_code" 500}
-                :status :error}]})
-    (let [body (:body (-overview "dual-signal-detail-service"
-                                 fixture-start fixture-end {:bucket_ms 60000}))
-          summary (:summary body)]
-      (is (= 2 (:requests summary)))
-      (is (= 0 (:error_count summary)))
-      (is (= "metrics" (get-in body [:provenance :source])))
-      (is (= ["http.server.request.duration"]
-             (get-in body [:provenance :metrics])))
-      (is (= 1 (count (:operations body)))))))
+      (testing "HTTP span activity covers its own spans only"
+        (let [summary (:summary http)
+              operations (:operations http)
+              get-orders (first (filter #(= "GET /orders" (:operation %)) operations))
+              post-orders (first (filter #(= "POST /orders" (:operation %)) operations))]
+          (is (= 3 (:count summary)))
+          (is (< (Math/abs (- (:rate summary) 0.05)) 1e-9))
+          (is (= 1 (:error_count summary)))
+          (is (< (Math/abs (- (:error_rate summary) (/ 1.0 3.0))) 1e-9))
+          (is (= 1 (:client_error_count summary)))
+          (is (< (Math/abs (- (:client_error_rate summary) (/ 1.0 3.0))) 1e-9))
+          (is (= "s" (:latency_unit summary)))
+          (is (-approx? 0.02 (:latency_p50 summary)))
+          (is (-approx? 0.028 (:latency_p90 summary)))
+          (is (-approx? 0.0298 (:latency_p99 summary)))
+          (is (= 1 (count (:series http))))
+          (is (= 3 (:count (first (:series http)))))
+          (is (= 1 (:error_count (first (:series http)))))
+          (is (-approx? 0.02 (:latency_p50 (first (:series http)))))
+          (is (= 2 (count operations)))
+          (is (= 2 (:count get-orders)))
+          (is (= 1 (:error_count get-orders)))
+          (is (= 0.5 (:error_rate get-orders)))
+          (is (= 0 (:client_error_count get-orders)))
+          (is (= 1 (:count post-orders)))
+          (is (= 0 (:error_count post-orders)))
+          (is (= 1 (:client_error_count post-orders)))
+          (is (= 1.0 (:client_error_rate post-orders)))))
+
+      (testing "RPC span activity groups by rpc identity, not span name"
+        (let [summary (:summary rpc)
+              operations (:operations rpc)
+              rpc-op (first operations)]
+          (is (= ["rpc"] (get-in rpc [:provenance :protocols])))
+          (is (= "rpc.status/span.status_code"
+                 (get-in rpc [:provenance :error_source])))
+          (is (= 2 (:count summary)))
+          (is (< (Math/abs (- (:rate summary) (/ 2.0 60.0))) 1e-9))
+          (is (= 1 (:error_count summary)))
+          (is (= 0.5 (:error_rate summary)))
+          (is (nil? (:client_error_count summary)))
+          (is (nil? (:client_error_rate summary)))
+          (is (-approx? 0.045 (:latency_p50 summary)))
+          (is (= 1 (count operations)))
+          (is (= "orders.OrderService/GetOrder" (:operation rpc-op)))
+          (is (= "orders.OrderService" (:rpc_service rpc-op)))
+          (is (= "GetOrder" (:rpc_method rpc-op)))
+          (is (nil? (:span_name rpc-op)))
+          (is (= 2 (:count rpc-op)))
+          (is (= 1 (:error_count rpc-op)))
+          (is (= 0.5 (:error_rate rpc-op)))
+          (is (nil? (:client_error_count rpc-op)))))
+
+      (testing "generic server spans form their own activity"
+        (let [summary (:summary generic)
+              background (first (:operations generic))]
+          (is (= "Other server spans" (:label generic)))
+          (is (= "operations" (:unit generic)))
+          (is (= "span" (first (get-in generic [:provenance :protocols]))))
+          (is (= "span.status_code" (get-in generic [:provenance :error_source])))
+          (is (= 1 (:count summary)))
+          (is (< (Math/abs (- (:rate summary) (/ 1.0 60.0))) 1e-9))
+          (is (= 1 (:error_count summary)))
+          (is (= 1.0 (:error_rate summary)))
+          (is (nil? (:client_error_count summary)))
+          (is (-approx? 0.06 (:latency_p50 summary)))
+          (is (= 1 (count (:operations generic))))
+          (is (= "background-job" (:operation background)))
+          (is (= "background-job" (:span_name background)))
+          (is (= 1 (:error_count background)))
+          (is (= 1.0 (:error_rate background)))))
+
+      (is (nil? (:summary body)))
+      (is (nil? (:provenance body))))
+
+    (testing "client-only traces do not fabricate activity signals"
+      (h/export-traces!
+        {:service-name "client-only-traces-service"
+         :tracer-name "test"
+         :spans [{:trace-id "00000000000000000000000000000007"
+                  :span-id "0000000000000013"
+                  :name "GET downstream"
+                  :kind :client
+                  :start-time-ns (* (+ fixture-start 1000) 1000000)
+                  :end-time-ns (* (+ fixture-start 2000) 1000000)
+                  :status :ok}]})
+      (let [body (:body (-overview "client-only-traces-service"
+                                   fixture-start fixture-end {:bucket_ms 60000}))]
+        (is (= "missing_activity_source" (get-in body [:coverage :status])))
+        (is (empty? (:activities body)))
+        (is (true? (get-in body [:coverage :traces])))
+        (is (some #{"missing_activity_source"} (get-in body [:coverage :issues])))))
+
+    (testing "metrics win over spans within the same activity kind"
+      (-export-delta-histogram!
+        "dual-signal-detail-service"
+        "http.server.request.duration"
+        "s"
+        [0.01 0.02 0.03]
+        [{:bucket-counts [2 0 0 0] :count 2 :sum 0.01
+          :attributes {"http.request.method" "GET"
+                       "http.route" "/dual"
+                       "http.response.status_code" "200"}}])
+      (-export-delta-histogram!
+        "dual-signal-detail-service"
+        "http.client.request.duration"
+        "s"
+        [0.01 0.02 0.03]
+        [{:bucket-counts [100 0 0 0] :count 100 :sum 0.5
+          :attributes {"http.request.method" "GET"
+                       "http.route" "/dual"
+                       "http.response.status_code" "500"}}])
+      (h/export-traces!
+        {:service-name "dual-signal-detail-service"
+         :tracer-name "test"
+         :spans [{:trace-id "00000000000000000000000000000008"
+                  :span-id "0000000000000014"
+                  :name "GET /dual"
+                  :kind :server
+                  :start-time-ns (* (+ fixture-start 1000) 1000000)
+                  :end-time-ns (* (+ fixture-start 1100) 1000000)
+                  :attributes {"http.request.method" "GET"
+                               "http.route" "/dual"
+                               "http.response.status_code" 500}
+                  :status :error}]})
+      (let [body (:body (-overview "dual-signal-detail-service"
+                                   fixture-start fixture-end {:bucket_ms 60000}))
+            http (-activity body "http_server")]
+        (is (= 1 (count (:activities body))))
+        (is (= 2 (get-in http [:summary :count])))
+        (is (= 0 (get-in http [:summary :error_count])))
+        (is (= "metrics" (get-in http [:provenance :source])))
+        (is (= ["http.server.request.duration"]
+               (get-in http [:provenance :metrics])))
+        (is (= 1 (count (:operations http))))))))
 
 (deftest service-overview-span-status-fallback-test
   (testing "status-only HTTP and RPC spans classify errors independently of operation attrs"
@@ -943,32 +1037,44 @@
     (let [response (-overview "status-only-spans-service"
                               fixture-start fixture-end {:bucket_ms 60000})
           body (:body response)
-          summary (:summary body)
-          operations (:operations body)
-          by-name (into {} (map (juxt :operation identity)) operations)]
+          http (-activity body "http_server")
+          rpc (-activity body "rpc_server")
+          http-ops (into {} (map (juxt :operation identity)) (:operations http))
+          rpc-ops (into {} (map (juxt :operation identity)) (:operations rpc))]
       (is (= 200 (h/status response)))
+      (is (= 2 (count (:activities body))))
       (is (= "ok" (get-in body [:coverage :status])))
-      (is (= "spans" (get-in body [:coverage :source])))
-      (is (= "complete" (get-in body [:coverage :operation_attrs])))
-      (is (= "complete" (get-in body [:coverage :error_status])))
-      (is (= ["http" "rpc"] (get-in body [:provenance :protocols])))
-      (is (= 4 (:requests summary)))
-      (is (= 2 (:error_count summary)))
-      (is (= 0.5 (:error_rate summary)))
-      (is (= 1 (:client_error_count summary)))
-      (is (= 0.25 (:client_error_rate summary)))
-      (is (= 1 (:error_count (by-name "status-only-http-error"))))
-      (is (= 0 (:error_count (by-name "status-only-http-client"))))
-      (is (= 0.0 (:error_rate (by-name "status-only-http-client"))))
-      (is (= 1 (:client_error_count (by-name "status-only-http-client"))))
-      (is (= 1.0 (:client_error_rate (by-name "status-only-http-client"))))
-      (is (= 1 (:error_count (by-name "status-only-rpc-error"))))
-      (is (= 0 (:error_count (by-name "status-only-rpc-ok"))))
-      (is (= 0.0 (:error_rate (by-name "status-only-rpc-ok"))))
-      (is (= 2 (:error_count (first (:series body)))))
-      (is (= 1 (:client_error_count (first (:series body)))))))
+      (is (= "spans" (get-in http [:coverage :source])))
+      (is (= "complete" (get-in http [:coverage :operation_attrs])))
+      (is (= "complete" (get-in http [:coverage :error_status])))
+      (is (= 2 (get-in http [:summary :count])))
+      (is (= 1 (get-in http [:summary :error_count])))
+      (is (= 0.5 (get-in http [:summary :error_rate])))
+      (is (= 1 (get-in http [:summary :client_error_count])))
+      (is (= 0.5 (get-in http [:summary :client_error_rate])))
+      (is (= 2 (get-in rpc [:summary :count])))
+      (is (= 1 (get-in rpc [:summary :error_count])))
+      (is (= 0.5 (get-in rpc [:summary :error_rate])))
+      (is (nil? (get-in rpc [:summary :client_error_count])))
+      (is (nil? (get-in rpc [:summary :client_error_rate])))
+      (is (= 1 (:error_count (http-ops "status-only-http-error"))))
+      (is (= 0 (:client_error_count (http-ops "status-only-http-error"))))
+      (is (= 0 (:error_count (http-ops "status-only-http-client"))))
+      (is (= 0.0 (:error_rate (http-ops "status-only-http-client"))))
+      (is (= 1 (:client_error_count (http-ops "status-only-http-client"))))
+      (is (= 1.0 (:client_error_rate (http-ops "status-only-http-client"))))
+      (is (= 1 (:error_count (rpc-ops "status-only-rpc-error"))))
+      (is (= 0 (:error_count (rpc-ops "status-only-rpc-ok"))))
+      (is (= 0.0 (:error_rate (rpc-ops "status-only-rpc-ok"))))
+      (is (nil? (:client_error_count (rpc-ops "status-only-rpc-ok"))))
+      (is (= 1 (:error_count (first (:series http)))))
+      (is (= 1 (:client_error_count (first (:series http)))))
+      (is (= 1 (:error_count (first (:series rpc)))))
+      (is (nil? (:client_error_count (first (:series rpc)))))
+      (is (= ["http"] (get-in http [:provenance :protocols])))
+      (is (= ["rpc"] (get-in rpc [:provenance :protocols])))))
 
-  (testing "client-error applicability is determined per time bucket"
+  (testing "series stay scoped to each activity's own time buckets"
     (h/export-traces!
       {:service-name "mixed-span-buckets-service"
        :tracer-name "test"
@@ -994,22 +1100,551 @@
                 :status :ok}]})
     (let [body (:body (-overview "mixed-span-buckets-service"
                                  fixture-start fixture-end {:bucket_ms 20000}))
-          series (:series body)
-          [http-point rpc-point] series]
-      (is (= 2 (count series)))
+          http (-activity body "http_server")
+          rpc (-activity body "rpc_server")
+          http-point (first (:series http))
+          rpc-point (first (:series rpc))]
+      (is (= 2 (count (:activities body))))
+      (is (= 1 (count (:series http))))
       (is (= fixture-start (:timestamp http-point)))
-      (is (= 1 (:requests http-point)))
+      (is (= 1 (:count http-point)))
       (is (= 0 (:error_count http-point)))
       (is (= 0 (:client_error_count http-point)))
       (is (= 0.0 (:client_error_rate http-point)))
-      (is (< (Math/abs (- (:request_rate http-point) 0.05)) 1e-9))
+      (is (< (Math/abs (- (:rate http-point) 0.05)) 1e-9))
+      (is (= 1 (count (:series rpc))))
       (is (= (+ fixture-start 20000) (:timestamp rpc-point)))
-      (is (= 1 (:requests rpc-point)))
+      (is (= 1 (:count rpc-point)))
       (is (= 0 (:error_count rpc-point)))
       (is (nil? (:client_error_count rpc-point)))
       (is (nil? (:client_error_rate rpc-point)))
-      (is (< (Math/abs (- (:request_rate rpc-point) 0.05)) 1e-9))
-      (is (= ["http" "rpc"] (get-in body [:provenance :protocols]))))))
+      (is (< (Math/abs (- (:rate rpc-point) 0.05)) 1e-9))
+      (is (= ["http"] (get-in http [:provenance :protocols])))
+      (is (= ["rpc"] (get-in rpc [:provenance :protocols]))))))
+
+(deftest service-overview-messaging-metrics-test
+  (testing "Kafka consumer processing metrics use message units and error.type"
+    (-export-delta-histogram!
+      "kafka-consumer-service"
+      "messaging.process.duration"
+      "s"
+      [0.01 0.02 0.03]
+      [{:bucket-counts [1 2 0 0] :count 3 :sum 0.03
+        :attributes {"messaging.system.name" "kafka"
+                     "messaging.destination.name" "orders"
+                     "messaging.destination.subscription.name" "orders-sub"
+                     "messaging.consumer.group.name" "orders-cg"}}
+       {:bucket-counts [0 0 4 1] :count 5 :sum 0.13
+        :attributes {"messaging.system.name" "kafka"
+                     "messaging.destination.name" "orders"
+                     "messaging.destination.subscription.name" "orders-sub"
+                     "messaging.consumer.group.name" "orders-cg"
+                     "error.type" "processing_error"}}
+       {:bucket-counts [2 0 0 0] :count 2 :sum 0.01
+        :attributes {"messaging.system.name" "kafka"
+                     "messaging.destination.name" "payments"}}])
+    (let [response (-overview "kafka-consumer-service"
+                              fixture-start fixture-end {:bucket_ms 60000})
+          body (:body response)
+          messaging (-activity body "messaging_consumer")
+          summary (:summary messaging)
+          provenance (:provenance messaging)]
+      (is (= 200 (h/status response)))
+      (is (= 1 (count (:activities body))))
+      (is (= "Messaging consumer" (:label messaging)))
+      (is (= "messages" (:unit messaging)))
+      (is (= "Message rate" (:rate_label messaging)))
+      (is (= "Processing latency" (:latency_label messaging)))
+      (is (= "messages" (get-in messaging [:definitions :rate :unit])))
+      (is (= "metrics" (:source provenance)))
+      (is (= ["messaging"] (:protocols provenance)))
+      (is (= ["messaging.process.duration"] (:metrics provenance)))
+      (is (= "complete" (:sampling provenance)))
+      (is (false? (:approximate provenance)))
+      (is (= "s" (:latency_unit provenance)))
+      (is (= ["s"] (:source_latency_units provenance)))
+      (is (= "messaging.process.duration" (:rate_source provenance)))
+      (is (= "error.type" (:error_source provenance)))
+      (is (= "messaging.process.duration" (:latency_source provenance)))
+      (is (= "complete" (get-in messaging [:coverage :operation_attrs])))
+      (is (= "complete" (get-in messaging [:coverage :error_status])))
+      (is (= 10 (:count summary)))
+      (is (< (Math/abs (- (:rate summary) (/ 10.0 60.0))) 1e-9))
+      (is (= 5 (:error_count summary)))
+      (is (= 0.5 (:error_rate summary)))
+      (is (nil? (:client_error_count summary)))
+      (is (nil? (:client_error_rate summary)))
+      (is (-approx? 0.02 (:latency_p50 summary)))
+      (is (-approx? 0.03 (:latency_p90 summary)))
+      (is (-approx? 0.03 (:latency_p99 summary)))
+      (is (= 1 (count (:series messaging))))
+      (is (= 10 (:count (first (:series messaging)))))
+      (is (= 5 (:error_count (first (:series messaging)))))
+      (is (= 2 (count (:operations messaging))))
+      (let [orders (-find-by-operation messaging "kafka/orders/orders-sub/orders-cg")
+            payments (-find-by-operation messaging "kafka/payments")]
+        (is (some? orders))
+        (is (= "kafka" (:messaging_system orders)))
+        (is (= "orders" (:messaging_destination orders)))
+        (is (= "orders-sub" (:messaging_subscription orders)))
+        (is (= "orders-cg" (:messaging_consumer_group orders)))
+        (is (= "process" (:messaging_operation_type orders)))
+        (is (nil? (:span_name orders)))
+        (is (nil? (:http_method orders)))
+        (is (nil? (:rpc_service orders)))
+        (is (= 8 (:count orders)))
+        (is (= 5 (:error_count orders)))
+        (is (< (Math/abs (- (:error_rate orders) (/ 5.0 8.0))) 1e-9))
+        (is (-approx? 0.0225 (:latency_p50 orders)))
+        (is (some? payments))
+        (is (= "payments" (:messaging_destination payments)))
+        (is (nil? (:messaging_subscription payments)))
+        (is (nil? (:messaging_consumer_group payments)))
+        (is (= 2 (:count payments)))
+        (is (= 0 (:error_count payments)))
+        (is (= 0.0 (:error_rate payments)))
+        (is (-approx? 0.005 (:latency_p50 payments))))
+      (is (true? (get-in body [:coverage :has_metrics])))
+      (is (false? (get-in body [:coverage :traces])))))
+
+  (testing "SQS client operation process rows exclude send/receive/settle"
+    (-export-delta-histogram!
+      "sqs-consumer-service"
+      "messaging.client.operation.duration"
+      "s"
+      [0.01 0.02 0.03]
+      [{:bucket-counts [1 3 0 0] :count 4 :sum 0.04
+        :attributes {"messaging.system.name" "aws_sqs"
+                     "messaging.destination.name" "orders-queue"
+                     "messaging.operation.type" "process"}}
+       {:bucket-counts [0 1 0 0] :count 1 :sum 0.015
+        :attributes {"messaging.system.name" "aws_sqs"
+                     "messaging.destination.name" "orders-queue"
+                     "messaging.operation.type" "process"
+                     "error.type" "TimeoutError"}}
+       {:bucket-counts [100 0 0 0] :count 100 :sum 0.1
+        :attributes {"messaging.system.name" "aws_sqs"
+                     "messaging.destination.name" "orders-queue"
+                     "messaging.operation.type" "send"}}
+       {:bucket-counts [7 0 0 0] :count 7 :sum 0.07
+        :attributes {"messaging.system.name" "aws_sqs"
+                     "messaging.destination.name" "orders-queue"
+                     "messaging.operation.type" "receive"}}
+       {:bucket-counts [100 0 0 0] :count 100 :sum 0.1
+        :attributes {"messaging.system.name" "aws_sqs"
+                     "messaging.destination.name" "orders-queue"
+                     "messaging.operation.type" "settle"}}])
+    (let [body (:body (-overview "sqs-consumer-service"
+                                 fixture-start fixture-end {:bucket_ms 60000}))
+          messaging (-activity body "messaging_consumer")
+          summary (:summary messaging)]
+      (is (= 1 (count (:activities body))))
+      (is (= 5 (:count summary)))
+      (is (< (Math/abs (- (:rate summary) (/ 5.0 60.0))) 1e-9))
+      (is (= 1 (:error_count summary)))
+      (is (= 0.2 (:error_rate summary)))
+      (is (nil? (:client_error_count summary)))
+      (is (-approx? 0.01375 (:latency_p50 summary)))
+      (is (-approx? 0.01875 (:latency_p90 summary)))
+      (is (-approx? 0.019875 (:latency_p99 summary)))
+      (is (= ["messaging.client.operation.duration"]
+             (get-in messaging [:provenance :metrics])))
+      (is (= "error.type" (get-in messaging [:provenance :error_source])))
+      (is (= 1 (count (:operations messaging))))
+      (let [operation (first (:operations messaging))]
+        (is (= "aws_sqs/orders-queue" (:operation operation)))
+        (is (= "aws_sqs" (:messaging_system operation)))
+        (is (= "orders-queue" (:messaging_destination operation)))
+        (is (= "process" (:messaging_operation_type operation)))
+        (is (= 5 (:count operation)))
+        (is (= 1 (:error_count operation)))
+        (is (= 0.2 (:error_rate operation))))))
+
+  (testing "receive variant is used only when no process rows exist"
+    (-export-delta-histogram!
+      "receive-only-service"
+      "messaging.client.operation.duration"
+      "s"
+      [0.01 0.02 0.03]
+      [{:bucket-counts [3 0 0 0] :count 3 :sum 0.015
+        :attributes {"messaging.system.name" "aws_sqs"
+                     "messaging.destination.name" "jobs"
+                     "messaging.operation.type" "receive"}}
+       {:bucket-counts [50 0 0 0] :count 50 :sum 0.25
+        :attributes {"messaging.system.name" "aws_sqs"
+                     "messaging.destination.name" "jobs"
+                     "messaging.operation.type" "send"}}])
+    (let [body (:body (-overview "receive-only-service"
+                                 fixture-start fixture-end {:bucket_ms 60000}))
+          messaging (-activity body "messaging_consumer")
+          summary (:summary messaging)]
+      (is (= 3 (:count summary)))
+      (is (< (Math/abs (- (:rate summary) (/ 3.0 60.0))) 1e-9))
+      (is (= 0 (:error_count summary)))
+      (is (= 0.0 (:error_rate summary)))
+      (is (-approx? 0.005 (:latency_p50 summary)))
+      (is (= 1 (count (:operations messaging))))
+      (let [operation (first (:operations messaging))]
+        (is (= "aws_sqs/jobs" (:operation operation)))
+        (is (= "receive" (:messaging_operation_type operation)))
+        (is (= 3 (:count operation)))
+        (is (= 0 (:error_count operation)))))))
+
+(deftest service-overview-messaging-error-coverage-test
+  (testing "messaging metrics without error.type metadata report unknown errors"
+    (-export-delta-histogram!
+      "unknown-error-service"
+      "messaging.process.duration"
+      "s"
+      [0.01 0.02 0.03]
+      [{:bucket-counts [1 2 0 0] :count 3 :sum 0.03
+        :attributes {"messaging.system.name" "kafka"
+                     "messaging.destination.name" "orders"}}
+       {:bucket-counts [0 1 0 0] :count 1 :sum 0.015
+        :attributes {"messaging.system.name" "kafka"}}])
+    (let [response (-overview "unknown-error-service"
+                              fixture-start fixture-end {:bucket_ms 60000})
+          body (:body response)
+          messaging (-activity body "messaging_consumer")
+          summary (:summary messaging)
+          issues (set (get-in messaging [:coverage :issues]))]
+      (is (= 200 (h/status response)))
+      (is (= 1 (count (:activities body))))
+      (is (= "partial" (get-in messaging [:coverage :operation_attrs])))
+      (is (= "missing" (get-in messaging [:coverage :error_status])))
+      (is (contains? issues "missing_operation_attrs"))
+      (is (contains? issues "missing_error_status"))
+      (is (= 4 (:count summary)))
+      (is (nil? (:error_count summary)))
+      (is (nil? (:error_rate summary)))
+      (is (nil? (:client_error_count summary)))
+      (is (nil? (:client_error_rate summary)))
+      (is (-approx? (/ 4.0 300.0) (:latency_p50 summary)))
+      (is (= 2 (count (:operations messaging))))
+      (let [orders (-find-by-operation messaging "kafka/orders")
+            unknown (-find-by-operation messaging "kafka")]
+        (is (some? orders))
+        (is (= 3 (:count orders)))
+        (is (nil? (:error_count orders)))
+        (is (nil? (:error_rate orders)))
+        (is (some? unknown))
+        (is (= 1 (:count unknown)))
+        (is (nil? (:messaging_destination unknown)))))))
+
+(deftest service-overview-consumer-span-fallback-test
+  (testing "consumer spans use error.type/span status and exclude producers"
+    (h/export-traces!
+      {:service-name "consumer-span-service"
+       :tracer-name "test"
+       :spans [{:trace-id "00000000000000000000000000000010"
+                :span-id "0000000000000021"
+                :name "process orders"
+                :kind :consumer
+                :start-time-ns (* (+ fixture-start 1000) 1000000)
+                :end-time-ns (* (+ fixture-start 1100) 1000000)
+                :attributes {"messaging.system.name" "kafka"
+                             "messaging.destination.name" "orders"
+                             "messaging.destination.subscription.name" "orders-sub"
+                             "messaging.consumer.group.name" "orders-cg"
+                             "error.type" "handler_error"}
+                :status :unset}
+               {:trace-id "00000000000000000000000000000010"
+                :span-id "0000000000000022"
+                :name "process orders"
+                :kind :consumer
+                :start-time-ns (* (+ fixture-start 2000) 1000000)
+                :end-time-ns (* (+ fixture-start 2200) 1000000)
+                :attributes {"messaging.system.name" "kafka"
+                             "messaging.destination.name" "orders"
+                             "messaging.destination.subscription.name" "orders-sub"
+                             "messaging.consumer.group.name" "orders-cg"}
+                :status :ok}
+               {:trace-id "00000000000000000000000000000010"
+                :span-id "0000000000000023"
+                :name "process payments"
+                :kind :consumer
+                :start-time-ns (* (+ fixture-start 3000) 1000000)
+                :end-time-ns (* (+ fixture-start 3300) 1000000)
+                :attributes {"messaging.system.name" "kafka"
+                             "messaging.destination.name" "payments"}
+                :status :error}
+               {:trace-id "00000000000000000000000000000010"
+                :span-id "0000000000000024"
+                :name "send orders"
+                :kind :producer
+                :start-time-ns (* (+ fixture-start 4000) 1000000)
+                :end-time-ns (* (+ fixture-start 4050) 1000000)
+                :attributes {"messaging.system.name" "kafka"
+                             "messaging.destination.name" "orders"
+                             "messaging.operation.type" "send"
+                             "error.type" "send_failed"}
+                :status :error}
+               {:trace-id "00000000000000000000000000000010"
+                :span-id "0000000000000025"
+                :name "send orders client"
+                :kind :client
+                :start-time-ns (* (+ fixture-start 5000) 1000000)
+                :end-time-ns (* (+ fixture-start 5050) 1000000)
+                :attributes {"messaging.system.name" "kafka"
+                             "messaging.destination.name" "orders"
+                             "messaging.operation.type" "send"}
+                :status :error}
+               {:trace-id "00000000000000000000000000000010"
+                :span-id "0000000000000026"
+                :name "GET /health"
+                :kind :server
+                :start-time-ns (* (+ fixture-start 6000) 1000000)
+                :end-time-ns (* (+ fixture-start 6020) 1000000)
+                :attributes {"http.request.method" "GET"
+                             "http.route" "/health"
+                             "http.response.status_code" 200}
+                :status :ok}
+               {:trace-id "00000000000000000000000000000010"
+                :span-id "0000000000000027"
+                :name "background-job"
+                :kind :server
+                :start-time-ns (* (+ fixture-start 7000) 1000000)
+                :end-time-ns (* (+ fixture-start 7010) 1000000)
+                :status :error}]})
+    (let [response (-overview "consumer-span-service"
+                              fixture-start fixture-end {:bucket_ms 60000})
+          body (:body response)
+          messaging (-activity body "messaging_consumer")
+          http (-activity body "http_server")
+          generic (-activity body "generic")]
+      (is (= 200 (h/status response)))
+      (is (= 3 (count (:activities body))))
+      (is (= "ok" (get-in body [:coverage :status])))
+      (is (true? (get-in body [:coverage :traces])))
+      (is (false? (get-in body [:coverage :has_metrics])))
+      (is (= "Messaging consumer" (:label messaging)))
+      (is (= "messages" (:unit messaging)))
+      (is (= "spans" (get-in messaging [:provenance :source])))
+      (is (= ["messaging"] (get-in messaging [:provenance :protocols])))
+      (is (= [] (get-in messaging [:provenance :metrics])))
+      (is (= "sampled" (get-in messaging [:provenance :sampling])))
+      (is (true? (get-in messaging [:provenance :approximate])))
+      (is (= ["ms"] (get-in messaging [:provenance :source_latency_units])))
+      (is (= "consumer_spans" (get-in messaging [:provenance :rate_source])))
+      (is (= "error.type/span.status_code"
+             (get-in messaging [:provenance :error_source])))
+      (is (= "spans" (get-in messaging [:coverage :source])))
+      (is (= "complete" (get-in messaging [:coverage :operation_attrs])))
+      (is (= "complete" (get-in messaging [:coverage :error_status])))
+      (is (= 3 (get-in messaging [:summary :count])))
+      (is (< (Math/abs (- (get-in messaging [:summary :rate]) 0.05)) 1e-9))
+      (is (= 2 (get-in messaging [:summary :error_count])))
+      (is (< (Math/abs (- (get-in messaging [:summary :error_rate]) (/ 2.0 3.0))) 1e-9))
+      (is (nil? (get-in messaging [:summary :client_error_count])))
+      (is (-approx? 0.2 (get-in messaging [:summary :latency_p50])))
+      (is (-approx? 0.28 (get-in messaging [:summary :latency_p90])))
+      (is (-approx? 0.298 (get-in messaging [:summary :latency_p99])))
+      (is (= 2 (count (:operations messaging))))
+      (let [orders (-find-by-operation messaging "kafka/orders/orders-sub/orders-cg")
+            payments (-find-by-operation messaging "kafka/payments")]
+        (is (some? orders))
+        (is (= "kafka" (:messaging_system orders)))
+        (is (= "orders" (:messaging_destination orders)))
+        (is (= "orders-sub" (:messaging_subscription orders)))
+        (is (= "orders-cg" (:messaging_consumer_group orders)))
+        (is (= "process" (:messaging_operation_type orders)))
+        (is (nil? (:span_name orders)))
+        (is (= 2 (:count orders)))
+        (is (= 1 (:error_count orders)))
+        (is (= 0.5 (:error_rate orders)))
+        (is (-approx? 0.15 (:latency_p50 orders)))
+        (is (some? payments))
+        (is (= "payments" (:messaging_destination payments)))
+        (is (= 1 (:count payments)))
+        (is (= 1 (:error_count payments)))
+        (is (= 1.0 (:error_rate payments)))
+        (is (-approx? 0.3 (:latency_p50 payments))))
+      (is (= 1 (get-in http [:summary :count])))
+      (is (= 1 (get-in generic [:summary :count])))))
+
+  (testing "receive consumer spans are used when no process spans exist"
+    (h/export-traces!
+      {:service-name "consumer-receive-span-service"
+       :tracer-name "test"
+       :spans [{:trace-id "00000000000000000000000000000011"
+                :span-id "0000000000000028"
+                :name "receive jobs"
+                :kind :client
+                :start-time-ns (* (+ fixture-start 1000) 1000000)
+                :end-time-ns (* (+ fixture-start 1050) 1000000)
+                :attributes {"messaging.system.name" "aws_sqs"
+                             "messaging.destination.name" "jobs"
+                             "messaging.operation.type" "receive"}
+                :status :ok}]})
+    (let [body (:body (-overview "consumer-receive-span-service"
+                                 fixture-start fixture-end {:bucket_ms 60000}))
+          messaging (-activity body "messaging_consumer")]
+      (is (= 1 (count (:activities body))))
+      (is (= 1 (get-in messaging [:summary :count])))
+      (is (= 0 (get-in messaging [:summary :error_count])))
+      (is (= "spans" (get-in messaging [:provenance :source])))
+      (is (= 1 (count (:operations messaging))))
+      (let [operation (first (:operations messaging))]
+        (is (= "aws_sqs/jobs" (:operation operation)))
+        (is (= "receive" (:messaging_operation_type operation)))
+        (is (= 1 (:count operation))))))
+
+  (testing "producer-only spans do not fabricate messaging activity"
+    (h/export-traces!
+      {:service-name "producer-only-span-service"
+       :tracer-name "test"
+       :spans [{:trace-id "00000000000000000000000000000012"
+                :span-id "0000000000000029"
+                :name "send orders"
+                :kind :producer
+                :start-time-ns (* (+ fixture-start 1000) 1000000)
+                :end-time-ns (* (+ fixture-start 1050) 1000000)
+                :attributes {"messaging.system.name" "kafka"
+                             "messaging.destination.name" "orders"
+                             "messaging.operation.type" "send"}
+                :status :error}]})
+    (let [body (:body (-overview "producer-only-span-service"
+                                 fixture-start fixture-end {:bucket_ms 60000}))]
+      (is (= "missing_activity_source" (get-in body [:coverage :status])))
+      (is (empty? (:activities body)))
+      (is (true? (get-in body [:coverage :traces]))))))
+
+(deftest service-overview-multi-activity-test
+  (testing "heterogeneous metric activities stay separate and are never summed"
+    (-export-delta-histogram!
+      "mixed-metrics-service"
+      "http.server.request.duration"
+      "s"
+      [0.01 0.02 0.03]
+      [{:bucket-counts [4 0 0 0] :count 4 :sum 0.02
+        :attributes {"http.request.method" "GET"
+                     "http.route" "/orders"
+                     "http.response.status_code" "200"}}
+       {:bucket-counts [0 1 0 0] :count 1 :sum 0.015
+        :attributes {"http.request.method" "GET"
+                     "http.route" "/orders"
+                     "http.response.status_code" "500"}}])
+    (-export-delta-histogram!
+      "mixed-metrics-service"
+      "messaging.process.duration"
+      "s"
+      [0.01 0.02 0.03]
+      [{:bucket-counts [0 6 0 0] :count 6 :sum 0.09
+        :attributes {"messaging.system.name" "kafka"
+                     "messaging.destination.name" "events"}}
+       {:bucket-counts [0 0 2 0] :count 2 :sum 0.05
+        :attributes {"messaging.system.name" "kafka"
+                     "messaging.destination.name" "events"
+                     "error.type" "poison"}}])
+    (let [response (-overview "mixed-metrics-service"
+                              fixture-start fixture-end {:bucket_ms 60000})
+          body (:body response)
+          http (-activity body "http_server")
+          messaging (-activity body "messaging_consumer")]
+      (is (= 200 (h/status response)))
+      (is (= 2 (count (:activities body))))
+      (is (= ["http_server" "messaging_consumer"]
+             (mapv :kind (:activities body))))
+      (is (= 5 (get-in http [:summary :count])))
+      (is (= 1 (get-in http [:summary :error_count])))
+      (is (= 0.2 (get-in http [:summary :error_rate])))
+      (is (= 0 (get-in http [:summary :client_error_count])))
+      (is (-approx? 0.00625 (get-in http [:summary :latency_p50])))
+      (is (-approx? 0.015 (get-in http [:summary :latency_p90])))
+      (is (-approx? 0.0195 (get-in http [:summary :latency_p99])))
+      (is (= "requests" (:unit http)))
+      (is (= "Request rate" (:rate_label http)))
+      (is (= "metrics" (get-in http [:provenance :source])))
+      (is (= ["http.server.request.duration"]
+             (get-in http [:provenance :metrics])))
+      (is (= 1 (count (:operations http))))
+      (is (= 5 (:count (first (:operations http)))))
+
+      (is (= 8 (get-in messaging [:summary :count])))
+      (is (= 2 (get-in messaging [:summary :error_count])))
+      (is (= 0.25 (get-in messaging [:summary :error_rate])))
+      (is (nil? (get-in messaging [:summary :client_error_count])))
+      (is (-approx? (/ 1.0 60.0) (get-in messaging [:summary :latency_p50])))
+      (is (-approx? 0.026 (get-in messaging [:summary :latency_p90])))
+      (is (-approx? 0.0296 (get-in messaging [:summary :latency_p99])))
+      (is (= "messages" (:unit messaging)))
+      (is (= "Message rate" (:rate_label messaging)))
+      (is (= "metrics" (get-in messaging [:provenance :source])))
+      (is (= ["messaging"] (get-in messaging [:provenance :protocols])))
+      (is (= ["messaging.process.duration"]
+             (get-in messaging [:provenance :metrics])))
+      (is (= 1 (count (:operations messaging))))
+      (is (= 8 (:count (first (:operations messaging)))))
+
+      (is (not-any? #(= 13 (get-in % [:summary :count]))
+                    (:activities body)))
+      (is (not-any? #(= 3 (get-in % [:summary :error_count]))
+                    (:activities body)))
+      (is (true? (get-in body [:coverage :has_metrics])))
+      (is (some #{"missing_traces"} (get-in body [:coverage :issues])))))
+
+  (testing "metric and span fallback sources coexist for different activity kinds"
+    (-export-delta-histogram!
+      "hybrid-activity-service"
+      "http.server.request.duration"
+      "s"
+      [0.01 0.02 0.03]
+      [{:bucket-counts [2 0 0 0] :count 2 :sum 0.01
+        :attributes {"http.request.method" "GET"
+                     "http.route" "/hybrid"
+                     "http.response.status_code" "200"}}])
+    (h/export-traces!
+      {:service-name "hybrid-activity-service"
+       :tracer-name "test"
+       :spans [{:trace-id "00000000000000000000000000000013"
+                :span-id "0000000000000030"
+                :name "process events"
+                :kind :consumer
+                :start-time-ns (* (+ fixture-start 1000) 1000000)
+                :end-time-ns (* (+ fixture-start 1050) 1000000)
+                :attributes {"messaging.system.name" "kafka"
+                             "messaging.destination.name" "events"}
+                :status :ok}
+               {:trace-id "00000000000000000000000000000013"
+                :span-id "0000000000000031"
+                :name "process events"
+                :kind :consumer
+                :start-time-ns (* (+ fixture-start 2000) 1000000)
+                :end-time-ns (* (+ fixture-start 2100) 1000000)
+                :attributes {"messaging.system.name" "kafka"
+                             "messaging.destination.name" "events"}
+                :status :error}
+               {:trace-id "00000000000000000000000000000013"
+                :span-id "0000000000000032"
+                :name "process events"
+                :kind :consumer
+                :start-time-ns (* (+ fixture-start 3000) 1000000)
+                :end-time-ns (* (+ fixture-start 3150) 1000000)
+                :attributes {"messaging.system.name" "kafka"
+                             "messaging.destination.name" "events"}
+                :status :ok}]})
+    (let [body (:body (-overview "hybrid-activity-service"
+                                 fixture-start fixture-end {:bucket_ms 60000}))
+          http (-activity body "http_server")
+          messaging (-activity body "messaging_consumer")]
+      (is (= 2 (count (:activities body))))
+      (is (= 2 (get-in http [:summary :count])))
+      (is (= "metrics" (get-in http [:provenance :source])))
+      (is (= "spans" (get-in messaging [:provenance :source])))
+      (is (= "consumer_spans" (get-in messaging [:provenance :rate_source])))
+      (is (= 3 (get-in messaging [:summary :count])))
+      (is (= 1 (get-in messaging [:summary :error_count])))
+      (is (< (Math/abs (- (get-in messaging [:summary :error_rate]) (/ 1.0 3.0))) 1e-9))
+      (is (-approx? 0.1 (get-in messaging [:summary :latency_p50])))
+      (is (= 1 (count (:operations messaging))))
+      (let [operation (first (:operations messaging))]
+        (is (= "kafka/events" (:operation operation)))
+        (is (= 3 (:count operation)))
+        (is (= 1 (:error_count operation))))
+      (is (true? (get-in body [:coverage :has_metrics])))
+      (is (true? (get-in body [:coverage :traces])))
+      (is (not-any? #(= 5 (get-in % [:summary :count]))
+                    (:activities body))))))
 
 ;; ---------------------------------------------------------
 ;; Rich Comment
@@ -1017,7 +1652,7 @@
 
   (require '[kaocha.repl :as k])
   (k/run #'service-overview-obi-fixture-test)
-  (k/run #'service-overview-custom-metrics-test)
+  (k/run #'service-overview-messaging-metrics-test)
 
   #_()) ; End of rich comment block
 ;; ---------------------------------------------------------

@@ -20,87 +20,118 @@ All endpoints require `Authorization: Bearer <token>`.
 
 `GET /api/services/:service/overview?start=<epoch_ms>&end=<epoch_ms>&bucket_ms=<optional>`
 
-Returns RED (Rate, Errors, Duration) signals derived from
-protocol server metrics, falling back to server spans when no supported server
-metric exists for the service in the window:
+Returns RED (Rate, Errors, Duration) signals grouped into **activities**
+(work units) rather than assuming every workload is an HTTP request. Activity
+kinds are ordered `http_server`, `rpc_server`, `messaging_consumer`,
+`generic`. A service may have several activities (for example HTTP server
+metrics plus Kafka consumer spans); **heterogeneous activity kinds are never
+summed into one rate or error ratio**.
 
-- `summary`, `series`, and `operations` carry `requests`, `request_rate`
-  (requests/second), `error_count`, `error_rate`, `client_error_count`,
-  `client_error_rate`, and `latency_p50` / `latency_p90` / `latency_p99`
-  in seconds (`latency_unit: "s"`; source units such as `ms` are converted).
-- **Sources / priority:** protocol server metrics first —
-  `http.server.request.duration` (HTTP), `rpc.server.call.duration` and its
-  alias `rpc.server.duration` (RPC/gRPC); at most one metric per protocol is
-  selected so aliases cannot double count. If no supported server metric
-  histogram exists for the service/window, server spans (`span.kind = server`)
-  are used. Client/internal spans and client metrics are excluded, and
-  metrics and spans are never summed together.
-- **Request rate** is one count per inbound server request or operation.
-  Span-fallback counts are sampled observations; `provenance.sampling` is
-  `sampled`, `provenance.approximate` is `true`, and counts are not
-  extrapolated.
-- **Error rate** counts failed server requests:
-  - HTTP: 5xx responses are server errors; 4xx responses are reported
-    separately as `client_error_count` / `client_error_rate` and excluded
-    from Error rate.
-  - RPC/gRPC: any non-OK status (`rpc.response.status_code` or
-    `rpc.grpc.status_code`; `0` / `OK` is success) is a failed request.
-  - Server-span fallback: uses HTTP response status, then RPC status, when
-    present regardless of operation attributes; otherwise
-    `span.status_code = ERROR` counts as a failed request.
-  - Application errors from logs/exceptions are a separate signal and are
-    never mixed into Error rate. When `error_status` coverage is `partial` or
-    `missing`, or there are no requests, error fields are `null` (never a
-    fabricated zero).
-- **Latency** is server-side request latency from the same source hierarchy
-  as Request rate; client latency is excluded. Metric quantiles use explicit
-  histogram buckets (protocol histograms with different boundaries are merged
-  onto the union of boundaries); span fallback uses sampled span durations in
-  seconds.
-- `definitions` repeats the request/error/latency rules and exclusions so
-  the UI and agents can explain how each signal is calculated.
-- `provenance` records where data came from: `source` (`metrics` or `spans`),
-  `protocols`,
-  `metrics`, `sampling` (`complete` or `sampled`), `approximate`,
-  `latency_unit`, `source_latency_units`, and per-signal
-  `request_source` / `error_source` / `latency_source`.
-- `coverage.status`: `ok`, `no_data`, `missing_server_metric`, or `stale`.
-- `coverage.source`: `metrics`, `spans`, or `null` when no request source
-  exists.
-- `coverage.traces` / `coverage.logs`: presence of spans/logs in the window.
-- `coverage.has_metrics`: any metric rows in the window (mixed-signal labels).
-- `coverage.operation_attrs` / `coverage.error_status`: `complete`, `partial`,
-  or `missing` (or `null` when there is no request source).
-- `coverage.last_activity_at` and `coverage.issues`.
+Each activity under `activities` contains:
 
-`operations` generalize endpoint grouping with `protocol`, `operation`, and
-protocol identity fields:
-- HTTP: `http_method` + `http_route`, `operation` = `METHOD route` (metrics
-  use `http.request.method` + `http.route`; spans use HTTP semantic attrs).
-- RPC: `rpc_service` + `rpc_method`, `operation` = `service/method`.
-- Other server spans: `span_name` = span name fallback.
-Operations are grouped only by the applicable identity fields for their
-protocol, so span names do not split HTTP/RPC operations.
+- Metadata: `kind`, `label`, `unit`, `rate_label`, `latency_label`.
+  - `http_server`: unit `requests`, labels `Request rate` / `Request latency`.
+  - `rpc_server`: unit `requests`, labels `Request rate` / `Request latency`.
+  - `messaging_consumer`: unit `messages`, labels `Message rate` /
+    `Processing latency`.
+  - `generic`: unit `operations`, labels `Operation rate` / `Operation latency`.
+- `definitions`: `rate`, `error`, `latency` rules/exclusions for this activity.
+- `provenance`: `source` (`metrics` or `spans`), `protocols`, `metrics`,
+  `sampling` (`complete` or `sampled`), `approximate`, `latency_unit` (`s`),
+  `source_latency_units`, and per-signal `rate_source` / `error_source` /
+  `latency_source`.
+- `coverage`: `status` (`ok`), `source` (`metrics` or `spans`),
+  `operation_attrs` and `error_status` (`complete`, `partial`, or `missing`),
+  and `issues` (`missing_operation_attrs`, `missing_error_status`).
+- `summary`, `series` (per bucket), and `operations` with neutral
+  `count`, `rate` (per second), `error_count`, `error_rate`, and
+  `latency_p50` / `latency_p90` / `latency_p99` in seconds
+  (`latency_unit: "s"`; source units such as `ms` are converted).
+  `client_error_count` and `client_error_rate` are only populated for
+  activities that classify client errors (HTTP); they are `null` for RPC,
+  messaging, and generic activities. Values that cannot be derived are
+  `null` (never fabricated zero); error fields are `null` when error-status
+  coverage is partial/missing or there are no observations.
 
-Values that cannot be derived are `null` (never fabricated zero). Responses
-include `latest_trace` when spans exist; unknown services return 404
-`service_not_found`.
+**Per-activity source selection** (first source with rows in the window):
+
+- `http_server`: `http.server.request.duration`, else HTTP server spans
+  (`span.kind = server` with HTTP method/route/status attributes).
+- `rpc_server`: `rpc.server.call.duration` (or alias `rpc.server.duration`),
+  else RPC server spans (RPC attributes/status, not HTTP/messaging).
+- `messaging_consumer`: `messaging.process.duration`, else
+  `messaging.client.operation.duration` rows with
+  `messaging.operation.type = process`, else the same metric with
+  `messaging.operation.type = receive`, else consumer spans
+  (`span.kind = consumer`, or messaging operation type `process` / `receive`).
+  Producer/send/publish/create/settle operations are excluded; sent messages
+  are never mixed into consumer rate.
+- `generic`: server spans without HTTP, RPC, or messaging attributes
+  (`span.kind = server`, operation = span name).
+
+Metrics for one activity kind are never combined with spans of the same kind
+when the metric source exists. Span-fallback counts are sampled observations;
+`provenance.sampling` is `sampled`, `provenance.approximate` is `true`, and
+counts are not extrapolated.
+
+**Messaging operation dimensions and errors:**
+
+- Attributes (new semconv, with legacy fallbacks): `messaging.system.name`
+  (`messaging.system`), `messaging.destination.name`
+  (`messaging.destination.template`, `messaging.destination`),
+  `messaging.destination.subscription.name`,
+  `messaging.consumer.group.name` (`messaging.kafka.consumer.group`).
+- Messaging metric errors count observations with non-empty `error.type`;
+  `error.type` is only set on failures. Error coverage is `missing` (error
+  fields `null`) unless the metric metadata records the `attr.error.type`
+  attribute. Consumer span errors use `error.type` or `span.status_code =
+  ERROR`.
+- HTTP metrics/spans classify 5xx as errors and report 4xx separately as
+  `client_error_count` / `client_error_rate` (excluded from Error rate). RPC
+  metrics/spans treat any non-OK RPC/gRPC status as an error; 4xx client-error
+  classification does not apply. When `error_status` coverage is `partial` or
+  `missing`, or there are no observations, error fields are `null`.
+- Latency comes from the same selected source as count/rate (metric histogram
+  buckets or sampled span durations). Application errors from logs/exceptions
+  are never mixed into Error rate.
+
+**Service-level `coverage`** contains `status` (`ok`, `no_data`,
+`missing_activity_source`, or `stale`), `traces`, `logs`, `has_metrics`,
+`last_activity_at`, and `issues` (`missing_traces`, `missing_logs`, and the
+status issue when not `ok`). `missing_activity_source` means telemetry exists
+but no supported activity metric or span was found. Per-source operation/error
+coverage is on each activity. Unknown services return 404 `service_not_found`.
+Responses include `latest_trace` when spans exist.
+
+**Operations** are grouped only by the applicable identity fields for the
+activity kind (span names do not split HTTP, RPC, or messaging operations):
+
+- HTTP: `http_method` + `http_route`, `operation` = `METHOD route`; falls back
+  to span name when both identity fields are absent.
+- RPC: `rpc_service` + `rpc_method`, `operation` = `service/method`; falls back
+  to span name when both identity fields are absent.
+- Messaging: `messaging_system`, `messaging_destination`,
+  `messaging_subscription`, `messaging_consumer_group`,
+  `messaging_operation_type` (`process` or `receive`); `operation` joins the
+  non-empty identity fields with `/` (for example `kafka/orders/sub/group`).
+  Falls back to span name when all messaging identity fields are absent.
+- Generic: `span_name` = `operation`.
+- All activity kinds include `span_name` (null unless fallback) and `operation`
+  (null when identity is unknown).
 
 ### Batch service summary
 
 `GET /api/services/summary?start=<epoch_ms>&end=<epoch_ms>`
 
 Returns one response for all discoverable services over the range:
-`{"window": {"start_ms", "end_ms"}, "definitions": {...}, "services": [{"name", "summary", "provenance", "coverage", "last_telemetry_at"}]}`.
-`summary` uses the same RED fields and units as the detail overview
-(`requests`, `request_rate`, `error_count`, `error_rate`,
-`client_error_count`, `client_error_rate`, latency quantiles in seconds).
-Protocol server metrics are preferred, with server-span fallback per service;
-services with neither source have `null` summary values. `coverage.status`
-distinguishes `ok`, `missing_server_metric`, `stale`, and `no_data`, with
-`source`, `traces`/`logs`/`has_metrics`, `operation_attrs`, and `error_status`
-fields; `last_telemetry_at` is the latest stored metric/event timestamp for
-the service (or `null`).
+`{"window": {"start_ms", "end_ms"}, "services": [{"name", "activities", "coverage", "last_telemetry_at"}]}`.
+Each activity has the same metadata, `definitions`, `provenance`, `coverage`,
+and `summary` fields/units as the detail overview but omits `series` and
+`operations`. Activity kinds are selected independently per service (metric
+adapters first, then span fallback) and never summed. Services without an
+activity source have an empty `activities` array and `coverage.status` of
+`missing_activity_source`, `stale`, or `no_data`; `last_telemetry_at` is the
+latest stored metric/event timestamp for the service (or `null`).
 
 ---
 
@@ -176,13 +207,15 @@ Filters are recursive. Combine with `and`/`or`.
 
 | Type      | Operators                                        |
 |-----------|--------------------------------------------------|
-| `string`  | `=`, `!=`, `contains`, `exists`, `starts-with`   |
-| `integer` | `=`, `!=`, `>`, `<`, `>=`, `<=`, `exists`        |
-| `float`   | `=`, `!=`, `>`, `<`, `>=`, `<=`, `exists`        |
-| `boolean` | `=`, `!=`, `exists`                               |
-| `instant` | `=`, `!=`, `>`, `<`, `>=`, `<=`, `exists`        |
+| `string`  | `=`, `!=`, `contains`, `exists`, `starts-with`, `not-in` |
+| `integer` | `=`, `!=`, `>`, `<`, `>=`, `<=`, `exists`, `not-in`      |
+| `float`   | `=`, `!=`, `>`, `<`, `>=`, `<=`, `exists`, `not-in`      |
+| `boolean` | `=`, `!=`, `exists`, `not-in`                            |
+| `instant` | `=`, `!=`, `>`, `<`, `>=`, `<=`, `exists`, `not-in`      |
 
 The `exists` operator takes no `value` — it checks if the field is present.
+`not-in` takes a non-empty list of values and matches rows where the field is
+missing/null/empty or is not equal to any listed value.
 
 ### Aggregations
 

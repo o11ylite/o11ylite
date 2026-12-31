@@ -17,23 +17,21 @@ import {
   buildServiceHref,
   canDisplayErrorMetrics,
   coverageSortRank,
+  describeActivityCoverage,
   describeServiceCoverage,
   formatLatency,
   latencyUnit,
-  signalInfoFromDefinitions,
+  summarizeActivityRate,
   summarizeError,
-  summarizeRequestRate,
   type CoverageTone,
-  type SignalInfo,
 } from "@/lib/service-overview"
 import { cn } from "@/lib/utils"
-import type { ServiceRedDefinitions, ServiceSummaryEntry } from "@/types"
-
-import { RedSignalInfo } from "./red-signal-info"
+import type { ServiceActivity, ServiceSummaryEntry } from "@/types"
 
 type SortKey =
   | "name"
-  | "request_rate"
+  | "activity"
+  | "rate"
   | "error_rate"
   | "latency_p99"
   | "coverage"
@@ -46,39 +44,73 @@ interface SortState {
   direction: SortDirection
 }
 
+interface ServiceActivityRow {
+  key: string
+  service: ServiceSummaryEntry
+  activity: ServiceActivity | null
+}
+
 const DEFAULT_SORT: SortState = { key: "name", direction: "asc" }
 
-function sortValue(service: ServiceSummaryEntry, key: SortKey): string | number | null {
+function coverageToneRank(tone: CoverageTone): number {
+  switch (tone) {
+    case "ok":
+      return 0
+    case "warning":
+      return 1
+    case "muted":
+      return 2
+  }
+}
+
+function sortValue(row: ServiceActivityRow, key: SortKey): string | number | null {
+  const { service, activity } = row
   switch (key) {
     case "name":
       return service.name.toLowerCase()
-    case "request_rate":
-      return service.summary.request_rate
+    case "activity":
+      return activity ? activity.label.toLowerCase() : ""
+    case "rate":
+      return activity?.summary.rate ?? null
     case "error_rate":
-      return canDisplayErrorMetrics(service.coverage)
-        ? service.summary.error_rate
+      return activity && canDisplayErrorMetrics(activity.coverage)
+        ? activity.summary.error_rate
         : null
     case "latency_p99":
-      return service.summary.latency_p99
+      return activity?.summary.latency_p99 ?? null
     case "coverage":
-      return coverageSortRank(service.coverage.status)
+      return activity
+        ? coverageToneRank(describeActivityCoverage(activity, service.coverage).tone)
+        : coverageSortRank(service.coverage.status)
     case "last_telemetry_at":
       return service.last_telemetry_at
   }
 }
 
-function compareServices(a: ServiceSummaryEntry, b: ServiceSummaryEntry, sort: SortState): number {
+function compareRows(
+  a: ServiceActivityRow,
+  b: ServiceActivityRow,
+  sort: SortState,
+): number {
   const av = sortValue(a, sort.key)
   const bv = sortValue(b, sort.key)
-  if (av == null && bv == null) return a.name.localeCompare(b.name)
+  if (av == null && bv == null) {
+    return compareNames(a, b)
+  }
   if (av == null) return 1
   if (bv == null) return -1
   const cmp =
     typeof av === "number" && typeof bv === "number"
       ? av - bv
       : String(av).localeCompare(String(bv))
-  if (cmp === 0) return a.name.localeCompare(b.name)
+  if (cmp === 0) return compareNames(a, b)
   return sort.direction === "asc" ? cmp : -cmp
+}
+
+function compareNames(a: ServiceActivityRow, b: ServiceActivityRow): number {
+  const nameCmp = a.service.name.localeCompare(b.service.name)
+  if (nameCmp !== 0) return nameCmp
+  return (a.activity?.kind ?? "").localeCompare(b.activity?.kind ?? "")
 }
 
 function coverageBadgeClass(tone: CoverageTone): string {
@@ -98,14 +130,12 @@ function SortableHeader({
   sort,
   onSort,
   align = "left",
-  info,
 }: {
   label: string
   sortKey: SortKey
   sort: SortState
   onSort: (key: SortKey) => void
   align?: "left" | "right"
-  info?: SignalInfo
 }) {
   const active = sort.key === sortKey
   const Icon = active
@@ -118,7 +148,13 @@ function SortableHeader({
       aria-sort={active ? (sort.direction === "asc" ? "ascending" : "descending") : "none"}
       className={align === "right" ? "text-right" : undefined}
     >
-      <div className={align === "right" ? "inline-flex items-center justify-end gap-1" : "inline-flex items-center gap-1"}>
+      <div
+        className={
+          align === "right"
+            ? "inline-flex items-center justify-end gap-1"
+            : "inline-flex items-center gap-1"
+        }
+      >
         <button
           type="button"
           onClick={() => onSort(sortKey)}
@@ -128,7 +164,6 @@ function SortableHeader({
           {label}
           <Icon className="size-3.5 opacity-50" aria-hidden="true" />
         </button>
-        {info && <RedSignalInfo info={info} />}
       </div>
     </TableHead>
   )
@@ -136,13 +171,11 @@ function SortableHeader({
 
 export function ServicesOverviewTable({
   services,
-  definitions,
   from,
   to,
   live,
 }: {
   services: ServiceSummaryEntry[]
-  definitions: ServiceRedDefinitions
   from: string
   to: string
   live?: boolean
@@ -150,17 +183,28 @@ export function ServicesOverviewTable({
   const [search, setSearch] = useState("")
   const [sort, setSort] = useState<SortState>(DEFAULT_SORT)
   const now = useNow(30_000)
-  const requestInfo = signalInfoFromDefinitions(definitions, "request")
-  const errorInfo = signalInfoFromDefinitions(definitions, "error")
-  const latencyInfo = signalInfoFromDefinitions(definitions, "latency")
+
+  const rows = useMemo<ServiceActivityRow[]>(
+    () =>
+      services.flatMap((service): ServiceActivityRow[] =>
+        service.activities.length === 0
+          ? [{ key: `${service.name}:none`, service, activity: null }]
+          : service.activities.map((activity) => ({
+              key: `${service.name}:${activity.kind}`,
+              service,
+              activity,
+            })),
+      ),
+    [services],
+  )
 
   const filtered = useMemo(() => {
     const query = search.trim().toLowerCase()
     const matching = query
-      ? services.filter((service) => service.name.toLowerCase().includes(query))
-      : services
-    return [...matching].sort((a, b) => compareServices(a, b, sort))
-  }, [services, search, sort])
+      ? rows.filter((row) => row.service.name.toLowerCase().includes(query))
+      : rows
+    return [...matching].sort((a, b) => compareRows(a, b, sort))
+  }, [rows, search, sort])
 
   const handleSort = (key: SortKey) => {
     setSort((current) =>
@@ -187,7 +231,7 @@ export function ServicesOverviewTable({
           />
         </div>
         <span className="text-xs text-muted-foreground">
-          {filtered.length} of {services.length} services
+          {filtered.length} of {rows.length} service activities
         </span>
       </div>
 
@@ -197,12 +241,17 @@ export function ServicesOverviewTable({
             <TableRow>
               <SortableHeader label="Service" sortKey="name" sort={sort} onSort={handleSort} />
               <SortableHeader
-                label="Request rate"
-                sortKey="request_rate"
+                label="Activity"
+                sortKey="activity"
+                sort={sort}
+                onSort={handleSort}
+              />
+              <SortableHeader
+                label="Rate"
+                sortKey="rate"
                 sort={sort}
                 onSort={handleSort}
                 align="right"
-                info={requestInfo}
               />
               <SortableHeader
                 label="Error rate"
@@ -210,7 +259,6 @@ export function ServicesOverviewTable({
                 sort={sort}
                 onSort={handleSort}
                 align="right"
-                info={errorInfo}
               />
               <SortableHeader
                 label="Latency p99"
@@ -218,7 +266,6 @@ export function ServicesOverviewTable({
                 sort={sort}
                 onSort={handleSort}
                 align="right"
-                info={latencyInfo}
               />
               <SortableHeader
                 label="Coverage"
@@ -239,34 +286,41 @@ export function ServicesOverviewTable({
             {filtered.length === 0 ? (
               <TableRow>
                 <TableCell
-                  colSpan={6}
+                  colSpan={7}
                   className="py-8 text-center text-muted-foreground"
                 >
                   No services match your search.
                 </TableCell>
               </TableRow>
             ) : (
-              filtered.map((service) => {
-                const href = buildServiceHref(service.name, from, to, live)
-                const coverage = describeServiceCoverage(
-                  service.coverage,
-                  service.provenance,
+              filtered.map((row) => {
+                const { service, activity } = row
+                const href = buildServiceHref(
+                  service.name,
+                  from,
+                  to,
+                  live,
+                  activity?.kind,
                 )
-                const requests = summarizeRequestRate(
-                  service.summary,
-                  service.coverage,
-                  service.provenance,
-                )
-                const errors = summarizeError(service.summary, service.coverage)
-                const unit = latencyUnit(service.summary, service.provenance)
-                const latencyTitle =
-                  service.summary.latency_p99 == null
+                const coverageDisplay = activity
+                  ? describeActivityCoverage(activity, service.coverage)
+                  : describeServiceCoverage(service.coverage)
+                const rateDisplay = activity
+                  ? summarizeActivityRate(activity)
+                  : null
+                const errorDisplay = activity ? summarizeError(activity) : null
+                const unit = activity
+                  ? latencyUnit(activity.summary, activity.provenance)
+                  : "s"
+                const latencyTitle = activity
+                  ? activity.summary.latency_p99 == null
                     ? "No latency data"
-                    : `Latency p50 ${formatLatency(service.summary.latency_p50, unit)} · Latency p90 ${formatLatency(service.summary.latency_p90, unit)} · Latency p99 ${formatLatency(service.summary.latency_p99, unit)}`
+                    : `${activity.latency_label} p50 ${formatLatency(activity.summary.latency_p50, unit)} · ${activity.latency_label} p90 ${formatLatency(activity.summary.latency_p90, unit)} · ${activity.latency_label} p99 ${formatLatency(activity.summary.latency_p99, unit)}`
+                  : "No activity source"
 
                 return (
                   <TableRow
-                    key={service.name}
+                    key={row.key}
                     className="cursor-pointer"
                     onClick={() => router.visit(href)}
                   >
@@ -279,37 +333,60 @@ export function ServicesOverviewTable({
                         {service.name}
                       </Link>
                     </TableCell>
+                    <TableCell>
+                      {activity ? (
+                        <Badge variant="outline">{activity.label}</Badge>
+                      ) : (
+                        <span className="text-xs text-muted-foreground">
+                          No activity
+                        </span>
+                      )}
+                    </TableCell>
                     <TableCell className="text-right">
-                      <div className="tabular-nums">{requests.value}</div>
-                      <div className="text-xs text-muted-foreground">
-                        {requests.detail}
-                      </div>
+                      {rateDisplay ? (
+                        <>
+                          <div className="tabular-nums">{rateDisplay.value}</div>
+                          <div className="text-xs text-muted-foreground">
+                            {rateDisplay.detail}
+                          </div>
+                        </>
+                      ) : (
+                        <span className="text-muted-foreground">—</span>
+                      )}
                     </TableCell>
                     <TableCell
                       className="text-right"
-                      title={errors.secondary}
+                      title={errorDisplay?.secondary}
                     >
-                      <div className="tabular-nums">{errors.value}</div>
-                      <div className="text-xs text-muted-foreground">
-                        {errors.detail}
-                      </div>
+                      {errorDisplay ? (
+                        <>
+                          <div className="tabular-nums">{errorDisplay.value}</div>
+                          <div className="text-xs text-muted-foreground">
+                            {errorDisplay.detail}
+                          </div>
+                        </>
+                      ) : (
+                        <span className="text-muted-foreground">—</span>
+                      )}
                     </TableCell>
                     <TableCell className="text-right" title={latencyTitle}>
                       <div className="tabular-nums">
-                        {formatLatency(service.summary.latency_p99, unit)}
+                        {activity
+                          ? formatLatency(activity.summary.latency_p99, unit)
+                          : "—"}
                       </div>
                     </TableCell>
                     <TableCell>
                       <div className="flex flex-col items-start gap-1">
                         <Badge
                           variant="outline"
-                          className={cn(coverageBadgeClass(coverage.tone))}
+                          className={cn(coverageBadgeClass(coverageDisplay.tone))}
                         >
-                          {coverage.label}
+                          {coverageDisplay.label}
                         </Badge>
-                        {coverage.detail && (
+                        {coverageDisplay.detail && (
                           <span className="text-xs text-muted-foreground">
-                            {coverage.detail}
+                            {coverageDisplay.detail}
                           </span>
                         )}
                       </div>

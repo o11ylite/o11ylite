@@ -175,6 +175,19 @@
 
     :else value))
 
+(defn- -rewrite-not-in-op
+  "Specialize the 'not-in' op based on field type. String attributes treat
+   NULL and the empty string as missing (matching the normalized-attr
+   semantics used by service activities); other types only treat NULL as
+   missing."
+  [filter-expr field-type]
+  (if (= "not-in" (:op filter-expr))
+    (assoc filter-expr
+           :op (if (or (nil? field-type) (= :string field-type))
+                 "_not-in-string"
+                 "_not-in"))
+    filter-expr))
+
 (defn- -rewrite-exists-op
   "Specialize the 'exists' op based on field type so the SQL builder
    can emit the cheapest correct predicate.
@@ -206,9 +219,14 @@
     (update filter-expr :or (partial mapv #(-normalize-filter-expr field-metadata %)))
 
     :else
-    (let [field-type (:type (get field-metadata (keyword (:field filter-expr))))]
+    (let [field-type (:type (get field-metadata (keyword (:field filter-expr))))
+          value (if (and (= "not-in" (:op filter-expr))
+                         (sequential? (:value filter-expr)))
+                  (mapv #(-coerce-value % field-type) (:value filter-expr))
+                  (-coerce-value (:value filter-expr) field-type))]
       (-> filter-expr
-          (update :value -coerce-value field-type)
+          (assoc :value value)
+          (-rewrite-not-in-op field-type)
           (-rewrite-exists-op field-type)))))
 
 (defn normalize-filter
@@ -256,6 +274,12 @@
 
       (= op "_exists-not-null")
       [:is-not col nil]
+
+      (= op "_not-in-string")
+      [:or [:is col nil] [:= col [:inline ""]] [:not-in col value]]
+
+      (= op "_not-in")
+      [:or [:is col nil] [:not-in col value]]
 
       (= op "contains") [:like col (str "%" value "%")]
       (= op "starts-with") [:like col (str value "%")]

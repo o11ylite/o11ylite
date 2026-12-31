@@ -157,7 +157,7 @@
    (js/object-schema
      {:time_range support/time-range-json-schema
       :filter (js/from-malli events-schema/filter-expr
-                             "Row filter. Ops: = != > < >= <= contains exists starts-with. Combine with {and:[...]} / {or:[...]}.")
+                             "Row filter. Ops: = != > < >= <= contains exists starts-with not-in. Combine with {and:[...]} / {or:[...]}.")
       :aggregations (js/from-malli [:vector events-schema/aggregation]
                                    "Aggregations; id is a single letter A-Z referenced by having and sort.")
       :group_by (js/from-malli [:vector events-schema/field-name] "Fields to group by.")

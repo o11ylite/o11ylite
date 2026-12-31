@@ -19,11 +19,11 @@
 
 (def valid-ops-by-type
   "Valid filter operators for each field type."
-  {:string    #{"=" "!=" "contains" "exists" "starts-with"}
-   :integer   #{"=" "!=" ">" "<" ">=" "<=" "exists"}
-   :float     #{"=" "!=" ">" "<" ">=" "<=" "exists"}
-   :boolean   #{"=" "!=" "exists"}
-   :instant   #{"=" "!=" ">" "<" ">=" "<=" "exists"}})
+  {:string    #{"=" "!=" "contains" "exists" "starts-with" "not-in"}
+   :integer   #{"=" "!=" ">" "<" ">=" "<=" "exists" "not-in"}
+   :float     #{"=" "!=" ">" "<" ">=" "<=" "exists" "not-in"}
+   :boolean   #{"=" "!=" "exists" "not-in"}
+   :instant   #{"=" "!=" ">" "<" ">=" "<=" "exists" "not-in"}})
 
 (defn- -validate-filter-op-for-type
   "Validate that an operator is valid for the given field type.
@@ -53,10 +53,18 @@
 
     ;; Simple filter
     :else
-    (when-let [field-meta (get events-schema (keyword (:field filter-expr)))]
-      (-validate-filter-op-for-type (:op filter-expr)
-                                    (:type field-meta)
-                                    (:field filter-expr)))))
+    (or
+      (when (and (= "not-in" (:op filter-expr))
+                 (not (and (sequential? (:value filter-expr))
+                           (seq (:value filter-expr))
+                           (every? #(or (string? %) (number? %) (boolean? %))
+                                   (:value filter-expr)))))
+        {:error (format "operator 'not-in' on field '%s' requires a non-empty list of non-null scalar values"
+                        (:field filter-expr))})
+      (when-let [field-meta (get events-schema (keyword (:field filter-expr)))]
+        (-validate-filter-op-for-type (:op filter-expr)
+                                      (:type field-meta)
+                                      (:field filter-expr))))))
 
 (defn validate-filter-ops-with-metadata
   "Validate all filter operators are valid for their field types.
