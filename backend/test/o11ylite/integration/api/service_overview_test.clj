@@ -87,7 +87,7 @@
 ;; Tests
 
 (deftest service-overview-obi-fixture-test
-  (testing "overview derives requests, 5xx, latency and endpoints from OBI fixture"
+  (testing "overview derives RED signals and endpoints from OBI fixture"
     (-post-fixture-lines! "/v1/metrics"
                           (str/split-lines (slurp (-fixture-file "metrics.jsonl"))))
     (-post-fixture-lines! "/v1/traces"
@@ -99,27 +99,41 @@
       (is (= "edge" (:service body)))
       (is (= {:start_ms fixture-start :end_ms fixture-end :bucket_ms 60000}
              (:window body)))
-      (is (= "http.server.request.duration" (get-in body [:metric :name])))
-      (is (= "s" (get-in body [:metric :unit])))
+      (is (= "metrics" (get-in body [:provenance :source])))
+      (is (= ["http"] (get-in body [:provenance :protocols])))
+      (is (= ["http.server.request.duration"] (get-in body [:provenance :metrics])))
+      (is (= "complete" (get-in body [:provenance :sampling])))
+      (is (false? (get-in body [:provenance :approximate])))
+      (is (= "s" (get-in body [:provenance :latency_unit])))
+      (is (= ["s"] (get-in body [:provenance :source_latency_units])))
+
+      (testing "RED definitions explain what is included and excluded"
+        (is (= "Request rate" (get-in body [:definitions :request :name])))
+        (is (= "Error rate" (get-in body [:definitions :error :name])))
+        (is (true? (get-in body [:definitions :error :client_errors_excluded])))
+        (is (false? (get-in body [:definitions :error :application_errors_included])))
+        (is (= "s" (get-in body [:definitions :latency :unit]))))
 
       (testing "coverage reflects present metrics/traces and missing logs"
         (let [coverage (:coverage body)]
           (is (= "ok" (:status coverage)))
-          (is (true? (:server_metric coverage)))
+          (is (= "metrics" (:source coverage)))
           (is (true? (:traces coverage)))
           (is (false? (:logs coverage)))
-          (is (= "complete" (:route_attrs coverage)))
-          (is (= "complete" (:status_codes coverage)))
+          (is (= "complete" (:operation_attrs coverage)))
+          (is (= "complete" (:error_status coverage)))
           (is (number? (:last_activity_at coverage)))
           (is (some #{"missing_logs"} (:issues coverage)))
-          (is (not-any? #{"missing_route_attrs"} (:issues coverage)))))
+          (is (not-any? #{"missing_operation_attrs"} (:issues coverage)))))
 
-      (testing "summary counts all 5xx-free requests"
+      (testing "summary counts all requests and errors"
         (let [summary (:summary body)]
           (is (= 87 (:requests summary)))
           (is (< (Math/abs (- (:request_rate summary) 1.45)) 1e-9))
-          (is (= 0 (:error_5xx_count summary)))
-          (is (= 0.0 (:error_5xx_ratio summary)))
+          (is (= 0 (:error_count summary)))
+          (is (= 0.0 (:error_rate summary)))
+          (is (= 0 (:client_error_count summary)))
+          (is (= 0.0 (:client_error_rate summary)))
           (is (= "s" (:latency_unit summary)))
           (is (-approx? 0.0025 (:latency_p50 summary)))
           (is (-approx? 0.0045 (:latency_p90 summary)))
@@ -131,8 +145,8 @@
           (is (= fixture-start (:timestamp (first series))))
           (is (= 87 (:requests (first series))))
           (is (< (Math/abs (- (:request_rate (first series)) 1.45)) 1e-9))
-          (is (= 0 (:error_5xx_count (first series))))
-          (is (= 0.0 (:error_5xx_ratio (first series))))
+          (is (= 0 (:error_count (first series))))
+          (is (= 0.0 (:error_rate (first series))))
           (is (-approx? 0.0025 (:latency_p50 (first series))))))
 
       (testing "endpoints group by method + route"
@@ -142,17 +156,28 @@
             (let [endpoint (-find-endpoint endpoints "GET" route)]
               (is (some? endpoint) (str "missing endpoint " route))
               (is (= 29 (:requests endpoint)))
-              (is (= 0 (:error_5xx_count endpoint)))
-              (is (= 0.0 (:error_5xx_ratio endpoint)))
+              (is (= 0 (:error_count endpoint)))
+              (is (= 0.0 (:error_rate endpoint)))
               (is (-approx? 0.0025 (:latency_p50 endpoint)))))))
 
       (testing "latest trace is available for drilldown"
         (is (string? (get-in body [:latest_trace :trace_id])))
         (is (not (str/blank? (get-in body [:latest_trace :trace_id]))))
-        (is (number? (get-in body [:latest_trace :timestamp])))))))
+        (is (number? (get-in body [:latest_trace :timestamp]))))
+
+      (testing "deprecated compatibility aliases remain until the UI migrates"
+        (is (= {:name "http.server.request.duration" :unit "s"}
+               (:metric body)))
+        (is (= 0 (get-in body [:summary :error_5xx_count])))
+        (is (= 0.0 (get-in body [:summary :error_5xx_ratio])))
+        (is (= 0 (:error_5xx_count (first (:series body)))))
+        (is (= 0.0 (:error_5xx_ratio (first (:endpoints body)))))
+        (is (true? (get-in body [:coverage :server_metric])))
+        (is (= "complete" (get-in body [:coverage :route_attrs])))
+        (is (= "complete" (get-in body [:coverage :status_codes])))))))
 
 (deftest service-overview-custom-metrics-test
-  (testing "5xx classification, zero-error groups, missing route/status attrs"
+  (testing "error classification, unit conversion, and attribute coverage"
     (-export-histogram!
       "orders-api"
       [{:bucket-counts [1 2 0 0] :count 3 :sum 30
@@ -185,38 +210,49 @@
       (is (= 200 (h/status response)))
       (is (= "ok" (get-in body [:coverage :status])))
 
-      (testing "4xx is not 5xx; zero-error groups still appear"
+      (testing "4xx is classified as a client error, excluded from error rate"
         (is (= 11 (:requests summary)))
-        (is (= 6 (:error_5xx_count summary)))
-        (is (< (Math/abs (- (:error_5xx_ratio summary) (/ 6.0 11.0))) 1e-9))
-        (is (= 6 (:error_5xx_count (first (:series body))))))
+        (is (= 6 (:error_count summary)))
+        (is (< (Math/abs (- (:error_rate summary) (/ 6.0 11.0))) 1e-9))
+        (is (= 2 (:client_error_count summary)))
+        (is (< (Math/abs (- (:client_error_rate summary) (/ 2.0 11.0))) 1e-9))
+        (is (= 6 (:error_count (first (:series body)))))
+        (is (= 2 (:client_error_count (first (:series body))))))
+
+      (testing "millisecond histogram units are normalized to seconds"
+        (is (= "s" (:latency_unit summary)))
+        (is (= ["ms"] (get-in body [:provenance :source_latency_units]))))
 
       (testing "missing route/method attrs yield a partial coverage warning"
-        (is (= "partial" (get-in body [:coverage :route_attrs])))
-        (is (some #{"missing_route_attrs"} (get-in body [:coverage :issues]))))
+        (is (= "partial" (get-in body [:coverage :operation_attrs])))
+        (is (some #{"missing_operation_attrs"} (get-in body [:coverage :issues]))))
 
       (testing "last activity includes non-server metrics"
         (is (= (+ fixture-start 40000)
                (get-in body [:coverage :last_activity_at]))))
 
-      (testing "endpoint summary reports 5xx and quantiles per group"
+      (testing "endpoint summary reports errors and quantiles per group"
         (let [get-orders (-find-endpoint endpoints "GET" "/orders")
               post-orders (-find-endpoint endpoints "POST" "/orders")
               unknown (-find-endpoint endpoints nil nil)]
           (is (= 8 (:requests get-orders)))
-          (is (= 5 (:error_5xx_count get-orders)))
-          (is (< (Math/abs (- (:error_5xx_ratio get-orders) (/ 5.0 8.0))) 1e-9))
-          (is (-approx? 22.5 (:latency_p50 get-orders)))
-          (is (-approx? 30.0 (:latency_p90 get-orders)))
-          (is (-approx? 30.0 (:latency_p99 get-orders)))
+          (is (= 5 (:error_count get-orders)))
+          (is (< (Math/abs (- (:error_rate get-orders) (/ 5.0 8.0))) 1e-9))
+          (is (= 0 (:client_error_count get-orders)))
+          (is (-approx? 0.0225 (:latency_p50 get-orders)))
+          (is (-approx? 0.03 (:latency_p90 get-orders)))
+          (is (-approx? 0.03 (:latency_p99 get-orders)))
 
           (is (= 2 (:requests post-orders)))
-          (is (= 0 (:error_5xx_count post-orders)))
-          (is (= 0.0 (:error_5xx_ratio post-orders)))
-          (is (-approx? 5.0 (:latency_p50 post-orders)))
+          (is (= 0 (:error_count post-orders)))
+          (is (= 0.0 (:error_rate post-orders)))
+          (is (= 2 (:client_error_count post-orders)))
+          (is (= 1.0 (:client_error_rate post-orders)))
+          (is (-approx? 0.005 (:latency_p50 post-orders)))
 
           (is (= 1 (:requests unknown)))
-          (is (= 1 (:error_5xx_count unknown)))
+          (is (= 1 (:error_count unknown)))
+          (is (= 1.0 (:error_rate unknown)))
           (is (nil? (:method unknown)))
           (is (nil? (:route unknown))))))
 
@@ -227,7 +263,7 @@
           :attributes {"http.response.status_code" "200"}}])
       (let [body (:body (-overview "no-route-service"
                                    fixture-start fixture-end {:bucket_ms 60000}))]
-        (is (= "missing" (get-in body [:coverage :route_attrs])))
+        (is (= "missing" (get-in body [:coverage :operation_attrs])))
         (let [endpoint (first (:endpoints body))]
           (is (= 1 (:requests endpoint)))
           (is (nil? (:method endpoint)))
@@ -245,13 +281,17 @@
             summary (:summary body)
             endpoint (first (:endpoints body))]
         (is (= 200 (h/status response)))
-        (is (= "missing" (get-in body [:coverage :status_codes])))
-        (is (some #{"missing_status_codes"} (get-in body [:coverage :issues])))
+        (is (= "missing" (get-in body [:coverage :error_status])))
+        (is (some #{"missing_error_status"} (get-in body [:coverage :issues])))
         (is (= 1 (:requests summary)))
-        (is (nil? (:error_5xx_count summary)))
-        (is (nil? (:error_5xx_ratio summary)))
-        (is (nil? (:error_5xx_count endpoint)))
-        (is (nil? (:error_5xx_ratio endpoint))))))
+        (is (nil? (:error_count summary)))
+        (is (nil? (:error_rate summary)))
+        (is (nil? (:client_error_count summary)))
+        (is (nil? (:client_error_rate summary)))
+        (is (nil? (:error_count endpoint)))
+        (is (nil? (:error_rate endpoint)))
+        (is (nil? (:client_error_count endpoint)))
+        (is (nil? (:client_error_rate endpoint))))))
 
   (testing "whitespace-only and padded attributes are trimmed consistently"
     (-export-histogram!
@@ -269,15 +309,19 @@
           endpoints (:endpoints body)
           unknown (-find-endpoint endpoints nil nil)
           padded (-find-endpoint endpoints "GET" "/padded")]
-      (is (= "partial" (get-in body [:coverage :route_attrs])))
-      (is (= "partial" (get-in body [:coverage :status_codes])))
+      (is (= "partial" (get-in body [:coverage :operation_attrs])))
+      (is (= "partial" (get-in body [:coverage :error_status])))
       (is (= 2 (get-in body [:summary :requests])))
-      (is (nil? (:error_5xx_count unknown)))
-      (is (nil? (:error_5xx_ratio unknown)))
+      (is (nil? (get-in body [:summary :error_count])))
+      (is (nil? (get-in body [:summary :error_rate])))
+      (is (nil? (:error_count unknown)))
+      (is (nil? (:error_rate unknown)))
       (is (some? padded))
       (is (= 1 (:requests padded)))
-      (is (= 1 (:error_5xx_count padded)))
-      (is (= 1.0 (:error_5xx_ratio padded)))
+      (is (= 1 (:error_count padded)))
+      (is (= 1.0 (:error_rate padded)))
+      (is (= 0 (:client_error_count padded)))
+      (is (= 0.0 (:client_error_rate padded)))
       (is (nil? (:method unknown)))
       (is (nil? (:route unknown)))))
 
@@ -312,10 +356,12 @@
           issues (set (get-in body [:coverage :issues]))]
       (is (= "ok" (get-in body [:coverage :status])))
       (is (= 0 (get-in body [:summary :requests])))
-      (is (= "complete" (get-in body [:coverage :route_attrs])))
-      (is (= "complete" (get-in body [:coverage :status_codes])))
-      (is (not (contains? issues "missing_route_attrs")))
-      (is (not (contains? issues "missing_status_codes"))))
+      (is (nil? (get-in body [:summary :error_count])))
+      (is (nil? (get-in body [:summary :error_rate])))
+      (is (= "complete" (get-in body [:coverage :operation_attrs])))
+      (is (= "complete" (get-in body [:coverage :error_status])))
+      (is (not (contains? issues "missing_operation_attrs")))
+      (is (not (contains? issues "missing_error_status"))))
 
     (-export-histogram!
       "idle-absent-service"
@@ -325,10 +371,10 @@
                                  fixture-start fixture-end {:bucket_ms 60000}))
           issues (set (get-in body [:coverage :issues]))]
       (is (= "ok" (get-in body [:coverage :status])))
-      (is (= "missing" (get-in body [:coverage :route_attrs])))
-      (is (= "missing" (get-in body [:coverage :status_codes])))
-      (is (contains? issues "missing_route_attrs"))
-      (is (contains? issues "missing_status_codes"))))
+      (is (= "missing" (get-in body [:coverage :operation_attrs])))
+      (is (= "missing" (get-in body [:coverage :error_status])))
+      (is (contains? issues "missing_operation_attrs"))
+      (is (contains? issues "missing_error_status"))))
 
   (testing "missing server metric with traces/logs present"
     (h/export-traces!
@@ -348,9 +394,14 @@
           body (:body response)]
       (is (= 200 (h/status response)))
       (is (= "missing_server_metric" (get-in body [:coverage :status])))
+      (is (nil? (get-in body [:coverage :source])))
+      (is (nil? (get-in body [:coverage :operation_attrs])))
+      (is (nil? (get-in body [:coverage :error_status])))
+      (is (nil? (get-in body [:provenance :source])))
       (is (true? (get-in body [:coverage :traces])))
       (is (false? (get-in body [:coverage :logs])))
       (is (nil? (get-in body [:summary :requests])))
+      (is (nil? (get-in body [:summary :error_count])))
       (is (empty? (:series body)))
       (is (empty? (:endpoints body)))
       (is (= "00000000000000000000000000000001"
@@ -365,6 +416,7 @@
     (let [body (:body (-overview "logs-only-service"
                                  fixture-start fixture-end {:bucket_ms 60000}))]
       (is (= "missing_server_metric" (get-in body [:coverage :status])))
+      (is (nil? (get-in body [:coverage :source])))
       (is (false? (get-in body [:coverage :traces])))
       (is (true? (get-in body [:coverage :logs])))
       (is (nil? (get-in body [:latest_trace])))))
@@ -384,8 +436,10 @@
             body (:body response)]
         (is (= 200 (h/status response)))
         (is (= "stale" (get-in body [:coverage :status])))
+        (is (nil? (get-in body [:coverage :source])))
         (is (= stale-ts (get-in body [:coverage :last_activity_at])))
         (is (nil? (get-in body [:summary :requests])))
+        (is (nil? (get-in body [:summary :error_rate])))
         (is (empty? (:series body)))
         (is (empty? (:endpoints body)))))
 
@@ -395,6 +449,7 @@
     (let [body (:body (-overview "catalog-only-service"
                                  fixture-start fixture-end {:bucket_ms 60000}))]
       (is (= "no_data" (get-in body [:coverage :status])))
+      (is (nil? (get-in body [:coverage :source])))
       (is (nil? (get-in body [:coverage :last_activity_at])))
       (is (nil? (get-in body [:summary :requests]))))
 
@@ -426,12 +481,50 @@
           body (:body response)]
       (is (= 200 (h/status response)))
       (is (= "missing_server_metric" (get-in body [:coverage :status])))
-      (is (false? (get-in body [:coverage :server_metric])))
+      (is (nil? (get-in body [:coverage :source])))
+      (is (nil? (get-in body [:coverage :operation_attrs])))
+      (is (nil? (get-in body [:coverage :error_status])))
+      (is (nil? (get-in body [:provenance :source])))
       (is (some #{"missing_server_metric"} (get-in body [:coverage :issues])))
       (is (nil? (get-in body [:summary :requests])))
       (is (nil? (get-in body [:summary :request_rate])))
+      (is (nil? (get-in body [:summary :error_count])))
+      (is (nil? (get-in body [:summary :error_rate])))
       (is (empty? (:series body)))
       (is (empty? (:endpoints body))))))
+
+(deftest service-overview-unsupported-unit-test
+  (testing "unsupported duration units preserve provenance and omit latency"
+    (h/export-metrics!
+      {:service-name "unknown-unit-service"
+       :meter-name "test-meter"
+       :metrics [(h/build-histogram-metric
+                   {:name "http.server.request.duration"
+                    :description "HTTP server request duration"
+                    :unit "furlongs"
+                    :temporality :delta
+                    :boundaries [10 20 30]
+                    :data-points [{:bucket-counts [4 8 4 4]
+                                   :count 20
+                                   :sum 350
+                                   :time-ns (* (+ fixture-start 1000) 1000000)
+                                   :attributes {"http.request.method" "GET"
+                                                "http.route" "/unit"
+                                                "http.response.status_code" "200"}}]})]})
+    (let [response (-overview "unknown-unit-service"
+                              fixture-start fixture-end {:bucket_ms 60000})
+          body (:body response)
+          summary (:summary body)]
+      (is (= 200 (h/status response)))
+      (is (= 20 (:requests summary)))
+      (is (= 0 (:error_count summary)))
+      (is (= "s" (:latency_unit summary)))
+      (is (nil? (:latency_p50 summary)))
+      (is (nil? (:latency_p90 summary)))
+      (is (nil? (:latency_p99 summary)))
+      (is (= ["furlongs"] (get-in body [:provenance :source_latency_units])))
+      (is (nil? (:latency_p50 (first (:series body)))))
+      (is (nil? (:latency_p50 (first (:endpoints body))))))))
 
 ;; ---------------------------------------------------------
 ;; Rich Comment

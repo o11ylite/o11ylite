@@ -2,10 +2,10 @@
 ;; o11ylite.store.services.overview
 ;;
 ;; Service detail overview for the Services page.
-;; Derives request rate, 5xx error ratio, latency quantiles and per-endpoint
-;; breakdown from the service-side `http.server.request.duration` histogram.
+;; Derives RED signals (request rate, error rate, latency quantiles) and the
+;; per-operation breakdown from the service-side server request histogram.
 ;; Coverage metadata distinguishes no data, missing server metric, stale data,
-;; missing route/status attributes, and missing traces/logs so the UI never
+;; missing operation/error attributes, and missing traces/logs so the UI never
 ;; renders absence of data as healthy zeroes.
 ;; ---------------------------------------------------------
 
@@ -16,14 +16,19 @@
     [o11ylite.store.metrics.metadata :as metadata]
     [o11ylite.store.query-util :as query-util]
     [o11ylite.store.schema :as schema]
-    [o11ylite.store.services :as services]))
+    [o11ylite.store.services :as services]
+    [o11ylite.store.services.red :as red]))
 
 ;; ---------------------------------------------------------
 ;; Constants
 
 (def server-request-metric
-  "Server-side request duration histogram used for the overview."
+  "HTTP server request duration histogram used for the overview."
   "http.server.request.duration")
+
+(def ^:private http-protocol
+  "Protocol label for the HTTP server metric adapter."
+  "http")
 
 (def ^:private method-field
   "attr.http.request.method")
@@ -73,11 +78,21 @@
          " THEN 1 ELSE 0 END), 0)")
     "CAST(NULL AS BIGINT)"))
 
-(defn- -error-5xx-sql
+(defn- -error-sql
+  "Server-error count: HTTP 5xx responses (4xx is a separate client error)."
   [has-status?]
   (if has-status?
     (str "COALESCE(SUM(CASE WHEN CAST(" (-normalized-attr-sql status-field)
          " AS VARCHAR) LIKE '5%'"
+         " THEN COALESCE(\"hist.count\", 0) ELSE 0 END), 0)")
+    "CAST(NULL AS BIGINT)"))
+
+(defn- -client-error-sql
+  "Client-error count: HTTP 4xx responses, excluded from Error rate."
+  [has-status?]
+  (if has-status?
+    (str "COALESCE(SUM(CASE WHEN CAST(" (-normalized-attr-sql status-field)
+         " AS VARCHAR) LIKE '4%'"
          " THEN COALESCE(\"hist.count\", 0) ELSE 0 END), 0)")
     "CAST(NULL AS BIGINT)"))
 
@@ -87,21 +102,21 @@
     (str "(" (-normalized-attr-sql field) " IS NULL)")
     "TRUE"))
 
-(defn- -missing-route-sql
+(defn- -missing-operation-sql
   [fields]
   (str "(" (-missing-attr-sql (-has-field? fields route-field) route-field)
        " OR "
        (-missing-attr-sql (-has-field? fields method-field) method-field)
        ")"))
 
-(defn- -missing-route-sum-sql
+(defn- -missing-operation-sum-sql
   [fields]
-  (str "COALESCE(SUM(CASE WHEN " (-missing-route-sql fields)
+  (str "COALESCE(SUM(CASE WHEN " (-missing-operation-sql fields)
        " THEN COALESCE(\"hist.count\", 0) ELSE 0 END), 0)"))
 
-(defn- -missing-route-rows-sql
+(defn- -missing-operation-rows-sql
   [fields]
-  (str "COALESCE(SUM(CASE WHEN " (-missing-route-sql fields)
+  (str "COALESCE(SUM(CASE WHEN " (-missing-operation-sql fields)
        " THEN 1 ELSE 0 END), 0)"))
 
 (defn- -endpoint-select-sql
@@ -131,11 +146,12 @@
    (let [has-status? (-has-field? fields status-field)]
      (str "COUNT(*) AS row_count,"
           " COALESCE(SUM(\"hist.count\"), 0) AS request_count,"
-          " " (-error-5xx-sql has-status?) " AS error_5xx_count,"
+          " " (-error-sql has-status?) " AS error_count,"
+          " " (-client-error-sql has-status?) " AS client_error_count,"
           " " (-status-known-sql has-status?) " AS status_known_count,"
           " " (-status-known-rows-sql has-status?) " AS status_known_rows,"
-          " " (-missing-route-sum-sql fields) " AS missing_route_requests,"
-          " " (-missing-route-rows-sql fields) " AS missing_route_rows,"
+          " " (-missing-operation-sum-sql fields) " AS missing_operation_requests,"
+          " " (-missing-operation-rows-sql fields) " AS missing_operation_rows,"
           " COUNT(\"hist.count\") AS hist_count_rows"
           (when include-hist-counts?
             ", list(\"hist.counts\") AS hist_counts")))))
@@ -245,7 +261,8 @@
       duckdb
       [(str "SELECT " (-bucket-sql bucket-ms) " AS bucket,"
             " COALESCE(SUM(\"hist.count\"), 0) AS request_count,"
-            " " (-error-5xx-sql has-status?) " AS error_5xx_count,"
+            " " (-error-sql has-status?) " AS error_count,"
+            " " (-client-error-sql has-status?) " AS client_error_count,"
             " " (-status-known-sql has-status?) " AS status_known_count,"
             " list(\"hist.counts\") AS hist_counts"
             " FROM o11ylite.metrics "
@@ -263,7 +280,8 @@
       [(str "SELECT " method-sql " AS method,"
             " " route-sql " AS route,"
             " COALESCE(SUM(\"hist.count\"), 0) AS request_count,"
-            " " (-error-5xx-sql has-status?) " AS error_5xx_count,"
+            " " (-error-sql has-status?) " AS error_count,"
+            " " (-client-error-sql has-status?) " AS client_error_count,"
             " " (-status-known-sql has-status?) " AS status_known_count,"
             " list(\"hist.counts\") AS hist_counts"
             " FROM o11ylite.metrics "
@@ -344,78 +362,107 @@
   [v]
   (when (number? v) (.doubleValue ^Number v)))
 
+(defn- -http-only-protocols?
+  [protocols]
+  (= ["http"] (vec (sort protocols))))
+
+(defn- -with-compat-error
+  "Deprecated HTTP 5xx aliases retained until the Services UI migrates.
+   Only populated when the source protocols are exactly HTTP so RPC/span
+   errors are never mislabeled as 5xx."
+  [item protocols]
+  (assoc item
+         :error_5xx_count (when (-http-only-protocols? protocols)
+                            (:error_count item))
+         :error_5xx_ratio (when (-http-only-protocols? protocols)
+                            (:error_rate item))))
+
+(defn- -compat-metric
+  "Deprecated top-level metric descriptor retained until the Services UI
+   migrates to provenance."
+  [provenance]
+  {:name (or (first (:metrics provenance))
+             (when (= "spans" (:source provenance)) "server_spans"))
+   :unit (:latency_unit provenance)})
+
+(defn- -compat-coverage
+  "Deprecated coverage aliases retained until the Services UI migrates."
+  [coverage]
+  (assoc coverage
+         :server_metric (some? (:source coverage))
+         :route_attrs (:operation_attrs coverage)
+         :status_codes (:error_status coverage)))
+
 (defn- -quantiles
-  "Compute p50/p90/p99 from stored bucket counts + metric metadata boundaries."
+  "Compute p50/p90/p99 in seconds from stored bucket counts and boundaries."
   [metric-meta hist-counts]
-  (let [row {:hist_counts hist-counts}]
-    (reduce
-      (fn [acc agg]
-        (let [result (first (histogram-query/rows->quantiles [row] metric-meta agg))]
-          (assoc acc (keyword (str "latency_" agg)) (-double (:value result)))))
-      {}
-      ["p50" "p90" "p99"])))
+  (let [factor (red/duration-unit-factor (:unit metric-meta))
+        raw (reduce
+              (fn [acc agg]
+                (let [result (first (histogram-query/rows->quantiles
+                                      [{:hist_counts hist-counts}]
+                                      metric-meta
+                                      agg))]
+                  (assoc acc (keyword (str "latency_" agg))
+                         (-double (:value result)))))
+              {}
+              ["p50" "p90" "p99"])]
+    (red/scale-quantiles raw factor)))
+
+(defn- -quantiles-from-merged
+  "Compute p50/p90/p99 in seconds from one already-merged count vector."
+  [metric-meta merged-counts]
+  (let [factor (red/duration-unit-factor (:unit metric-meta))]
+    (red/scale-quantiles
+      (histogram-query/quantiles-from-merged-counts metric-meta merged-counts)
+      factor)))
+
+(defn- -operation-coverage
+  [fields row-count request-count missing-operation-requests missing-operation-rows]
+  (let [fields-present? (and (-has-field? fields method-field)
+                             (-has-field? fields route-field))
+        known-count (when (some? request-count)
+                      (- request-count (or missing-operation-requests 0)))
+        known-rows (when (some? row-count)
+                     (- row-count (or missing-operation-rows 0)))]
+    (red/attribute-coverage fields-present?
+                            row-count
+                            request-count
+                            known-count
+                            known-rows)))
 
 (defn- -status-coverage
   [has-status? row-count request-count status-known-count status-known-rows]
+  (red/attribute-coverage has-status?
+                          row-count
+                          request-count
+                          status-known-count
+                          status-known-rows))
+
+(defn- -group-status-coverage
+  [requests status-known-count]
   (cond
-    (not has-status?) "missing"
-    (pos? request-count)
-    (cond
-      (or (nil? status-known-count) (zero? status-known-count)) "missing"
-      (>= status-known-count request-count) "complete"
-      :else "partial")
-    (pos? row-count)
-    (cond
-      (or (nil? status-known-rows) (zero? status-known-rows)) "missing"
-      (>= status-known-rows row-count) "complete"
-      :else "partial")
-    :else "missing"))
-
-(defn- -route-coverage
-  [fields row-count request-count missing-route-requests missing-route-rows]
-  (let [has-route? (-has-field? fields route-field)
-        has-method? (-has-field? fields method-field)]
-    (cond
-      (and (not has-route?) (not has-method?)) "missing"
-      (pos? request-count)
-      (cond
-        (zero? missing-route-requests) "complete"
-        (>= missing-route-requests request-count) "missing"
-        :else "partial")
-      (pos? row-count)
-      (cond
-        (zero? missing-route-rows) "complete"
-        (>= missing-route-rows row-count) "missing"
-        :else "partial")
-      :else (if (and has-route? has-method?) "complete" "missing"))))
-
-(defn- -error-summary
-  [requests status-known-count error-5xx-count]
-  (when (and (some? status-known-count) (pos? status-known-count))
-    (let [error-count (-long error-5xx-count)]
-      {:error_5xx_count error-count
-       :error_5xx_ratio (when (and (some? error-count) (pos? requests))
-                          (/ (double error-count) requests))})))
+    (not (pos? requests)) "missing"
+    (or (nil? status-known-count) (zero? status-known-count)) "missing"
+    (>= status-known-count requests) "complete"
+    :else "partial"))
 
 (defn- -summary-metrics-with-quantiles
-  [row duration-ms quantiles]
+  [row duration-ms quantiles status-coverage]
   (let [requests (or (-long (:request_count row)) 0)
-        status-known (-long (:status_known_count row))
-        error-summary (-error-summary requests status-known (:error_5xx_count row))]
-    (merge
-      {:requests requests
-       :request_rate (when (pos? duration-ms)
-                       (/ (double requests) (/ (double duration-ms) 1000.0)))
-       :error_5xx_count nil
-       :error_5xx_ratio nil}
-      error-summary
-      quantiles)))
+        error-fields (red/error-metrics requests
+                                        (-long (:error_count row))
+                                        (-long (:client_error_count row))
+                                        status-coverage)]
+    (red/summary-metrics requests duration-ms quantiles error-fields)))
 
 (defn- -summary-metrics
-  [metric-meta row duration-ms]
-  (-summary-metrics-with-quantiles row
-                                   duration-ms
-                                   (-quantiles metric-meta (:hist_counts row))))
+  [metric-meta row duration-ms status-coverage]
+  (-summary-metrics-with-quantiles
+    row
+    duration-ms
+    (-quantiles metric-meta (:hist_counts row))
+    status-coverage))
 
 (defn- -bucket-point
   [metric-meta row {:keys [start end bucket_ms]}]
@@ -424,43 +471,38 @@
                                      (max start bucket-ts)))
         requests (or (-long (:request_count row)) 0)
         status-known (-long (:status_known_count row))
-        error-summary (-error-summary requests status-known (:error_5xx_count row))]
-    (merge
-      {:timestamp bucket-ts
-       :requests requests
-       :request_rate (when (pos? bucket-duration-ms)
-                       (/ (double requests) (/ (double bucket-duration-ms) 1000.0)))
-       :error_5xx_count nil
-       :error_5xx_ratio nil}
-      error-summary
-      (-quantiles metric-meta (:hist_counts row)))))
+        error-fields (red/error-metrics requests
+                                        (-long (:error_count row))
+                                        (-long (:client_error_count row))
+                                        (-group-status-coverage requests status-known))]
+    (-with-compat-error
+      (merge
+        {:timestamp bucket-ts
+         :requests requests
+         :request_rate (when (pos? bucket-duration-ms)
+                         (/ (double requests) (/ (double bucket-duration-ms) 1000.0)))}
+        error-fields
+        (-quantiles metric-meta (:hist_counts row)))
+      ["http"])))
 
 (defn- -endpoint
   [metric-meta row duration-ms]
   (let [requests (or (-long (:request_count row)) 0)
         status-known (-long (:status_known_count row))
-        error-summary (-error-summary requests status-known (:error_5xx_count row))]
-    (merge
-      {:method (let [m (:method row)] (when-not (empty? m) m))
-       :route (let [r (:route row)] (when-not (empty? r) r))
-       :requests requests
-       :request_rate (when (pos? duration-ms)
-                       (/ (double requests) (/ (double duration-ms) 1000.0)))
-       :error_5xx_count nil
-       :error_5xx_ratio nil}
-      error-summary
-      (-quantiles metric-meta (:hist_counts row)))))
-
-(defn- -empty-summary
-  [metric-meta]
-  {:requests nil
-   :request_rate nil
-   :error_5xx_count nil
-   :error_5xx_ratio nil
-   :latency_p50 nil
-   :latency_p90 nil
-   :latency_p99 nil
-   :latency_unit (:unit metric-meta)})
+        error-fields (red/error-metrics requests
+                                        (-long (:error_count row))
+                                        (-long (:client_error_count row))
+                                        (-group-status-coverage requests status-known))]
+    (-with-compat-error
+      (merge
+        {:method (let [m (:method row)] (when-not (empty? m) m))
+         :route (let [r (:route row)] (when-not (empty? r) r))
+         :requests requests
+         :request_rate (when (pos? duration-ms)
+                         (/ (double requests) (/ (double duration-ms) 1000.0)))}
+        error-fields
+        (-quantiles metric-meta (:hist_counts row)))
+      ["http"])))
 
 (defn- -display-window
   "Bucket-aligned window covering [start, end), always at least one bucket."
@@ -476,13 +518,13 @@
      :bucket_ms bucket-ms}))
 
 (defn- -issues
-  [status server-metric? route-attrs status-codes traces logs]
+  [status source operation-coverage error-coverage traces logs]
   (cond-> []
     (= status "no_data") (conj "no_data")
     (= status "missing_server_metric") (conj "missing_server_metric")
     (= status "stale") (conj "stale")
-    (and server-metric? (not= route-attrs "complete")) (conj "missing_route_attrs")
-    (and server-metric? (not= status-codes "complete")) (conj "missing_status_codes")
+    (and source (not= operation-coverage "complete")) (conj "missing_operation_attrs")
+    (and source (not= error-coverage "complete")) (conj "missing_error_status")
     (not traces) (conj "missing_traces")
     (not logs) (conj "missing_logs")))
 
@@ -558,43 +600,48 @@
         last-ts (or (-long last-telemetry)
                     (:last_ts metrics-row)
                     (:last_ts events-row))
-        route-attrs (when server-metric?
-                      (-route-coverage fields
-                                       row-count
-                                       request-count
-                                       (or (-long (:missing_route_requests server-row)) 0)
-                                       (or (-long (:missing_route_rows server-row)) 0)))
-        status-codes (when server-metric?
+        source (when server-metric? "metrics")
+        operation-attrs (when server-metric?
+                          (-operation-coverage fields
+                                               row-count
+                                               request-count
+                                               (or (-long (:missing_operation_requests server-row)) 0)
+                                               (or (-long (:missing_operation_rows server-row)) 0)))
+        error-status (when server-metric?
                        (-status-coverage (-has-field? fields status-field)
                                          row-count
                                          request-count
                                          (-long (:status_known_count server-row))
                                          (-long (:status_known_rows server-row))))
         quantiles (when server-metric?
-                    (histogram-query/quantiles-from-merged-counts
-                      metric-meta
-                      merged-hist-counts))
+                    (-quantiles-from-merged metric-meta merged-hist-counts))
         summary (if server-metric?
-                  (assoc (-summary-metrics-with-quantiles server-row duration-ms quantiles)
-                         :latency_unit (:unit metric-meta))
-                  (-empty-summary metric-meta))]
+                  (-summary-metrics-with-quantiles server-row duration-ms quantiles error-status)
+                  (red/empty-summary))
+        provenance (if server-metric?
+                     (red/metric-provenance http-protocol
+                                            server-request-metric
+                                            (:unit metric-meta))
+                     red/no-source-provenance)]
     (when status
       {:name service-name
-       :summary summary
-       :coverage {:status status
-                  :server_metric server-metric?
-                  :traces traces?
-                  :logs logs?
-                  :has_metrics other-metrics?
-                  :route_attrs route-attrs
-                  :status_codes status-codes
-                  :last_activity_at last-ts
-                  :issues (-issues status
-                                   server-metric?
-                                   route-attrs
-                                   status-codes
-                                   traces?
-                                   logs?)}
+       :summary (-with-compat-error summary (:protocols provenance))
+       :provenance provenance
+       :coverage (-compat-coverage
+                   {:status status
+                    :source source
+                    :traces traces?
+                    :logs logs?
+                    :has_metrics other-metrics?
+                    :operation_attrs operation-attrs
+                    :error_status error-status
+                    :last_activity_at last-ts
+                    :issues (-issues status
+                                     source
+                                     operation-attrs
+                                     error-status
+                                     traces?
+                                     logs?)})
        :last_telemetry_at last-ts})))
 
 ;; ---------------------------------------------------------
@@ -604,10 +651,11 @@
   "Build the Service overview for `service` over [start, end) epoch ms.
 
    `bucket-ms` defaults to the standard metrics query bucket selection.
-   Returns a map with :service, :window, :metric, :coverage, :summary,
-   :series, :endpoints, and :latest_trace (when traces exist). Returns nil
-   when the service is unknown (no telemetry in the window, no historical
-   data, and not in the service catalog)."
+   Returns a map with :service, :window, :definitions, :provenance, :coverage,
+   :summary, :series, :endpoints, deprecated compatibility fields (:metric and
+   HTTP 5xx error aliases), and :latest_trace (when traces exist).
+   Returns nil when the service is unknown (no telemetry in the window, no
+   historical data, and not in the service catalog)."
   [duckdb sqlite service start end bucket-ms]
   (let [bucket-ms (or bucket-ms (query-util/select-bucket-ms (- end start)))
         fields (schema/fetch-metrics-field-names duckdb)
@@ -632,22 +680,27 @@
                        (when-let [trace-row (-latest-trace-query duckdb service start end)]
                          {:trace_id (:trace_id trace-row)
                           :timestamp (-long (:timestamp trace-row))}))
-        metric-info {:name server-request-metric
-                     :unit (:unit metric-meta)}
+        provenance (if server-metric?
+                     (red/metric-provenance http-protocol
+                                            server-request-metric
+                                            (:unit metric-meta))
+                     red/no-source-provenance)
         base {:service service
               :window (-display-window start end bucket-ms)
-              :metric metric-info
+              :definitions red/definitions
+              :provenance provenance
+              :metric (-compat-metric provenance)
               :latest_trace latest-trace}]
     (if server-metric?
       (let [window-duration-ms (- end start)
             row-count (or (-long (:row_count summary-row)) 0)
             request-count (or (-long (:request_count summary-row)) 0)
-            route-attrs (-route-coverage fields
-                                         row-count
-                                         request-count
-                                         (or (-long (:missing_route_requests summary-row)) 0)
-                                         (or (-long (:missing_route_rows summary-row)) 0))
-            status-codes (-status-coverage has-status?
+            operation-attrs (-operation-coverage fields
+                                                 row-count
+                                                 request-count
+                                                 (or (-long (:missing_operation_requests summary-row)) 0)
+                                                 (or (-long (:missing_operation_rows summary-row)) 0))
+            error-status (-status-coverage has-status?
                                            row-count
                                            request-count
                                            (-long (:status_known_count summary-row))
@@ -655,17 +708,24 @@
             last-activity (max (or metrics-last-ts 0)
                                (or event-last-ts 0))]
         (assoc base
-               :coverage {:status "ok"
-                          :server_metric true
-                          :traces traces?
-                          :logs logs?
-                          :has_metrics other-metrics?
-                          :route_attrs route-attrs
-                          :status_codes status-codes
-                          :last_activity_at (when (pos? last-activity) last-activity)
-                          :issues (-issues "ok" true route-attrs status-codes traces? logs?)}
-               :summary (assoc (-summary-metrics metric-meta summary-row window-duration-ms)
-                               :latency_unit (:unit metric-meta))
+               :coverage (-compat-coverage
+                           {:status "ok"
+                            :source "metrics"
+                            :traces traces?
+                            :logs logs?
+                            :has_metrics other-metrics?
+                            :operation_attrs operation-attrs
+                            :error_status error-status
+                            :last_activity_at (when (pos? last-activity) last-activity)
+                            :issues (-issues "ok"
+                                             "metrics"
+                                             operation-attrs
+                                             error-status
+                                             traces?
+                                             logs?)})
+               :summary (-with-compat-error
+                          (-summary-metrics metric-meta summary-row window-duration-ms error-status)
+                          ["http"])
                :series (mapv #(-bucket-point metric-meta %
                                              {:start start
                                               :end end
@@ -692,16 +752,17 @@
                                   (when (pos? v) v))
                                 :else nil)]
             (assoc base
-                   :coverage {:status status
-                              :server_metric false
-                              :traces traces?
-                              :logs logs?
-                              :has_metrics other-metrics?
-                              :route_attrs nil
-                              :status_codes nil
-                              :last_activity_at last-activity
-                              :issues (-issues status false nil nil traces? logs?)}
-                   :summary (-empty-summary metric-meta)
+                   :coverage (-compat-coverage
+                               {:status status
+                                :source nil
+                                :traces traces?
+                                :logs logs?
+                                :has_metrics other-metrics?
+                                :operation_attrs nil
+                                :error_status nil
+                                :last_activity_at last-activity
+                                :issues (-issues status nil nil nil traces? logs?)})
+                   :summary (-with-compat-error (red/empty-summary) [])
                    :series []
                    :endpoints [])))))))
 
@@ -710,8 +771,9 @@
    [start, end) epoch ms.
 
    Runs a fixed number of grouped queries rather than one detail query per
-   service. Returns {:window {:start_ms start :end_ms end} :services [...]}
-   sorted by service name. Each entry carries :name, :summary, :coverage and
+   service. Returns {:window {:start_ms start :end_ms end}
+   :definitions {...} :services [...]} sorted by service name.
+   Each entry carries :name, :summary, :provenance, :coverage and
    :last_telemetry_at. Services without server histogram data get nil summary
    values rather than fabricated zeroes."
   [duckdb sqlite start end]
@@ -754,6 +816,7 @@
                            :duration-ms duration-ms}))
                       service-names)]
     {:window {:start_ms start :end_ms end}
+     :definitions red/definitions
      :services (vec entries)}))
 
 ;; ---------------------------------------------------------
