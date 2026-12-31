@@ -141,7 +141,7 @@
      (api.events/routes {:duckdb duckdb-reader :blocked-fields blocked-fields})
      (api.metrics/routes {:sqlite sqlite})
      (api.query/routes {:duckdb duckdb-reader :sqlite sqlite})
-     (api.services/routes {:sqlite sqlite})]))
+     (api.services/routes {:sqlite sqlite :duckdb duckdb-reader})]))
 
 (defn otlp-routes
   "OTLP HTTP routes - raw body handling, no JSON parsing middleware.

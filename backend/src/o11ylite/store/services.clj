@@ -50,6 +50,19 @@
        (remove #(str/blank? (:name %)))
        vec))
 
+(defn get-service
+  "Get a single registered service by name, or nil.
+   Returns {:name :first_seen_at :updated_at :last_seen_at}."
+  [sqlite service]
+  (first
+    (jdbc/execute!
+      sqlite
+      ["SELECT service AS name, first_seen_at, updated_at, last_seen_at
+        FROM service_metadata
+        WHERE service = ?"
+       service]
+      {:builder-fn rs/as-unqualified-lower-maps})))
+
 (defn upsert-services!
   "Insert any services not yet in service_metadata, bumping last_seen_at for
    all supplied services (new and existing). `services` is a collection of
