@@ -109,4 +109,6 @@ kubectl port-forward svc/o11ylite 8080:80
 
 ### Collecting telemetry
 
-To collect logs, metrics, and traces from your cluster workloads into O11yLite, see the [Kubernetes OpenTelemetry Setup](kubernetes-otel-setup.md) guide.
+To collect logs, traces, and infrastructure metrics from your cluster workloads into O11yLite, see the [Kubernetes OpenTelemetry Setup](kubernetes-otel-setup.md) guide. That collector setup does not generate application HTTP server RED metrics for the Services page.
+
+To populate the Services page for uninstrumented applications, use [OBI](kubernetes-otel-setup.md#application-red-metrics-with-obi). Applications that already emit the server-side `http.server.request.duration` histogram through an OpenTelemetry SDK can also populate the Services page without OBI.

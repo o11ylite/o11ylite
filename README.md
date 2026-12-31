@@ -16,6 +16,7 @@ https://github.com/user-attachments/assets/1f10f1a1-c412-438a-bc3c-178ceaef5ef3
 - **Automatic schema evolution.** New fields in your telemetry automatically become queryable columns. No manual schema management.
 - **DuckDB + DuckLake.** Telemetry stored as open Parquet files. Fast analytical queries, no heavy infrastructure.
 - **Explore.** Query and visualize traces, logs, and metrics with a built-in query builder and trace waterfall view.
+- **Services.** Request rate, 5xx ratio, latency, and per-endpoint breakdown for your services, with telemetry coverage from server-side HTTP metrics. Add [OBI](docs/kubernetes-otel-setup.md#application-red-metrics-with-obi) for zero-code HTTP instrumentation.
 - **Alert Rules.** Define alert rules with Alertmanager-compatible webhook notifications.
 - **Notebooks.** Compose and share investigative workflows combining queries and notes.
 - **Agent native.** A built-in [MCP server](docs/agent-native.md#mcp-server) with OAuth, plus an [agent skill package](docs/agent-native.md), let LLM agents query telemetry, manage alerts, and edit notebooks out of the box.
@@ -44,7 +45,7 @@ Then:
 ## Documentation
 
 - [Installation](docs/installation.md) — Docker and Helm chart setup
-- [Kubernetes OpenTelemetry Setup](docs/kubernetes-otel-setup.md) — Collect logs, traces, and metrics from your Kubernetes cluster
+- [Kubernetes OpenTelemetry Setup](docs/kubernetes-otel-setup.md) — Collect logs, traces, and infrastructure metrics, with OBI for HTTP server RED metrics
 - [Authentication](docs/authentication.md) — OIDC setup, API keys, and scopes
 - [Agent Native](docs/agent-native.md) — First-class interface for LLM agents
 - [FAQ](docs/faq.md) — Frequently asked questions
