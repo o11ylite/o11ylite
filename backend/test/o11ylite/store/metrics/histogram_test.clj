@@ -30,6 +30,26 @@
     (is (nil? (histogram/merge-bucket-counts [10 20] nil)))
     (is (nil? (histogram/merge-bucket-counts [10 20] [[1 2]])))))
 
+(deftest rebucket-counts-test
+  (testing "identical boundaries preserve counts exactly"
+    (is (= [4.0 8.0 4.0 4.0]
+           (histogram/rebucket-counts [10 20 30] [4 8 4 4] [10 20 30]))))
+
+  (testing "finer target boundaries split finite buckets uniformly"
+    (is (= [4.0 4.0 4.0 4.0 4.0]
+           (histogram/rebucket-counts
+             [10 20 30] [4 8 4 4] [10 15 20 30]))))
+
+  (testing "zero boundary and open-ended bucket handling"
+    (is (= [0.0 5.0 5.0 0.0 0.0]
+           (histogram/rebucket-counts
+             [0 10 20] [0 10 0 0] [0 5 10 20]))))
+
+  (testing "invalid inputs return nil"
+    (is (nil? (histogram/rebucket-counts [10 20] [1 2] [10 20])))
+    (is (nil? (histogram/rebucket-counts [] [1] [10])))
+    (is (nil? (histogram/rebucket-counts [10] [1 2] [])))))
+
 ;; ---------------------------------------------------------
 ;; Quantile Interpolation
 
@@ -86,6 +106,18 @@
     (is (histogram-query/percentile-agg? "p50"))
     (is (histogram-query/percentile-agg? "p99"))
     (is (not (histogram-query/percentile-agg? "avg")))))
+
+(deftest rows->merged-counts-test
+  (testing "merges valid stored hist.counts rows and ignores malformed ones"
+    (is (= [4 6 8 10]
+           (histogram-query/rows->merged-counts
+             [{:hist_counts [[1 2 3 4]]}
+              {:hist_counts [[3 4 5 6]]}
+              {:hist_counts [[1 2]]}
+              {:hist_counts nil}]
+             [10 20 30])))
+    (is (nil? (histogram-query/rows->merged-counts
+                [{:hist_counts [[1 2]]}] [10 20 30])))))
 
 (deftest quantiles-from-merged-counts-test
   (testing "computes all percentiles from one merged count vector"

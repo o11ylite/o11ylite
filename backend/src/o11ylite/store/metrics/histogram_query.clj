@@ -66,6 +66,19 @@
             rows)
       [])))
 
+(defn rows->merged-counts
+  "Convert and merge stored hist.counts lists from query rows using the
+   metric's explicit boundaries. Each row's `:hist_counts` value is a list of
+   count vectors (from `list(hist.counts)`); nil or mismatched count vectors
+   are ignored. Returns nil when no valid counts remain."
+  [rows boundaries]
+  (histogram/merge-bucket-counts
+    boundaries
+    (mapcat (fn [row]
+              (or (some-> (:hist_counts row) -duckdb-array->clj)
+                  []))
+            rows)))
+
 (defn quantiles-from-merged-counts
   "Compute all supported percentile values from one already-merged bucket count
    vector using stored metadata boundaries.

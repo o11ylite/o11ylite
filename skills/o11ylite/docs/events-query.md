@@ -21,38 +21,73 @@ All endpoints require `Authorization: Bearer <token>`.
 `GET /api/services/:service/overview?start=<epoch_ms>&end=<epoch_ms>&bucket_ms=<optional>`
 
 Returns RED (Rate, Errors, Duration) signals derived from
-`http.server.request.duration`:
+protocol server metrics, falling back to server spans when no supported server
+metric exists for the service in the window:
 
-- `summary`, `series`, and `endpoints` carry `requests`, `request_rate`
+- `summary`, `series`, and `operations` carry `requests`, `request_rate`
   (requests/second), `error_count`, `error_rate`, `client_error_count`,
   `client_error_rate`, and `latency_p50` / `latency_p90` / `latency_p99`
   in seconds (`latency_unit: "s"`; source units such as `ms` are converted).
-- **Request rate** is one count per inbound HTTP server request.
-- **Error rate** counts failed server requests: HTTP 5xx responses. HTTP 4xx
-  responses are reported separately as `client_error_count` /
-  `client_error_rate` and are excluded from Error rate. Application errors
-  from logs/exceptions are a separate signal and are never mixed into Error
-  rate. When `error_status` coverage is `partial` or `missing`, or there are
-  no requests, error fields are `null` (never a fabricated zero).
-- **Latency** is server-side request latency from the same source as Request
-  rate; client latency is excluded. Quantiles come from histogram buckets.
+- **Sources / priority:** protocol server metrics first —
+  `http.server.request.duration` (HTTP), `rpc.server.call.duration` and its
+  alias `rpc.server.duration` (RPC/gRPC); at most one metric per protocol is
+  selected so aliases cannot double count. If no supported server metric
+  histogram exists for the service/window, server spans (`span.kind = server`)
+  are used. Client/internal spans and client metrics are excluded, and
+  metrics and spans are never summed together.
+- **Request rate** is one count per inbound server request or operation.
+  Span-fallback counts are sampled observations; `provenance.sampling` is
+  `sampled`, `provenance.approximate` is `true`, and counts are not
+  extrapolated.
+- **Error rate** counts failed server requests:
+  - HTTP: 5xx responses are server errors; 4xx responses are reported
+    separately as `client_error_count` / `client_error_rate` and excluded
+    from Error rate.
+  - RPC/gRPC: any non-OK status (`rpc.response.status_code` or
+    `rpc.grpc.status_code`; `0` / `OK` is success) is a failed request.
+  - Server-span fallback: uses HTTP response status, then RPC status, when
+    present regardless of operation attributes; otherwise
+    `span.status_code = ERROR` counts as a failed request.
+  - Application errors from logs/exceptions are a separate signal and are
+    never mixed into Error rate. When `error_status` coverage is `partial` or
+    `missing`, or there are no requests, error fields are `null` (never a
+    fabricated zero).
+- **Latency** is server-side request latency from the same source hierarchy
+  as Request rate; client latency is excluded. Metric quantiles use explicit
+  histogram buckets (protocol histograms with different boundaries are merged
+  onto the union of boundaries); span fallback uses sampled span durations in
+  seconds.
 - `definitions` repeats the request/error/latency rules and exclusions so
   the UI and agents can explain how each signal is calculated.
-- `provenance` records where data came from: `source` (`metrics`), `protocols`,
-  `metrics`, `sampling` (`complete`), `approximate`, `latency_unit`, and
-  `source_latency_units`.
+- `provenance` records where data came from: `source` (`metrics` or `spans`),
+  `protocols`,
+  `metrics`, `sampling` (`complete` or `sampled`), `approximate`,
+  `latency_unit`, `source_latency_units`, and per-signal
+  `request_source` / `error_source` / `latency_source`.
 - `coverage.status`: `ok`, `no_data`, `missing_server_metric`, or `stale`.
-- `coverage.source`: `metrics` (or `null` when no request source exists).
+- `coverage.source`: `metrics`, `spans`, or `null` when no request source
+  exists.
 - `coverage.traces` / `coverage.logs`: presence of spans/logs in the window.
 - `coverage.has_metrics`: any metric rows in the window (mixed-signal labels).
 - `coverage.operation_attrs` / `coverage.error_status`: `complete`, `partial`,
   or `missing` (or `null` when there is no request source).
 - `coverage.last_activity_at` and `coverage.issues`.
 
-`endpoints` are grouped by `http.request.method` + `http.route`. Values that
-cannot be derived are `null` (never fabricated zero). Responses include
-`latest_trace` when spans exist; unknown services return 404
-`service_not_found`.
+`operations` generalize endpoint grouping with `protocol`, `operation`, and
+protocol identity fields:
+- HTTP: `http_method` + `http_route`, `operation` = `METHOD route` (metrics
+  use `http.request.method` + `http.route`; spans use HTTP semantic attrs).
+- RPC: `rpc_service` + `rpc_method`, `operation` = `service/method`.
+- Other server spans: `span_name` = span name fallback.
+Operations are grouped only by the applicable identity fields for their
+protocol, so span names do not split HTTP/RPC operations.
+
+Values that cannot be derived are `null` (never fabricated zero). Responses
+include `latest_trace` when spans exist; unknown services return 404
+`service_not_found`. Deprecated compatibility fields (`metric`, `endpoints`,
+`coverage.server_metric` / `route_attrs` / `status_codes`, and HTTP-only
+`error_5xx_*` aliases) are still returned until the Services UI migration
+completes.
 
 ### Batch service summary
 
@@ -63,11 +98,12 @@ Returns one response for all discoverable services over the range:
 `summary` uses the same RED fields and units as the detail overview
 (`requests`, `request_rate`, `error_count`, `error_rate`,
 `client_error_count`, `client_error_rate`, latency quantiles in seconds).
-Services without `http.server.request.duration` histogram data have `null`
-summary values. `coverage.status` distinguishes `ok`, `missing_server_metric`,
-`stale`, and `no_data`, with `source`, `traces`/`logs`/`has_metrics`,
-`operation_attrs`, and `error_status` fields; `last_telemetry_at` is the
-latest stored metric/event timestamp for the service (or `null`).
+Protocol server metrics are preferred, with server-span fallback per service;
+services with neither source have `null` summary values. `coverage.status`
+distinguishes `ok`, `missing_server_metric`, `stale`, and `no_data`, with
+`source`, `traces`/`logs`/`has_metrics`, `operation_attrs`, and `error_status`
+fields; `last_telemetry_at` is the latest stored metric/event timestamp for
+the service (or `null`).
 
 ---
 

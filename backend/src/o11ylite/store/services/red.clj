@@ -23,12 +23,11 @@
    can explain how each signal is calculated and what is excluded."
   {:request
    {:name "Request rate"
-    :definition "One count per inbound HTTP server request."
-    :source "http.server.request.duration histogram count"
-    :source_priority ["server_metrics"]}
+    :definition "One count per inbound server request or operation. Protocol server metrics are preferred; server spans are used only when no supported server metrics exist for the service in the window. Client spans are excluded. Span counts are sampled and are not extrapolated."
+    :source_priority ["protocol_server_metrics" "server_spans"]}
    :error
    {:name "Error rate"
-    :definition "Failed server requests. HTTP 5xx responses count as errors; HTTP 4xx responses are client errors and are excluded from Error rate. Application errors from logs or exceptions are a separate signal and are not included."
+    :definition "Failed server requests. HTTP 5xx responses and non-OK RPC/gRPC statuses count as errors; HTTP 4xx responses are client errors and are excluded from Error rate. Server spans use HTTP response status, then RPC status, when present regardless of operation attributes; otherwise span.status_code = ERROR counts as a failed request. Application errors from logs or exceptions are a separate signal and are not included."
     :rules [{:protocol "http"
              :attribute "http.response.status_code"
              :match "5xx"
@@ -36,16 +35,25 @@
             {:protocol "http"
              :attribute "http.response.status_code"
              :match "4xx"
-             :class "client_error"}]
+             :class "client_error"}
+            {:protocol "rpc"
+             :attributes ["rpc.response.status_code" "rpc.grpc.status_code"]
+             :match "not_ok"
+             :class "server_error"}
+            {:protocol "span"
+             :attribute "span.status_code"
+             :match "error"
+             :class "server_error"
+             :fallback true}]
+    :span_fallback_rule "Server spans use HTTP response status, then RPC status, when present regardless of operation attributes; otherwise span.status_code = ERROR counts as a failed request."
     :client_errors_excluded true
     :application_errors_included false}
    :latency
    {:name "Request latency"
-    :definition "Server-side HTTP request latency from the same source as request rate. Client latency is excluded."
+    :definition "Server-side request latency from the same source as request rate. Client latency is excluded. Metric histograms use explicit bucket boundaries; the server-span fallback uses sampled span durations."
     :unit latency-unit
     :quantiles ["p50" "p90" "p99"]
-    :source "http.server.request.duration histogram buckets"
-    :source_priority ["server_metrics"]}})
+    :source_priority ["protocol_server_metrics" "server_spans"]}})
 
 ;; ---------------------------------------------------------
 ;; Units
@@ -129,6 +137,43 @@
        :latency_p90 nil
        :latency_p99 nil})))
 
+(defn merged-quantiles
+  "Compute p50/p90/p99 in seconds from one or more histograms whose boundaries
+   are already normalized to seconds. Each source is
+   {:boundaries [...] :counts [...]}. Multiple histograms are merged onto the
+   sorted union of boundaries; finite buckets are rebucketed uniformly.
+   Invalid sources are ignored; returns nil quantiles when none remain."
+  [sources]
+  (let [valid (->> sources
+                   (filter (fn [{:keys [boundaries counts]}]
+                             (and (seq boundaries)
+                                  (seq counts)
+                                  (= (inc (count boundaries)) (count counts)))))
+                   vec)]
+    (cond
+      (empty? valid)
+      {:latency_p50 nil
+       :latency_p90 nil
+       :latency_p99 nil}
+
+      (= 1 (count valid))
+      (quantiles-from-counts (:boundaries (first valid))
+                             (:counts (first valid))
+                             latency-unit)
+
+      :else
+      (let [common (vec (sort (distinct (mapcat :boundaries valid))))
+            merged (reduce
+                     (fn [acc {:keys [boundaries counts]}]
+                       (let [rebucketed (histogram/rebucket-counts
+                                          boundaries counts common)]
+                         (if rebucketed
+                           (mapv + acc rebucketed)
+                           acc)))
+                     (vec (repeat (inc (count common)) 0.0))
+                     valid)]
+        (quantiles-from-counts common merged latency-unit)))))
+
 ;; ---------------------------------------------------------
 ;; Coverage and Error Shaping
 
@@ -208,25 +253,49 @@
 
 (defn provenance
   "Build the RED provenance map for a service overview or summary entry."
-  [{:keys [source protocols metrics sampling approximate source-latency-units]}]
+  [{:keys [source protocols metrics sampling approximate source-latency-units
+           request-source error-source latency-source]}]
   {:source source
    :protocols (vec (sort (or protocols [])))
    :metrics (vec (or metrics []))
    :sampling (or sampling "unknown")
    :approximate (boolean approximate)
    :latency_unit latency-unit
-   :source_latency_units (vec (remove nil? source-latency-units))})
+   :source_latency_units (vec (distinct (remove nil? source-latency-units)))
+   :request_source request-source
+   :error_source error-source
+   :latency_source latency-source})
 
 (defn metric-provenance
-  "Build provenance for metric-backed RED signals."
-  [protocol metric-name unit]
+  "Build provenance for one or more metric adapters."
+  [adapters]
+  (let [adapters (vec adapters)
+        metric-names (mapv :metric-name adapters)]
+    (provenance
+      {:source "metrics"
+       :protocols (mapv :protocol adapters)
+       :metrics metric-names
+       :sampling "complete"
+       :approximate false
+       :source-latency-units (mapv :source-unit adapters)
+       :request-source (str/join ", " metric-names)
+       :error-source (str/join ", " (distinct (map :error-source adapters)))
+       :latency-source (str/join ", " metric-names)})))
+
+(defn span-provenance
+  "Build provenance for server-span fallback signals. Span counts are
+   sampled and not extrapolated."
+  [protocols]
   (provenance
-    {:source "metrics"
-     :protocols [protocol]
-     :metrics [metric-name]
-     :sampling "complete"
-     :approximate false
-     :source-latency-units [(source-duration-unit unit)]}))
+    {:source "spans"
+     :protocols protocols
+     :metrics []
+     :sampling "sampled"
+     :approximate true
+     :source-latency-units ["ms"]
+     :request-source "server_spans"
+     :error-source "server_span_status"
+     :latency-source "server_spans"}))
 
 (def no-source-provenance
   "Provenance for services with no supported request source in the window."
