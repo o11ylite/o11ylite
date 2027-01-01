@@ -238,7 +238,7 @@ export function signalInfo(
       }
       if (coverage.error_status !== "complete") {
         details.push(
-          `Error status coverage is ${coverage.error_status ?? "unknown"}; error count and rate are shown as —.`,
+          `Error status is ${coverage.error_status ?? "unknown"}; error count and rate are shown as —.`,
         )
       }
       return { ...info, details: [...details, ...info.details] }
@@ -276,7 +276,7 @@ export function summarizeError(
 ): { value: string; detail: string; secondary?: string } {
   const { summary, coverage, unit } = activity
   if (coverage.error_status === "partial") {
-    return { value: "—", detail: "Error status coverage incomplete" }
+    return { value: "—", detail: "Error status incomplete" }
   }
   if (coverage.error_status !== "complete") {
     return { value: "—", detail: "Error status unavailable" }
@@ -694,6 +694,42 @@ export function describeServiceCoverage(
     case "no_data":
       return { label: "No data", detail: "No telemetry in range", tone: "muted" }
   }
+}
+
+/**
+ * Full activity coverage text for compact badges' tooltip and screen-reader
+ * description. Keeps source, provenance, attribute coverage, and signal
+ * availability discoverable without rendering them inline everywhere.
+ */
+export function activityCoverageTooltip(
+  activity: Pick<ServiceActivity, "kind" | "provenance" | "coverage">,
+  serviceCoverage: Pick<ServiceOverviewCoverage, "traces" | "logs">,
+): string {
+  const display = describeActivityCoverage(activity, serviceCoverage)
+  return [
+    `${display.label}${display.detail ? ` · ${display.detail}` : " · complete"}`,
+    `Source: ${describeSignalSource(activity.provenance, activity.kind)}`,
+    `Traces: ${serviceCoverage.traces ? "Available" : "Missing"}`,
+    `Logs: ${serviceCoverage.logs ? "Available" : "Missing"}`,
+  ].join(" · ")
+}
+
+/**
+ * Full service coverage text for compact badges' tooltip and screen-reader
+ * description when no supported activity source is present.
+ */
+export function serviceCoverageTooltip(
+  coverage: ServiceOverviewCoverage,
+): string {
+  const display = describeServiceCoverage(coverage)
+  return [
+    display.label,
+    display.detail,
+    `Traces: ${coverage.traces ? "Available" : "Missing"}`,
+    `Logs: ${coverage.logs ? "Available" : "Missing"}`,
+  ]
+    .filter(Boolean)
+    .join(" · ")
 }
 
 const coverageStatusOrder: Record<ServiceCoverageStatus, number> = {

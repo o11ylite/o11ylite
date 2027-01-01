@@ -1,12 +1,14 @@
 import { describe, expect, it } from "vitest"
 
 import {
+  activityCoverageTooltip,
   buildServiceHref,
   describeActivityCoverage,
   describeServiceCoverage,
   operationExploreFilters,
   operationLogFilters,
   operationTraceFilters,
+  serviceCoverageTooltip,
   signalInfo,
   summarizeActivityRate,
   summarizeError,
@@ -387,6 +389,66 @@ describe("describeActivityCoverage", () => {
   })
 })
 
+describe("coverage tooltips", () => {
+  it("keeps activity source, metric name, provenance, and signal availability", () => {
+    expect(activityCoverageTooltip(activity(), serviceCoverage())).toBe(
+      "Request metrics · complete · Source: HTTP server metrics (http.server.request.duration) · Traces: Available · Logs: Available",
+    )
+    expect(
+      activityCoverageTooltip(
+        activity({
+          coverage: activityCoverage({ error_status: "partial" }),
+        }),
+        serviceCoverage({ traces: false, logs: false, has_metrics: true }),
+      ),
+    ).toBe(
+      "Request metrics · error status partial · no traces/logs · Source: HTTP server metrics (http.server.request.duration) · Traces: Missing · Logs: Missing",
+    )
+    expect(
+      activityCoverageTooltip(
+        activity({
+          provenance: provenance({
+            source: "spans",
+            protocols: ["http"],
+            metrics: [],
+            sampling: "sampled",
+            approximate: true,
+            source_latency_units: ["ms"],
+            rate_source: "server_spans",
+            latency_source: "server_spans",
+          }),
+          coverage: activityCoverage({ source: "spans" }),
+        }),
+        serviceCoverage({ logs: false }),
+      ),
+    ).toContain(
+      "Server spans (sampled) · sampled · approximate · no logs · Source: Server spans (sampled, approximate; counts are not extrapolated)",
+    )
+  })
+
+  it("keeps no-activity status and present telemetry in service tooltips", () => {
+    expect(
+      serviceCoverageTooltip(
+        serviceCoverage({
+          status: "missing_activity_source",
+          traces: true,
+          logs: false,
+          has_metrics: false,
+        }),
+      ),
+    ).toBe(
+      "Traces only · No supported activity metric or span · Traces: Available · Logs: Missing",
+    )
+    expect(
+      serviceCoverageTooltip(
+        serviceCoverage({ status: "no_data", traces: false, logs: false }),
+      ),
+    ).toBe(
+      "No data · No telemetry in range · Traces: Missing · Logs: Missing",
+    )
+  })
+})
+
 describe("activity RED summaries", () => {
   it("formats error rate with failed unit counts and separated client errors", () => {
     expect(summarizeError(activity())).toEqual({
@@ -423,7 +485,7 @@ describe("activity RED summaries", () => {
       ),
     ).toEqual({
       value: "—",
-      detail: "Error status coverage incomplete",
+      detail: "Error status incomplete",
     })
     expect(
       summarizeError(
@@ -492,7 +554,7 @@ describe("activity RED summaries", () => {
     expect(errorInfo.title).toBe("Error rate")
     expect(errorInfo.definition).toContain("HTTP 4xx responses are excluded")
     expect(errorInfo.details.join(" ")).toContain("HTTP server metrics")
-    expect(errorInfo.details.join(" ")).toContain("Error status coverage is partial")
+    expect(errorInfo.details.join(" ")).toContain("Error status is partial")
     expect(errorInfo.details.join(" ")).toContain(
       "Application error logs and exceptions are not included",
     )

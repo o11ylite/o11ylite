@@ -498,8 +498,17 @@ describe("Services page", () => {
     expect(screen.getAllByText("0 failed requests").length).toBeGreaterThan(0)
     expect(screen.getAllByText("4.95 ms").length).toBeGreaterThan(0)
     expect(screen.getByTitle(new Date(EDGE_LAST_SEEN).toLocaleString())).toBeInTheDocument()
-    expect(screen.getAllByText("Request metrics").length).toBeGreaterThan(0)
     expect(screen.getAllByText("HTTP server").length).toBeGreaterThan(0)
+
+    // Coverage stays compact: healthy rows show a check icon with semantics in
+    // the tooltip/screen-reader text instead of filling a coverage column.
+    expect(
+      within(edgeRow).getByTitle(
+        "Request metrics · no logs · Source: HTTP server metrics (http.server.request.duration) · Traces: Available · Logs: Missing",
+      ),
+    ).toBeInTheDocument()
+    expect(within(edgeRow).queryByText("Request metrics")).not.toBeInTheDocument()
+    expect(within(edgeRow).queryByText("no logs")).not.toBeInTheDocument()
 
     // Multi-activity service renders one row per activity without summing.
     const mixedLinks = screen.getAllByRole("link", { name: "mixed" })
@@ -508,7 +517,18 @@ describe("Services page", () => {
       mixedLinks.map((link) => new URL(link.getAttribute("href")!, "https://localhost").searchParams.get("activity")),
     ).toEqual(["http_server", "messaging_consumer"])
     expect(screen.getByText("Messaging consumer")).toBeInTheDocument()
-    expect(screen.getByText("Messaging metrics")).toBeInTheDocument()
+    const mixedHttpRow = mixedLinks[0].closest("tr")!
+    const mixedMessagingRow = mixedLinks[1].closest("tr")!
+    expect(
+      within(mixedHttpRow).getByTitle(
+        "Request metrics · no traces/logs · Source: HTTP server metrics (http.server.request.duration) · Traces: Missing · Logs: Missing",
+      ),
+    ).toBeInTheDocument()
+    expect(
+      within(mixedMessagingRow).getByTitle(
+        "Messaging metrics · no traces/logs · Source: Messaging consumer metrics (messaging.process.duration) · Traces: Missing · Logs: Missing",
+      ),
+    ).toBeInTheDocument()
     expect(screen.getByText("0.13 messages/s")).toBeInTheDocument()
     expect(screen.getByText("8 messages")).toBeInTheDocument()
     expect(screen.getByText("25.00%")).toBeInTheDocument()
@@ -517,23 +537,90 @@ describe("Services page", () => {
     expect(screen.getByText("1 failed request")).toBeInTheDocument()
     expect(screen.queryByText("13 requests")).not.toBeInTheDocument()
 
-    // Missing logs are called out without hiding available activity metrics.
-    expect(screen.getAllByText("no logs").length).toBeGreaterThan(0)
+    // Missing logs stay truthful in tooltip/details without dominating the row.
+    expect(screen.getAllByTitle(/\bLogs: Missing\b/).length).toBeGreaterThan(0)
+    expect(screen.queryByText("no logs")).not.toBeInTheDocument()
 
     // Partial error-status coverage hides potentially undercounted error figures.
-    expect(screen.getAllByText("Error status coverage incomplete").length).toBeGreaterThan(0)
+    expect(screen.getByText("Error status incomplete")).toBeInTheDocument()
+    expect(within(ordersRow).getByText("Partial")).toBeInTheDocument()
+    expect(
+      within(ordersRow).getByTitle(
+        /Request metrics · error status partial · no traces/,
+      ),
+    ).toBeInTheDocument()
     expect(screen.queryByText("2.00%")).not.toBeInTheDocument()
 
     // Server-span fallback is labelled as sampled/approximate, and misses stay explicit.
-    expect(screen.getAllByText("Server spans (sampled)").length).toBeGreaterThan(0)
-    expect(screen.getAllByText(/sampled · approximate/).length).toBeGreaterThan(0)
+    const spanOnlyRow = screen
+      .getByRole("link", { name: "span-only" })
+      .closest("tr")!
+    expect(within(spanOnlyRow).getByText("Sampled")).toBeInTheDocument()
+    expect(
+      within(spanOnlyRow).getByTitle(
+        /Server spans \(sampled\) · sampled · approximate · no logs/,
+      ),
+    ).toBeInTheDocument()
     expect(screen.getByText("6 requests (sampled)")).toBeInTheDocument()
     expect(screen.getByText("50.00%")).toBeInTheDocument()
-    expect(screen.getByText("Traces only")).toBeInTheDocument()
-    expect(screen.getByText("No supported activity metric or span")).toBeInTheDocument()
-    expect(screen.getByText("Stale")).toBeInTheDocument()
-    expect(screen.getByText("No data")).toBeInTheDocument()
+    expect(
+      screen.getByTitle(
+        "Traces only · No supported activity metric or span · Traces: Available · Logs: Missing",
+      ),
+    ).toBeInTheDocument()
+    expect(
+      screen.getByTitle(
+        "Stale · No telemetry in range · Traces: Missing · Logs: Missing",
+      ),
+    ).toBeInTheDocument()
+    expect(
+      screen.getByTitle(
+        "No data · No telemetry in range · Traces: Missing · Logs: Missing",
+      ),
+    ).toBeInTheDocument()
     expect(screen.getAllByText("—").length).toBeGreaterThan(0)
+  })
+
+  it("shows compact coverage checks and no bulk notice for healthy services", async () => {
+    const healthyServices = mockServices
+      .filter((service) =>
+        ["edge", "orders-api", "mixed"].includes(service.name),
+      )
+      .map((service) => ({
+        ...service,
+        activities: service.activities.map((item) => ({
+          ...item,
+          coverage: {
+            ...item.coverage,
+            error_status: "complete" as const,
+          },
+        })),
+        coverage: {
+          ...service.coverage,
+          traces: true,
+          logs: true,
+          issues: [],
+        },
+      }))
+    server.use(
+      http.get("/api/services/summary", () =>
+        HttpResponse.json({ ...mockSummaryResponse, services: healthyServices }),
+      ),
+    )
+    renderServices()
+
+    const edgeLink = await screen.findByRole("link", { name: "edge" })
+    expect(
+      screen.queryByRole("status"),
+    ).not.toBeInTheDocument()
+    expect(screen.queryByRole("link", { name: "OBI setup guide" })).not.toBeInTheDocument()
+    expect(screen.queryByText("Request metrics")).not.toBeInTheDocument()
+    const edgeRow = edgeLink.closest("tr")!
+    expect(
+      within(edgeRow).getByTitle(
+        "Request metrics · complete · Source: HTTP server metrics (http.server.request.duration) · Traces: Available · Logs: Available",
+      ),
+    ).toBeInTheDocument()
   })
 
   it("filters service activities by search and shows a no-match state", async () => {
@@ -610,6 +697,43 @@ describe("Services page", () => {
     expect(mockRouterVisit).toHaveBeenCalledWith(
       "/services/edge?from=now-1h&to=now&activity=http_server",
     )
+  })
+
+  it("opens coverage details from a row without navigating it", async () => {
+    const user = userEvent.setup()
+    renderServices()
+
+    const edgeLink = await screen.findByRole("link", { name: "edge" })
+    const edgeRow = edgeLink.closest("tr")!
+    const trigger = within(edgeRow).getByRole("button", {
+      name: /Coverage details: Request metrics · no logs/,
+    })
+    expect(trigger).toHaveAttribute(
+      "title",
+      "Request metrics · no logs · Source: HTTP server metrics (http.server.request.duration) · Traces: Available · Logs: Missing",
+    )
+
+    await user.click(trigger)
+    expect(mockRouterVisit).not.toHaveBeenCalled()
+    const detailText =
+      /Source: HTTP server metrics \(http\.server\.request\.duration\) · Traces: Available · Logs: Missing/
+    const detail = await screen.findByText(detailText)
+    expect(detail).toBeInTheDocument()
+
+    // Portals bubble React events through the table row; clicking the popover
+    // content must still not navigate the open menu.
+    await user.click(detail)
+    expect(mockRouterVisit).not.toHaveBeenCalled()
+
+    await user.keyboard("{Escape}")
+    await waitFor(() => {
+      expect(screen.queryByText(detailText)).not.toBeInTheDocument()
+    })
+
+    trigger.focus()
+    await user.keyboard("{Enter}")
+    expect(await screen.findByText(detailText)).toBeInTheDocument()
+    expect(mockRouterVisit).not.toHaveBeenCalled()
   })
 
   it("preserves the live refresh flag when opening a service", async () => {
@@ -704,11 +828,24 @@ describe("Services page", () => {
   })
 
   it("guides services that lack supported activity or server-side metrics", async () => {
+    const user = userEvent.setup()
     renderServices()
 
     expect(await screen.findByRole("link", { name: "edge" })).toBeInTheDocument()
+    const detailsButton = screen.getByRole("button", {
+      name: "Coverage details",
+    })
+    expect(detailsButton).toHaveAttribute("aria-expanded", "false")
     expect(
-      screen.getByText("Some services have no supported activity source"),
+      screen.queryByText(/Some services have telemetry in range but no server-side HTTP/i),
+    ).not.toBeInTheDocument()
+
+    await user.click(detailsButton)
+    expect(
+      screen.getByRole("button", { name: "Hide details" }),
+    ).toHaveAttribute("aria-expanded", "true")
+    expect(
+      screen.getByText("Some services have no supported request metrics"),
     ).toBeInTheDocument()
     expect(
       screen.getByText(/Some services have telemetry in range but no server-side HTTP, RPC\/gRPC, or messaging metrics/i),
@@ -774,7 +911,7 @@ describe("Services page", () => {
       screen.queryByText(/Telemetry is present/i),
     ).not.toBeInTheDocument()
     expect(
-      screen.queryByText(/No supported activity source yet/i),
+      screen.queryByText(/No services have supported request metrics yet/i),
     ).not.toBeInTheDocument()
     expect(
       screen.getByRole("link", { name: "OBI setup guide" }),
@@ -785,6 +922,7 @@ describe("Services page", () => {
   })
 
   it("uses no-telemetry guidance for an inactive service alongside healthy services", async () => {
+    const user = userEvent.setup()
     const mixedInactive = mockServices.filter((service) =>
       ["edge", "stale-service"].includes(service.name),
     )
@@ -800,13 +938,19 @@ describe("Services page", () => {
       screen.getByText("Some services have no telemetry in this range"),
     ).toBeInTheDocument()
     expect(
+      screen.queryByText(/Some services have no telemetry in this range; widen the time range/i),
+    ).not.toBeInTheDocument()
+    await user.click(
+      screen.getByRole("button", { name: "Coverage details" }),
+    )
+    expect(
       screen.getByText(/Some services have no telemetry in this range; widen the time range/i),
     ).toBeInTheDocument()
     expect(
       screen.queryByText(/Telemetry is present/i),
     ).not.toBeInTheDocument()
     expect(
-      screen.queryByText(/no supported activity source/i),
+      screen.queryByText(/no supported request metrics/i),
     ).not.toBeInTheDocument()
   })
 
@@ -822,7 +966,9 @@ describe("Services page", () => {
     renderServices()
 
     expect(await screen.findByRole("link", { name: "traces-only" })).toBeInTheDocument()
-    expect(screen.getByText("No supported activity source yet")).toBeInTheDocument()
+    expect(
+      screen.getByText("No services have supported request metrics yet"),
+    ).toBeInTheDocument()
     expect(
       screen.getByText(/Telemetry is present, but no service has server-side HTTP, RPC\/gRPC, or messaging metrics/i),
     ).toBeInTheDocument()
@@ -841,7 +987,9 @@ describe("Services page", () => {
     renderServices()
 
     expect(await screen.findByRole("link", { name: "edge" })).toBeInTheDocument()
-    expect(screen.queryByText("No supported activity source yet")).not.toBeInTheDocument()
+    expect(
+      screen.queryByText("No services have supported request metrics yet"),
+    ).not.toBeInTheDocument()
     expect(
       screen.queryByText("Some services lack server-side metrics"),
     ).not.toBeInTheDocument()

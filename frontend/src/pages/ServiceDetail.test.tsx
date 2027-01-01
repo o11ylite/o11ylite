@@ -744,12 +744,66 @@ describe("ServiceDetail page", () => {
     )
     expect(screen.getByText("Request rate over time")).toBeInTheDocument()
     expect(screen.getByText("Request latency quantiles over time")).toBeInTheDocument()
-    expect(screen.getByText("Request metrics: Available")).toBeInTheDocument()
+    expect(screen.queryByText("Request metrics")).not.toBeInTheDocument()
+    expect(screen.queryByTitle("Traces: Available")).not.toBeInTheDocument()
+    expect(screen.queryByTitle("Logs: Available")).not.toBeInTheDocument()
+    const coverageToggle = screen.getByRole("button", {
+      name: "Coverage details",
+    })
+    expect(coverageToggle).toHaveAttribute("aria-expanded", "false")
     expect(
-      screen.getByText(
+      screen.queryByRole("region", { name: "Telemetry coverage details" }),
+    ).not.toBeInTheDocument()
+    expect(
+      screen.queryByText(/Source: HTTP server metrics/i),
+    ).not.toBeInTheDocument()
+
+    await user.click(coverageToggle)
+    expect(coverageToggle).toHaveAttribute("aria-expanded", "true")
+    const coverageDetails = screen.getByRole("region", {
+      name: "Telemetry coverage details",
+    })
+    expect(
+      within(coverageDetails).getByText("Telemetry coverage"),
+    ).toBeInTheDocument()
+    expect(
+      within(coverageDetails).getByText("Activity available"),
+    ).toBeInTheDocument()
+    expect(
+      within(coverageDetails).queryByText("Complete"),
+    ).not.toBeInTheDocument()
+    expect(
+      within(coverageDetails).getByText("Request metrics"),
+    ).toBeInTheDocument()
+    expect(
+      within(coverageDetails).getByText("Coverage status:").closest("div"),
+    ).toHaveTextContent(/Coverage status:\s*ok/)
+    expect(
+      within(coverageDetails).getByText("Traces:").closest("div"),
+    ).toHaveTextContent(/Traces:\s*Available/)
+    expect(
+      within(coverageDetails).getByText("Logs:").closest("div"),
+    ).toHaveTextContent(/Logs:\s*Available/)
+    expect(
+      within(coverageDetails).getByText("Operation attrs:").closest("div"),
+    ).toHaveTextContent(/Operation attrs:\s*complete/)
+    expect(
+      within(coverageDetails).getByText("Error status:").closest("div"),
+    ).toHaveTextContent(/Error status:\s*complete/)
+    expect(
+      within(coverageDetails).getByText(
         /Source: HTTP server metrics \(http\.server\.request\.duration\) · Protocols: HTTP · Source latency units: s/,
       ),
     ).toBeInTheDocument()
+    expect(coverageToggle).toHaveAttribute(
+      "aria-controls",
+      "service-coverage-details",
+    )
+    await user.keyboard("{Enter}")
+    expect(coverageToggle).toHaveAttribute("aria-expanded", "false")
+    expect(
+      screen.queryByRole("region", { name: "Telemetry coverage details" }),
+    ).not.toBeInTheDocument()
 
     for (const header of [
       "Operation",
@@ -1205,7 +1259,25 @@ describe("ServiceDetail page", () => {
     expect(screen.getByText("Processing latency quantiles over time")).toBeInTheDocument()
     expect(screen.getByRole("columnheader", { name: "Messages" })).toBeInTheDocument()
     expect(screen.getByRole("columnheader", { name: "Message rate" })).toBeInTheDocument()
-    expect(screen.getByText("Messaging metrics: Available")).toBeInTheDocument()
+    expect(screen.queryByRole("status")).not.toBeInTheDocument()
+    expect(screen.queryByText("Messaging metrics")).not.toBeInTheDocument()
+    const messagingDetailsToggle = screen.getByRole("button", {
+      name: "Coverage details",
+    })
+    await user.click(messagingDetailsToggle)
+    const messagingDetails = screen.getByRole("region", {
+      name: "Telemetry coverage details",
+    })
+    expect(
+      within(messagingDetails).getByText("Messaging metrics"),
+    ).toBeInTheDocument()
+    expect(
+      within(messagingDetails).getByText("Logs:").closest("div"),
+    ).toHaveTextContent(/Logs:\s*Missing/)
+    expect(
+      screen.queryByRole("region", { name: "Service setup guidance" }),
+    ).not.toBeInTheDocument()
+    await user.click(messagingDetailsToggle)
 
     const messagingRow = screen.getByRole("row", { name: /kafka\/orders\/orders-sub\/orders-cg/ })
     expect(within(messagingRow).getByText("Messaging")).toBeInTheDocument()
@@ -1244,7 +1316,7 @@ describe("ServiceDetail page", () => {
     expect(
       screen.getByRole("columnheader", { name: "Requests (sampled)" }),
     ).toBeInTheDocument()
-    expect(screen.getByText("Server spans (sampled): Available")).toBeInTheDocument()
+    expect(screen.getByText("Showing sampled server spans")).toBeInTheDocument()
     const rpcRow = screen.getByRole("row", { name: /orders\.OrderService\/GetOrder/ })
     expect(within(rpcRow).getByText("RPC/gRPC")).toBeInTheDocument()
     const rpcTraces = decodeExploreHref(
@@ -1393,6 +1465,7 @@ describe("ServiceDetail page", () => {
   })
 
   it("shows missing activity source without fake zero KPIs", async () => {
+    const user = userEvent.setup()
     const missingActivitySource: ServiceOverview = {
       ...okOverview,
       coverage: {
@@ -1415,18 +1488,59 @@ describe("ServiceDetail page", () => {
     renderServiceDetail()
 
     expect(
-      await screen.findByText(
-        /no supported activity metric or span/i,
-      ),
+      await screen.findByText("No supported request metrics or spans"),
     ).toBeInTheDocument()
-    expect(screen.getByText("missing activity source")).toBeInTheDocument()
-    expect(screen.getByText("Traces: Missing")).toBeInTheDocument()
-    expect(screen.getByText("Logs: Missing")).toBeInTheDocument()
-    expect(screen.getByText("Source: No activity source")).toBeInTheDocument()
+    expect(screen.queryByText("missing_activity_source")).not.toBeInTheDocument()
+    expect(screen.queryByText("missing activity source")).not.toBeInTheDocument()
+    const notice = screen.getByRole("status")
+    expect(notice).toHaveTextContent(
+      /no server-side HTTP, RPC\/gRPC, or messaging metrics or spans/i,
+    )
+    expect(notice).toHaveTextContent(/Install OBI/i)
+    const obiLink = within(notice).getByRole("link", {
+      name: "OBI setup guide",
+    })
+    expect(obiLink).toHaveAttribute(
+      "href",
+      "https://github.com/o11ylite/o11ylite/blob/main/docs/kubernetes-otel-setup.md#application-red-metrics-with-obi",
+    )
+    expect(obiLink).toHaveAttribute("target", "_blank")
+    expect(obiLink).toHaveAttribute("rel", "noreferrer")
+    expect(
+      within(notice).getByRole("link", { name: "Configure SDK / Collector" }),
+    ).toHaveAttribute(
+      "href",
+      "https://github.com/o11ylite/o11ylite/blob/main/docs/kubernetes-otel-setup.md#configuring-your-applications",
+    )
     expect(screen.queryByText("Request rate")).not.toBeInTheDocument()
     expect(screen.queryByText("0.00%")).not.toBeInTheDocument()
     expect(screen.getByRole("link", { name: /browse traces/i })).toBeInTheDocument()
     expect(screen.getByRole("link", { name: /browse logs/i })).toBeInTheDocument()
+    expect(
+      screen.queryByRole("region", { name: "Service setup guidance" }),
+    ).not.toBeInTheDocument()
+
+    await user.click(
+      screen.getByRole("button", { name: "Coverage details" }),
+    )
+    const coverageDetails = screen.getByRole("region", {
+      name: "Telemetry coverage details",
+    })
+    expect(
+      within(coverageDetails).getByText("Setup needed"),
+    ).toBeInTheDocument()
+    expect(
+      within(coverageDetails).getByText("Coverage status:").closest("div"),
+    ).toHaveTextContent(/Coverage status:\s*missing_activity_source/)
+    expect(
+      within(coverageDetails).getByText("Source: No activity source"),
+    ).toBeInTheDocument()
+    expect(
+      within(coverageDetails).getByText("Traces:").closest("div"),
+    ).toHaveTextContent(/Traces:\s*Missing/)
+    expect(
+      within(coverageDetails).getByText("Logs:").closest("div"),
+    ).toHaveTextContent(/Logs:\s*Missing/)
 
     const guidance = screen.getByRole("region", {
       name: "Service setup guidance",
@@ -1437,13 +1551,15 @@ describe("ServiceDetail page", () => {
     )
     expect(guidance).toHaveTextContent(/Existing SDK or Collector instrumentation works/i)
     expect(guidance).toHaveTextContent(/zero-code HTTP\/gRPC on Kubernetes, use OBI/i)
-    const obiLink = within(guidance).getByRole("link", { name: "OBI setup guide" })
-    expect(obiLink).toHaveAttribute(
+    const guidanceObiLink = within(guidance).getByRole("link", {
+      name: "OBI setup guide",
+    })
+    expect(guidanceObiLink).toHaveAttribute(
       "href",
       "https://github.com/o11ylite/o11ylite/blob/main/docs/kubernetes-otel-setup.md#application-red-metrics-with-obi",
     )
-    expect(obiLink).toHaveAttribute("target", "_blank")
-    expect(obiLink).toHaveAttribute("rel", "noreferrer")
+    expect(guidanceObiLink).toHaveAttribute("target", "_blank")
+    expect(guidanceObiLink).toHaveAttribute("rel", "noreferrer")
     expect(
       within(guidance).getByRole("link", { name: "Configure SDK / Collector" }),
     ).toHaveAttribute(
@@ -1475,6 +1591,7 @@ describe("ServiceDetail page", () => {
   })
 
   it("shows stale state with last activity and no fake KPIs", async () => {
+    const user = userEvent.setup()
     const staleOverview: ServiceOverview = {
       ...okOverview,
       coverage: {
@@ -1496,11 +1613,18 @@ describe("ServiceDetail page", () => {
 
     renderServiceDetail()
 
+    const notice = await screen.findByRole("status")
+    expect(notice).toHaveTextContent("No telemetry in this time range")
+    expect(notice).toHaveTextContent(/Last activity was/i)
+    expect(notice).toHaveTextContent(/Widen the time range/i)
     expect(
-      await screen.findByText(/no telemetry in this range\. last activity:/i),
+      within(notice).getByRole("link", { name: "OBI setup guide" }),
     ).toBeInTheDocument()
     expect(screen.queryByText("Request rate")).not.toBeInTheDocument()
 
+    await user.click(
+      screen.getByRole("button", { name: "Coverage details" }),
+    )
     const guidance = screen.getByRole("region", {
       name: "Service setup guidance",
     })
@@ -1513,6 +1637,7 @@ describe("ServiceDetail page", () => {
   })
 
   it("shows no_data state without fabricating metrics", async () => {
+    const user = userEvent.setup()
     const noDataOverview: ServiceOverview = {
       ...okOverview,
       coverage: {
@@ -1534,11 +1659,23 @@ describe("ServiceDetail page", () => {
 
     renderServiceDetail()
 
+    const notice = await screen.findByRole("status")
+    expect(notice).toHaveTextContent("No telemetry in this time range")
+    expect(notice).toHaveTextContent(
+      /No OTLP telemetry was received for this service/i,
+    )
+    expect(notice).toHaveTextContent(/service\.name/)
     expect(
-      await screen.findByText("No telemetry for this service in the selected time range."),
-    ).toBeInTheDocument()
+      within(notice).getByRole("link", { name: "OBI setup guide" }),
+    ).toHaveAttribute(
+      "href",
+      "https://github.com/o11ylite/o11ylite/blob/main/docs/kubernetes-otel-setup.md#application-red-metrics-with-obi",
+    )
     expect(screen.queryByText("Request rate")).not.toBeInTheDocument()
 
+    await user.click(
+      screen.getByRole("button", { name: "Coverage details" }),
+    )
     const guidance = screen.getByRole("region", {
       name: "Service setup guidance",
     })
@@ -1555,6 +1692,7 @@ describe("ServiceDetail page", () => {
   })
 
   it("shows missing-traces guidance alongside available request metrics", async () => {
+    const user = userEvent.setup()
     const metricsOnlyTraces: ServiceOverview = {
       ...okOverview,
       coverage: {
@@ -1575,9 +1713,39 @@ describe("ServiceDetail page", () => {
 
     renderServiceDetail()
 
-    expect(await screen.findByText("Request metrics: Available")).toBeInTheDocument()
-    expect(screen.getByText("1.45 requests/s")).toBeInTheDocument()
-    expect(screen.getByText("Traces: Missing")).toBeInTheDocument()
+    expect(await screen.findByText("1.45 requests/s")).toBeInTheDocument()
+    expect(screen.queryByText("Request metrics")).not.toBeInTheDocument()
+    expect(screen.queryByText("Traces missing")).not.toBeInTheDocument()
+    expect(screen.queryByRole("status")).not.toBeInTheDocument()
+    expect(
+      screen.getByRole("button", { name: "Coverage details" }),
+    ).toHaveAttribute(
+      "title",
+      expect.stringContaining("Some telemetry signals are missing"),
+    )
+    expect(
+      screen.queryByRole("region", { name: "Service setup guidance" }),
+    ).not.toBeInTheDocument()
+
+    await user.click(
+      screen.getByRole("button", { name: "Coverage details" }),
+    )
+
+    const coverageDetails = screen.getByRole("region", {
+      name: "Telemetry coverage details",
+    })
+    expect(
+      within(coverageDetails).getByText("Activity available"),
+    ).toBeInTheDocument()
+    expect(
+      within(coverageDetails).queryByText("Complete"),
+    ).not.toBeInTheDocument()
+    expect(
+      within(coverageDetails).getByText("Coverage status:").closest("div"),
+    ).toHaveTextContent(/Coverage status:\s*ok/)
+    expect(
+      within(coverageDetails).getByText("Traces:").closest("div"),
+    ).toHaveTextContent(/Traces:\s*Missing/)
 
     const guidance = screen.getByRole("region", {
       name: "Service setup guidance",
@@ -1594,6 +1762,7 @@ describe("ServiceDetail page", () => {
   })
 
   it("explains sampled span fallback and links to OBI for HTTP without server metrics", async () => {
+    const user = userEvent.setup()
     const spanOnlyOverview: ServiceOverview = {
       ...okOverview,
       coverage: {
@@ -1651,10 +1820,35 @@ describe("ServiceDetail page", () => {
     renderServiceDetail()
 
     expect(
-      await screen.findByText("Server spans (sampled): Available"),
+      await screen.findByText("Showing sampled server spans"),
     ).toBeInTheDocument()
+    expect(screen.queryByText("Server spans (sampled)")).not.toBeInTheDocument()
     expect(screen.queryByText("Request metrics: Available")).not.toBeInTheDocument()
     expect(screen.getByText("6 requests (sampled)")).toBeInTheDocument()
+
+    const notice = screen.getByRole("status")
+    expect(notice).toHaveTextContent(
+      /Counts and latency are approximate and not extrapolated/i,
+    )
+    expect(
+      within(notice).getByRole("link", { name: "OBI setup guide" }),
+    ).toBeInTheDocument()
+    expect(
+      within(notice).getByRole("link", { name: "Configure SDK / Collector" }),
+    ).toBeInTheDocument()
+    expect(
+      screen.queryByRole("region", { name: "Service setup guidance" }),
+    ).not.toBeInTheDocument()
+
+    await user.click(
+      screen.getByRole("button", { name: "Coverage details" }),
+    )
+    const coverageDetails = screen.getByRole("region", {
+      name: "Telemetry coverage details",
+    })
+    expect(
+      within(coverageDetails).getByText("Server spans (sampled)"),
+    ).toBeInTheDocument()
 
     const guidance = screen.getByRole("region", {
       name: "Service setup guidance",
@@ -1670,6 +1864,7 @@ describe("ServiceDetail page", () => {
   })
 
   it("keeps messaging span guidance specific to server-side messaging metrics", async () => {
+    const user = userEvent.setup()
     const messagingSpansOverview: ServiceOverview = {
       ...okOverview,
       coverage: {
@@ -1713,7 +1908,29 @@ describe("ServiceDetail page", () => {
     renderServiceDetail()
 
     expect(
-      await screen.findByText("Consumer spans (sampled): Available"),
+      await screen.findByText("Showing sampled consumer spans"),
+    ).toBeInTheDocument()
+    expect(screen.queryByText("Consumer spans (sampled)")).not.toBeInTheDocument()
+    const notice = screen.getByRole("status")
+    expect(notice).toHaveTextContent(/no messaging metrics were found/i)
+    expect(
+      within(notice).queryByRole("link", { name: "OBI setup guide" }),
+    ).not.toBeInTheDocument()
+    expect(
+      within(notice).getByRole("link", { name: "Configure SDK / Collector" }),
+    ).toBeInTheDocument()
+    expect(
+      screen.queryByRole("region", { name: "Service setup guidance" }),
+    ).not.toBeInTheDocument()
+
+    await user.click(
+      screen.getByRole("button", { name: "Coverage details" }),
+    )
+    const coverageDetails = screen.getByRole("region", {
+      name: "Telemetry coverage details",
+    })
+    expect(
+      within(coverageDetails).getByText("Consumer spans (sampled)"),
     ).toBeInTheDocument()
 
     const guidance = screen.getByRole("region", {
@@ -1733,6 +1950,7 @@ describe("ServiceDetail page", () => {
   })
 
   it("handles missing operation/error attrs with Unknown operation labels and dashes", async () => {
+    const user = userEvent.setup()
     const partialOverview: ServiceOverview = {
       ...okOverview,
       coverage: {
@@ -1782,19 +2000,32 @@ describe("ServiceDetail page", () => {
     renderServiceDetail()
 
     expect(
-      await screen.findByText(
-        /Some operations are missing HTTP method\/route, RPC service\/method, messaging destination, or span name/i,
+      await screen.findByText("Error status unavailable"),
+    ).toBeInTheDocument()
+    expect(screen.queryByRole("status")).not.toBeInTheDocument()
+    expect(
+      screen.getByText(
+        /Some operations are missing method, route, destination, or span name details/i,
       ),
     ).toBeInTheDocument()
     expect(
-      screen.getByText(/Partial identities keep the fields that are available/i),
+      screen.getByText(
+        /Error status is not reported, so error metrics are hidden/i,
+      ),
     ).toBeInTheDocument()
     expect(
-      screen.getByText(/Some operations are missing error status attributes/i),
-    ).toBeInTheDocument()
-    expect(screen.getByText("Operation attrs: partial")).toBeInTheDocument()
-    expect(screen.getByText("Error status: missing")).toBeInTheDocument()
-    expect(screen.getByText("Error status unavailable")).toBeInTheDocument()
+      screen.getAllByRole("link", { name: "Configure SDK / Collector" }),
+    ).toHaveLength(2)
+    expect(
+      screen.queryByText(
+        /Some operations are missing HTTP method\/route, RPC service\/method/i,
+      ),
+    ).not.toBeInTheDocument()
+    expect(
+      screen.queryByText(/Some operations are missing error status attributes/i),
+    ).not.toBeInTheDocument()
+    expect(screen.queryByText("Operation attrs: partial")).not.toBeInTheDocument()
+    expect(screen.queryByText("Error status: missing")).not.toBeInTheDocument()
     expect(screen.getByText("Unknown operation")).toBeInTheDocument()
     const unknownRow = screen.getByRole("row", { name: /Unknown operation/ })
     expect(
@@ -1808,9 +2039,38 @@ describe("ServiceDetail page", () => {
     ).not.toBeInTheDocument()
     // Missing error values render as dashes, never a fabricated 0.00%.
     expect(screen.queryByText("0.00%")).not.toBeInTheDocument()
+
+    await user.click(
+      screen.getByRole("button", { name: "Coverage details" }),
+    )
+    const coverageDetails = screen.getByRole("region", {
+      name: "Telemetry coverage details",
+    })
+    expect(
+      within(coverageDetails).getByText("Operation attrs:").closest("div"),
+    ).toHaveTextContent(/Operation attrs:\s*partial/)
+    expect(
+      within(coverageDetails).getByText("Error status:").closest("div"),
+    ).toHaveTextContent(/Error status:\s*missing/)
+    expect(
+      within(coverageDetails).getByText(
+        /Some operations are missing HTTP method\/route, RPC service\/method, messaging destination, or span name/i,
+      ),
+    ).toBeInTheDocument()
+    expect(
+      within(coverageDetails).getByText(
+        /Partial identities keep the fields that are available/i,
+      ),
+    ).toBeInTheDocument()
+    expect(
+      within(coverageDetails).getByText(
+        /Some operations are missing error status attributes/i,
+      ),
+    ).toBeInTheDocument()
   })
 
   it("hides error figures when error status coverage is partial", async () => {
+    const user = userEvent.setup()
     const partialStatusOverview: ServiceOverview = {
       ...okOverview,
       activities: [
@@ -1853,13 +2113,48 @@ describe("ServiceDetail page", () => {
     renderServiceDetail()
 
     expect(
-      await screen.findByText(/partial coverage would undercount failures/i),
+      await screen.findByText("Error status incomplete"),
     ).toBeInTheDocument()
-    expect(screen.getAllByText("Error status coverage incomplete").length).toBe(1)
+    expect(screen.queryByRole("status")).not.toBeInTheDocument()
+    expect(
+      screen.getByText(
+        /Some operations do not report error status, so error rate is hidden/i,
+      ),
+    ).toBeInTheDocument()
+    expect(
+      screen.getAllByRole("link", { name: "Configure SDK / Collector" }),
+    ).toHaveLength(1)
+    expect(
+      screen.queryByText("Error status coverage incomplete"),
+    ).not.toBeInTheDocument()
+    expect(
+      screen.queryByText(/Some operations are missing error status attributes/i),
+    ).not.toBeInTheDocument()
     expect(screen.queryByText("2.00%")).not.toBeInTheDocument()
     const row = screen.getByRole("row", { name: /GET \/api\/items/ })
     expect(within(row).queryByText("2.00%")).not.toBeInTheDocument()
     expect(within(row).getAllByText("—").length).toBeGreaterThanOrEqual(2)
+
+    await user.click(
+      screen.getByRole("button", { name: "Coverage details" }),
+    )
+    const coverageDetails = screen.getByRole("region", {
+      name: "Telemetry coverage details",
+    })
+    expect(
+      within(coverageDetails).getByText("Activity available"),
+    ).toBeInTheDocument()
+    expect(
+      within(coverageDetails).queryByText("Complete"),
+    ).not.toBeInTheDocument()
+    expect(
+      within(coverageDetails).getByText("Error status:").closest("div"),
+    ).toHaveTextContent(/Error status:\s*partial/)
+    expect(
+      within(coverageDetails).getByText(
+        /Some operations are missing error status attributes; error count and rate are hidden because partial coverage would undercount failures/i,
+      ),
+    ).toBeInTheDocument()
   })
 
   it("uses resolved absolute window bounds for the latest-trace drilldown", async () => {
