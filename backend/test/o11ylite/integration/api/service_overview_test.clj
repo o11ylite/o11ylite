@@ -402,7 +402,7 @@
       (is (every? #(< (Math/abs (- 1.0 (:rate %))) 1e-9)
                   (:series http)))))
 
-  (testing "idle zero-request histograms derive coverage from row attribute presence"
+  (testing "zero-observation histograms are not treated as activity data"
     (-export-histogram!
       "idle-populated-service"
       [{:bucket-counts [0 0 0 0] :count 0 :sum 0
@@ -411,16 +411,14 @@
                      "http.response.status_code" "200"}}])
     (let [body (:body (-overview "idle-populated-service"
                                  fixture-start fixture-end {:bucket_ms 60000}))
-          http (-activity body "http_server")
-          issues (set (get-in http [:coverage :issues]))]
-      (is (= "ok" (get-in body [:coverage :status])))
-      (is (= 0 (get-in http [:summary :count])))
-      (is (nil? (get-in http [:summary :error_count])))
-      (is (nil? (get-in http [:summary :error_rate])))
-      (is (= "complete" (get-in http [:coverage :operation_attrs])))
-      (is (= "complete" (get-in http [:coverage :error_status])))
-      (is (not (contains? issues "missing_operation_attrs")))
-      (is (not (contains? issues "missing_error_status"))))
+          coverage (:coverage body)]
+      (is (= "missing_activity_source" (:status coverage)))
+      (is (empty? (:activities body)))
+      (is (true? (:has_metrics coverage)))
+      (is (false? (:traces coverage)))
+      (is (false? (:logs coverage)))
+      (is (number? (:last_activity_at coverage)))
+      (is (some #{"missing_activity_source"} (:issues coverage))))
 
     (-export-histogram!
       "idle-absent-service"
@@ -428,13 +426,11 @@
         :attributes {"custom.attr" "x"}}])
     (let [body (:body (-overview "idle-absent-service"
                                  fixture-start fixture-end {:bucket_ms 60000}))
-          http (-activity body "http_server")
-          issues (set (get-in http [:coverage :issues]))]
-      (is (= "ok" (get-in body [:coverage :status])))
-      (is (= "missing" (get-in http [:coverage :operation_attrs])))
-      (is (= "missing" (get-in http [:coverage :error_status])))
-      (is (contains? issues "missing_operation_attrs"))
-      (is (contains? issues "missing_error_status"))))
+          coverage (:coverage body)]
+      (is (= "missing_activity_source" (:status coverage)))
+      (is (empty? (:activities body)))
+      (is (true? (:has_metrics coverage)))
+      (is (some #{"missing_activity_source"} (:issues coverage)))))
 
   (testing "missing activity metric falls back to server spans"
     (h/export-traces!
@@ -552,6 +548,62 @@
       (is (= 400 (h/status (h/get-json (-url "edge" {:start fixture-start
                                                      :end fixture-end
                                                      :bucket_ms 0}))))))))
+
+(deftest service-overview-zero-metrics-with-spans-test
+  (testing "zero-delta metric rows do not suppress server span fallback"
+    ;; Two equal cumulative snapshots with zero observations persist a
+    ;; zero-delta histogram row once the normalizer baseline is established.
+    (let [metric (fn [t-ms]
+                   (h/build-histogram-metric
+                     {:name "http.server.request.duration"
+                      :description "HTTP server request duration"
+                      :unit "s"
+                      :temporality :cumulative
+                      :boundaries [0.005 0.01 0.025 0.05]
+                      :data-points [{:time-ns (* t-ms 1000000)
+                                     :bucket-counts [0 0 0 0 0]
+                                     :count 0
+                                     :sum 0
+                                     :attributes {"http.request.method" "GET"
+                                                  "http.route" "/zero"
+                                                  "http.response.status_code" "200"}}]}))]
+      (h/export-metrics!
+        {:service-name "zero-metrics-spans-service"
+         :meter-name "test-meter"
+         :metrics [(metric (+ fixture-start 1000))]})
+      (h/export-metrics!
+        {:service-name "zero-metrics-spans-service"
+         :meter-name "test-meter"
+         :metrics [(metric (+ fixture-start 2000))]}))
+    (h/export-traces!
+      {:service-name "zero-metrics-spans-service"
+       :tracer-name "test"
+       :spans [{:trace-id "0000000000000000000000000000000e"
+                :span-id "0000000000000021"
+                :name "GET /span"
+                :kind :server
+                :start-time-ns (* (+ fixture-start 3000) 1000000)
+                :end-time-ns (* (+ fixture-start 3050) 1000000)
+                :attributes {"http.request.method" "GET"
+                             "http.route" "/span"
+                             "http.response.status_code" 500}
+                :status :error}]})
+    (let [response (-overview "zero-metrics-spans-service"
+                              fixture-start fixture-end {:bucket_ms 60000})
+          body (:body response)
+          http (-activity body "http_server")]
+      (is (= 200 (h/status response)))
+      (is (= "ok" (get-in body [:coverage :status])))
+      (is (true? (get-in body [:coverage :has_metrics])))
+      (is (true? (get-in body [:coverage :traces])))
+      (is (= "spans" (get-in http [:coverage :source])))
+      (is (= "spans" (get-in http [:provenance :source])))
+      (is (= 1 (get-in http [:summary :count])))
+      (is (= 1 (get-in http [:summary :error_count])))
+      (is (= 1.0 (get-in http [:summary :error_rate])))
+      (is (= 1 (count (:operations http))))
+      (is (= "GET /span" (:operation (first (:operations http)))))
+      (is (not-any? #(= "/zero" (:http_route %)) (:operations http))))))
 
 (deftest service-overview-non-histogram-server-metric-test
   (testing "a gauge named like the server histogram is not a supported activity source"
