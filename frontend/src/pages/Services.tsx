@@ -1,5 +1,9 @@
 import ApplicationLayout from "@/components/layouts/application-layout"
 import { ResultsError } from "@/components/results"
+import {
+  ServicesCoverageNotice,
+  ServicesEmptyState,
+} from "@/components/services/service-onboarding"
 import { ServicesOverviewTable } from "@/components/services/services-overview-table"
 import { Skeleton } from "@/components/ui/skeleton"
 import { useServicesSummary } from "@/hooks/use-services-summary"
@@ -31,17 +35,17 @@ export default function Services() {
             <Skeleton className="h-10 w-full" />
           </div>
         ) : services.length === 0 ? (
-          <div className="rounded-md border px-4 py-10 text-center text-sm text-muted-foreground">
-            No services discovered yet. Send OTLP telemetry with a
-            <span className="font-mono"> service.name</span> resource attribute.
-          </div>
+          <ServicesEmptyState />
         ) : (
-          <ServicesOverviewTable
-            services={services}
-            from={from}
-            to={to}
-            live={live}
-          />
+          <div className="space-y-3">
+            <ServicesCoverageNotice services={services} />
+            <ServicesOverviewTable
+              services={services}
+              from={from}
+              to={to}
+              live={live}
+            />
+          </div>
         )}
       </div>
     </ApplicationLayout>
