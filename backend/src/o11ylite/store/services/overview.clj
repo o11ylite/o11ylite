@@ -19,8 +19,8 @@
     [o11ylite.store.query-util :as query-util]
     [o11ylite.store.schema :as schema]
     [o11ylite.store.services :as services]
-    [o11ylite.store.services :as services]
     [o11ylite.store.services.activities :as activities]
+    [o11ylite.store.services.observed-dependencies :as observed-dependencies]
     [o11ylite.store.services.red :as red]
     [o11ylite.store.services.service-type :as service-type]
     [o11ylite.store.services.span-fallback :as span-fallback]))
@@ -655,6 +655,7 @@
         event-rows (-events-window-activity duckdb service start end)
         signal-types (into #{} (map :signal_type) event-rows)
         traces? (boolean (some trace-signal-types signal-types))
+        spans? (contains? signal-types "span")
         logs? (contains? signal-types "log")
         event-last-ts (some->> event-rows
                                (keep :last_ts)
@@ -665,6 +666,16 @@
                        (when-let [trace-row (-latest-trace-query duckdb service start end)]
                          {:trace_id (:trace_id trace-row)
                           :timestamp (-long (:timestamp trace-row))}))
+        event-fields (when traces?
+                       (schema/fetch-event-fields duckdb))
+        observed-deps
+        (observed-dependencies/observed-dependencies
+          duckdb
+          service
+          {:start start
+           :end end
+           :event-fields event-fields
+           :traces? spans?})
         window-last-ts (let [v (max (or metrics-last-ts 0)
                                     (or event-last-ts 0))]
                          (when (pos? v) v))
@@ -678,7 +689,7 @@
                        start
                        end
                        bucket-ms
-                       (schema/fetch-event-fields duckdb)
+                       event-fields
                        missing-kinds)
                      {})
         activities
@@ -720,6 +731,7 @@
                                     other-metrics?
                                     window-last-ts)
        :activities activities
+       :observed_dependencies observed-deps
        :latest_trace latest-trace}
       (let [historical-last (when window-empty?
                               (-historical-last-activity duckdb service))
@@ -743,6 +755,7 @@
                                           other-metrics?
                                           last-activity-at)
              :activities []
+             :observed_dependencies observed-deps
              :latest_trace latest-trace}))))))
 
 (defn overview
