@@ -526,7 +526,9 @@
 
 (defn- -metric-detail-selections
   "Select at most one metric adapter per activity kind. Adapter order is the
-   source priority order, so aliases/variants cannot double count."
+   source priority order, so aliases/variants cannot double count. Rows with
+   zero observations (for example zero-delta exports for an idle or terminated
+   series) do not count as metric data, so span fallback can still be used."
   [duckdb sqlite service start end fields]
   (let [adapters-by-kind (group-by :kind (activities/available-adapters sqlite fields))]
     (into {}
@@ -535,7 +537,7 @@
                              (some (fn [adapter]
                                      (let [row (-summary-adapter-query
                                                  duckdb service start end fields adapter)]
-                                       (when (pos? (or (-long (:hist_count_rows row)) 0))
+                                       (when (pos? (-count row))
                                          {:adapter adapter
                                           :row row
                                           :counts (-merged-counts adapter row nil)})))
@@ -552,7 +554,7 @@
           (when (= kind (:kind adapter))
             (let [row (get rows-by-service service-name)]
               (when (and row
-                         (pos? (or (-long (:hist_count_rows row)) 0)))
+                         (pos? (-count row)))
                 {:adapter adapter
                  :row row
                  :counts (get counts-by-service service-name)}))))
@@ -638,11 +640,11 @@
    `bucket-ms` defaults to the standard metrics query bucket selection.
    Returns a map with :service, :window, :coverage, :activities, and
    :latest_trace (when traces exist). Each activity is selected independently:
-   the first metric adapter for that activity kind with rows in the window, or
-   else the first span fallback variant (consumer process before receive).
-   Activity kinds are never summed together. Returns nil when the service is
-   unknown (no telemetry in the window, no historical data, and not in the
-   service catalog)."
+   the first metric adapter for that activity kind with observations in the
+   window, or else the first span fallback variant (consumer process before
+   receive). Activity kinds are never summed together. Returns nil when the
+   service is unknown (no telemetry in the window, no historical data, and not
+   in the service catalog)."
   [duckdb sqlite service start end bucket-ms]
   (let [bucket-ms (or bucket-ms (query-util/select-bucket-ms (- end start)))
         duration-ms (- end start)

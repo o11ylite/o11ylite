@@ -150,6 +150,26 @@
                    "http.response.status_code" "200"}}])
 
   (-export-histogram!
+    "zero-metric-span-service"
+    [{:bucket-counts (-bucket-counts 0) :count 0 :sum 0
+      :attributes {"http.request.method" "GET"
+                   "http.route" "/idle"
+                   "http.response.status_code" "200"}}])
+  (h/export-traces!
+    {:service-name "zero-metric-span-service"
+     :tracer-name "test"
+     :spans [{:trace-id "0000000000000000000000000000000e"
+              :span-id "0000000000000021"
+              :name "GET /span"
+              :kind :server
+              :start-time-ns (* (+ fixture-start 1000) 1000000)
+              :end-time-ns (* (+ fixture-start 1100) 1000000)
+              :attributes {"http.request.method" "GET"
+                           "http.route" "/span"
+                           "http.response.status_code" 500}
+              :status :error}]})
+
+  (-export-histogram!
     "mixed-bucket-service"
     [{:bucket-counts (-bucket-counts 5) :count 5 :sum 10
       :attributes {"http.request.method" "GET"
@@ -538,20 +558,26 @@
         (is (-approx? 2.35 (:latency_p90 summary)))
         (is (-approx? 2.485 (:latency_p99 summary)))))
 
-    (testing "idle histogram remains healthy with zero requests"
+    (testing "zero-observation histograms are not treated as activity data"
       (let [idle (-find-service services "idle-service")
-            http (-activity idle "http_server")
-            summary (:summary http)]
-        (is (= "ok" (get-in idle [:coverage :status])))
-        (is (= 0 (:count summary)))
-        (is (= 0.0 (:rate summary)))
-        (is (nil? (:error_count summary)))
-        (is (nil? (:error_rate summary)))
-        (is (nil? (:client_error_count summary)))
-        (is (nil? (:client_error_rate summary)))
-        (is (= "metrics" (get-in http [:coverage :source])))
-        (is (= "complete" (get-in http [:coverage :operation_attrs])))
-        (is (= "complete" (get-in http [:coverage :error_status])))))
+            coverage (:coverage idle)]
+        (is (= "missing_activity_source" (:status coverage)))
+        (is (empty? (:activities idle)))
+        (is (nil? (-activity idle "http_server")))
+        (is (true? (:has_metrics coverage)))
+        (is (some #{"missing_activity_source"} (:issues coverage)))
+        (is (number? (:last_telemetry_at idle)))))
+
+    (testing "zero-observation metric rows fall back to server spans"
+      (let [entry (-find-service services "zero-metric-span-service")
+            http (-activity entry "http_server")]
+        (is (= "ok" (get-in entry [:coverage :status])))
+        (is (true? (get-in entry [:coverage :has_metrics])))
+        (is (= "spans" (get-in http [:coverage :source])))
+        (is (= "spans" (get-in http [:provenance :source])))
+        (is (= 1 (get-in http [:summary :count])))
+        (is (= 1 (get-in http [:summary :error_count])))
+        (is (= 1.0 (get-in http [:summary :error_rate])))))
 
     (testing "RPC metrics support gRPC status, aliases, and unit conversion"
       (let [rpc (-find-service services "rpc-service")
