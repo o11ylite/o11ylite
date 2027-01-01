@@ -13,6 +13,7 @@
 (ns o11ylite.api.services
   (:require
     [o11ylite.store.services :as services]
+    [o11ylite.store.services.service-type :as service-type]
     [o11ylite.store.services.overview :as overview]
     [o11ylite.util.response :as response]))
 
@@ -21,11 +22,18 @@
 
 (defn- -list-handler
   "List discoverable services.
-   Returns [{:name :first_seen_at :updated_at :last_seen_at} ...], excluding
-   the OTel `unknown_service` placeholder."
+   Returns [{:name :first_seen_at :updated_at :last_seen_at :type :type_label
+   :type_source :type_confidence} ...], excluding the OTel `unknown_service`
+   placeholder. Type fields are read from the cached service catalog."
   [sqlite]
   (fn [_request]
-    (response/json 200 (services/get-discoverable-services sqlite))))
+    (response/json
+      200
+      (mapv (fn [row]
+              (-> row
+                  (dissoc :service_type :type_source :type_confidence)
+                  (merge (service-type/type-info-from-row row))))
+            (services/get-discoverable-services sqlite)))))
 
 (defn- -parse-epoch-ms
   "Parse a non-negative epoch-millisecond query parameter."
