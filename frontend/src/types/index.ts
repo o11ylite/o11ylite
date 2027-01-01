@@ -171,10 +171,63 @@ export interface ServiceOverview extends ServiceTypeInfo {
   }
   coverage: ServiceOverviewCoverage
   activities: ServiceActivityDetail[]
+  observed_dependencies?: ServiceObservedDependencies | null
   latest_trace: {
     trace_id: string
     timestamp: number
   } | null
+}
+
+export type ServiceDependencyEmptyReason =
+  | "missing_traces"
+  | "no_cross_service_edges"
+
+export interface ServiceDependencyProvenance {
+  source: "traces"
+  method: "span_parent_child"
+  sampling: "sampled" | "unknown"
+  approximate: boolean
+  uses_client_metrics: boolean
+  destination_source: string
+  latency_source: string
+  error_source: string
+  latency_unit: string
+}
+
+export interface ServiceDependencyCoverage {
+  status: "ok" | "empty"
+  traces: boolean
+  spans_in_range: number
+  traces_in_range: number
+  cross_service_edges: number
+  issues: string[]
+}
+
+export interface ServiceDependency {
+  direction: "outbound"
+  source_service: string
+  target_service: string
+  call_count: number
+  call_rate: number | null
+  last_observed_at: number | null
+  error_status: ServiceAttrCoverage
+  error_count: number | null
+  error_rate: number | null
+  latency_status: ServiceAttrCoverage
+  latency_observed_count: number
+  latency_p50: number | null
+  latency_p90: number | null
+  latency_p99: number | null
+  latency_unit: string
+  source: "traces"
+  evidence: "span_parent_child"
+}
+
+export interface ServiceObservedDependencies {
+  provenance: ServiceDependencyProvenance
+  coverage: ServiceDependencyCoverage
+  empty_reason: ServiceDependencyEmptyReason | null
+  dependencies: ServiceDependency[]
 }
 
 export interface ServiceSummaryEntry extends ServiceTypeInfo {
