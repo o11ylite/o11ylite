@@ -1,6 +1,7 @@
-import { AlertTriangle, ExternalLink } from "lucide-react"
+import { useState } from "react"
+import { AlertTriangle, ChevronDown, ExternalLink } from "lucide-react"
 
-import { buttonVariants } from "@/components/ui/button"
+import { Button, buttonVariants } from "@/components/ui/button"
 import {
   Card,
   CardContent,
@@ -12,6 +13,7 @@ import {
   OBI_SETUP_GUIDE_URL,
 } from "@/lib/docs-links"
 import { activitySourceLabel } from "@/lib/service-overview"
+import { cn } from "@/lib/utils"
 import type {
   ServiceActivityDetail,
   ServiceActivityKind,
@@ -47,7 +49,7 @@ function DocsButton({
   )
 }
 
-function DocsActions({ showObi = true }: { showObi?: boolean }) {
+export function DocsActions({ showObi = true }: { showObi?: boolean }) {
   return (
     <div className="flex flex-wrap gap-2">
       {showObi && (
@@ -125,6 +127,9 @@ export function ServicesCoverageNotice({
 }: {
   services: ServiceSummaryEntry[]
 }) {
+  const [expandedOverride, setExpandedOverride] = useState<boolean | null>(
+    null,
+  )
   const noActivitySource = services.filter(
     (service) =>
       service.coverage.status === "missing_activity_source" ||
@@ -145,11 +150,16 @@ export function ServicesCoverageNotice({
     return null
   }
 
+  const allServicesAffected =
+    noActivitySource.length + noTelemetry.length + spansOnly.length ===
+    services.length
+  const expanded = expandedOverride ?? allServicesAffected
+
   const title =
     noActivitySource.length > 0
       ? noActivitySource.length === services.length
-        ? "No supported activity source yet"
-        : "Some services have no supported activity source"
+        ? "No services have supported request metrics yet"
+        : "Some services have no supported request metrics"
       : noTelemetry.length > 0
         ? noTelemetry.length === services.length
           ? "No telemetry in the selected time range"
@@ -188,22 +198,54 @@ export function ServicesCoverageNotice({
   return (
     <div
       role="status"
-      className="flex flex-wrap items-start gap-3 rounded-md border border-amber-500/40 bg-amber-500/10 px-4 py-3 text-sm"
+      className="rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-sm"
     >
-      <AlertTriangle className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
-      <div className="min-w-0 flex-1 space-y-2">
-        <div className="space-y-1">
-          <p className="font-medium">{title}</p>
-          {details.map((detail) => (
-            <p key={detail}>{detail}</p>
-          ))}
-          <p>
-            Existing SDK or Collector instrumentation works if it emits the
-            required server metrics; for zero-code HTTP/gRPC on Kubernetes, use
-            OBI. See the Coverage column for per-service details.
-          </p>
+      <div className="flex items-start gap-2">
+        <AlertTriangle
+          className="mt-0.5 size-4 shrink-0"
+          aria-hidden="true"
+        />
+        <div className="min-w-0 flex-1 space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <p className="font-medium">{title}</p>
+            <Button
+              type="button"
+              variant="ghost"
+              size="xs"
+              aria-expanded={expanded}
+              aria-controls="services-coverage-notice-details"
+              onClick={() => setExpandedOverride(!expanded)}
+            >
+              {expanded ? "Hide details" : "Coverage details"}
+              <ChevronDown
+                className={cn(
+                  "size-3.5 transition-transform",
+                  expanded && "rotate-180",
+                )}
+                aria-hidden="true"
+              />
+            </Button>
+          </div>
+          {expanded && (
+            <div
+              id="services-coverage-notice-details"
+              className="space-y-2"
+            >
+              <div className="space-y-1">
+                {details.map((detail) => (
+                  <p key={detail}>{detail}</p>
+                ))}
+                <p>
+                  Existing SDK or Collector instrumentation works if it emits
+                  the required server metrics; for zero-code HTTP/gRPC on
+                  Kubernetes, use OBI. See the Coverage column for per-service
+                  details.
+                </p>
+              </div>
+              <DocsActions />
+            </div>
+          )}
         </div>
-        <DocsActions />
       </div>
     </div>
   )
@@ -351,7 +393,7 @@ export function ServiceCoverageGuidance({
   return (
     <section
       aria-label="Service setup guidance"
-      className="space-y-3 rounded-md border bg-muted/30 px-3 py-3 text-sm"
+      className="space-y-3 text-sm"
     >
       <div className="space-y-3">
         {sections.map((section) => (

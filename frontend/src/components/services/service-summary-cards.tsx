@@ -1,4 +1,7 @@
+import { AlertTriangle, ExternalLink } from "lucide-react"
+
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
+import { APPLICATION_SETUP_GUIDE_URL } from "@/lib/docs-links"
 import {
   formatLatency,
   latencyUnit,
@@ -19,6 +22,12 @@ export function ServiceSummaryCards({
   const unit = latencyUnit(summary, provenance)
   const rate = summarizeActivityRate(activity)
   const errors = summarizeError(activity)
+  const errorCoverageNote =
+    activity.coverage.error_status === "partial"
+      ? "Some operations do not report error status, so error rate is hidden."
+      : activity.coverage.error_status === "missing"
+        ? "Error status is not reported, so error metrics are hidden."
+        : null
 
   return (
     <div className="grid gap-4 md:grid-cols-3">
@@ -55,6 +64,26 @@ export function ServiceSummaryCards({
           <p className="text-xs text-muted-foreground">{errors.detail}</p>
           {errors.secondary && (
             <p className="text-xs text-muted-foreground">{errors.secondary}</p>
+          )}
+          {errorCoverageNote && (
+            <p className="flex items-start gap-1.5 text-xs text-amber-700 dark:text-amber-400">
+              <AlertTriangle
+                className="mt-0.5 size-3.5 shrink-0"
+                aria-hidden="true"
+              />
+              <span>
+                {errorCoverageNote}{" "}
+                <a
+                  href={APPLICATION_SETUP_GUIDE_URL}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center gap-0.5 underline underline-offset-4"
+                >
+                  Configure SDK / Collector
+                  <ExternalLink className="size-3" aria-hidden="true" />
+                </a>
+              </span>
+            </p>
           )}
         </CardContent>
       </Card>

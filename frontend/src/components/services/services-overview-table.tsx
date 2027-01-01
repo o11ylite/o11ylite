@@ -1,9 +1,17 @@
-import { useMemo, useState } from "react"
+import { useMemo, useState, type ReactNode } from "react"
 import { Link, router } from "@inertiajs/react"
-import { ArrowDown, ArrowUp, ArrowUpDown, Search } from "lucide-react"
+import {
+  AlertTriangle,
+  ArrowDown,
+  ArrowUp,
+  ArrowUpDown,
+  CheckCircle2,
+  Search,
+} from "lucide-react"
 
 import { Badge } from "@/components/ui/badge"
 import { Input } from "@/components/ui/input"
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
 import { ServiceTypeBadge } from "@/components/services/service-type-icon"
 import {
   Table,
@@ -15,6 +23,7 @@ import {
 } from "@/components/ui/table"
 import { formatDateTime, formatRelativeTime, useNow } from "@/lib/datetime"
 import {
+  activityCoverageTooltip,
   buildServiceHref,
   canDisplayErrorMetrics,
   coverageSortRank,
@@ -22,8 +31,10 @@ import {
   describeServiceCoverage,
   formatLatency,
   latencyUnit,
+  serviceCoverageTooltip,
   summarizeActivityRate,
   summarizeError,
+  type ServiceCoverageDisplay,
   type CoverageTone,
 } from "@/lib/service-overview"
 import { cn } from "@/lib/utils"
@@ -123,6 +134,104 @@ function coverageBadgeClass(tone: CoverageTone): string {
     default:
       return "text-muted-foreground"
   }
+}
+
+function CoverageStatusTrigger({
+  tooltip,
+  className,
+  children,
+}: {
+  tooltip: string
+  className?: string
+  children: ReactNode
+}) {
+  return (
+    <Popover>
+      <PopoverTrigger
+        render={
+          <button
+            type="button"
+            className={cn(
+              "inline-flex cursor-pointer items-center rounded-md align-middle outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-1 focus-visible:ring-offset-background",
+              className,
+            )}
+            aria-label={`Coverage details: ${tooltip}`}
+            title={tooltip}
+            onClick={(event) => event.stopPropagation()}
+          />
+        }
+      >
+        {children}
+      </PopoverTrigger>
+      <PopoverContent
+        align="start"
+        className="w-80 text-xs"
+        onClick={(event) => event.stopPropagation()}
+      >
+        <p className="text-sm font-medium">Telemetry coverage</p>
+        <p className="text-muted-foreground">{tooltip}</p>
+      </PopoverContent>
+    </Popover>
+  )
+}
+
+function CoverageStatusCell({
+  activity,
+  display,
+  tooltip,
+}: {
+  activity: ServiceActivity | null
+  display: ServiceCoverageDisplay
+  tooltip: string
+}) {
+  if (activity && display.tone === "ok") {
+    return (
+      <CoverageStatusTrigger
+        tooltip={tooltip}
+        className="size-6 justify-center text-emerald-600 dark:text-emerald-400"
+      >
+        <CheckCircle2 className="size-4" aria-hidden="true" />
+      </CoverageStatusTrigger>
+    )
+  }
+
+  if (activity && display.tone === "warning") {
+    const sampled =
+      activity.coverage.source === "spans" ||
+      activity.provenance.source === "spans"
+    const attrsIncomplete =
+      activity.coverage.operation_attrs !== "complete" ||
+      activity.coverage.error_status !== "complete"
+    const parts: string[] = []
+    if (sampled) parts.push("Sampled")
+    if (attrsIncomplete) parts.push("Partial")
+    return (
+      <CoverageStatusTrigger tooltip={tooltip} className="rounded-full">
+        <Badge
+          variant="outline"
+          className={cn("gap-1", coverageBadgeClass("warning"))}
+        >
+          <AlertTriangle aria-hidden="true" />
+          <span>{parts.join(" · ") || "Review"}</span>
+        </Badge>
+      </CoverageStatusTrigger>
+    )
+  }
+
+  return (
+    <CoverageStatusTrigger tooltip={tooltip} className="rounded-full">
+      <Badge
+        variant="outline"
+        className={cn(
+          display.tone === "warning" && "gap-1",
+          coverageBadgeClass(display.tone),
+        )}
+      >
+        {display.tone === "warning" && <AlertTriangle aria-hidden="true" />}
+        <span>{display.label}</span>
+      </Badge>
+    </CoverageStatusTrigger>
+  )
 }
 
 function SortableHeader({
@@ -306,6 +415,9 @@ export function ServicesOverviewTable({
                 const coverageDisplay = activity
                   ? describeActivityCoverage(activity, service.coverage)
                   : describeServiceCoverage(service.coverage)
+                const coverageTooltip = activity
+                  ? activityCoverageTooltip(activity, service.coverage)
+                  : serviceCoverageTooltip(service.coverage)
                 const rateDisplay = activity
                   ? summarizeActivityRate(activity)
                   : null
@@ -385,19 +497,11 @@ export function ServicesOverviewTable({
                       </div>
                     </TableCell>
                     <TableCell>
-                      <div className="flex flex-col items-start gap-1">
-                        <Badge
-                          variant="outline"
-                          className={cn(coverageBadgeClass(coverageDisplay.tone))}
-                        >
-                          {coverageDisplay.label}
-                        </Badge>
-                        {coverageDisplay.detail && (
-                          <span className="text-xs text-muted-foreground">
-                            {coverageDisplay.detail}
-                          </span>
-                        )}
-                      </div>
+                      <CoverageStatusCell
+                        activity={activity}
+                        display={coverageDisplay}
+                        tooltip={coverageTooltip}
+                      />
                     </TableCell>
                     <TableCell className="text-right">
                       {service.last_telemetry_at == null ? (
