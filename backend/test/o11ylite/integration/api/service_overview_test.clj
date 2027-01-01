@@ -605,6 +605,30 @@
       (is (= "GET /span" (:operation (first (:operations http)))))
       (is (not-any? #(= "/zero" (:http_route %)) (:operations http))))))
 
+(deftest service-overview-zero-request-operations-test
+  (testing "zero-request operations are excluded from operation aggregates"
+    (-export-histogram!
+      "mixed-zero-operations-service"
+      [{:bucket-counts [3 0 0 0] :count 3 :sum 15
+        :attributes {"http.request.method" "GET"
+                     "http.route" "/api/users"
+                     "http.response.status_code" "200"}}
+       {:bucket-counts [0 0 0 0] :count 0 :sum 0
+        :attributes {"http.request.method" "GET"
+                     "http.route" "/health"
+                     "http.response.status_code" "200"}}])
+    (let [response (-overview "mixed-zero-operations-service"
+                              fixture-start fixture-end {:bucket_ms 60000})
+          body (:body response)
+          http (-activity body "http_server")
+          operations (:operations http)]
+      (is (= 200 (h/status response)))
+      (is (= 3 (get-in http [:summary :count])))
+      (is (= 1 (count operations)))
+      (is (= "GET /api/users" (:operation (first operations))))
+      (is (= 3 (:count (first operations))))
+      (is (not-any? #(= "/health" (:http_route %)) operations)))))
+
 (deftest service-overview-non-histogram-server-metric-test
   (testing "a gauge named like the server histogram is not a supported activity source"
     (h/export-metrics!

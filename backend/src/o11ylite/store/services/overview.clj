@@ -411,6 +411,7 @@
 (defn- -metric-operations
   [duckdb service start end fields adapter duration-ms]
   (->> (-operations-adapter-query duckdb service start end fields adapter)
+       (filter #(pos? (-count %)))
        (map #(-operation-row adapter % duration-ms))
        (sort-by (fn [op]
                   [(- (:count op))
