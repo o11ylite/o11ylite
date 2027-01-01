@@ -31,7 +31,11 @@ import { RedSignalInfo } from "./red-signal-info"
 function logsUnavailableReason(
   activity: ServiceActivityDetail,
   operation: ServiceActivityDetail["operations"][number],
+  logsAvailable: boolean,
 ): string {
+  if (!logsAvailable) {
+    return "Logs coverage is missing for this service in the selected time range. Add a log pipeline to enable log drilldowns."
+  }
   if (activity.kind === "messaging_consumer") {
     return "Logs are not reliably correlated to messaging operations; open a trace or use Explore to find logs."
   }
@@ -51,11 +55,13 @@ export function ServiceOperationsTable({
   service,
   from,
   to,
+  logsAvailable,
 }: {
   activity: ServiceActivityDetail
   service: string
   from: string
   to: string
+  logsAvailable: boolean
 }) {
   const unit = latencyUnit(activity.summary, activity.provenance)
   const operations = activity.operations
@@ -143,7 +149,7 @@ export function ServiceOperationsTable({
                     })
               const logFilters = operationLogFilters(activity.kind, operation)
               const logsHref =
-                logFilters == null
+                !logsAvailable || logFilters == null
                   ? null
                   : buildExploreHref({
                       service,
@@ -227,7 +233,11 @@ export function ServiceOperationsTable({
                         ) : (
                           <span
                             className="text-xs text-muted-foreground"
-                            title={logsUnavailableReason(activity, operation)}
+                            title={logsUnavailableReason(
+                              activity,
+                              operation,
+                              logsAvailable,
+                            )}
                           >
                             Logs unavailable
                           </span>
