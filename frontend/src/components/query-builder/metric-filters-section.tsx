@@ -1,8 +1,9 @@
-import { Plus } from "lucide-react"
+import { Plus, X } from "lucide-react"
 
 import { Button } from "@/components/ui/button"
 import { useMetricDetailQuery } from "@/hooks/use-metric-detail-query"
-import { type SimpleFilter, type MetricDefinition } from "@/types"
+import { describeFilter, isSimpleFilter } from "@/lib/query-helpers"
+import { type QueryFilter, type SimpleFilter, type MetricDefinition } from "@/types"
 import { FilterChip } from "./filter-chip"
 
 export function MetricFiltersSection({
@@ -10,8 +11,8 @@ export function MetricFiltersSection({
   onFiltersChange,
   metrics,
 }: {
-  filters: SimpleFilter[]
-  onFiltersChange: (filters: SimpleFilter[]) => void
+  filters: QueryFilter[]
+  onFiltersChange: (filters: QueryFilter[]) => void
   metrics: MetricDefinition[]
 }) {
   const firstMetricName = metrics.find((m) => m.name)?.name
@@ -58,12 +59,32 @@ export function MetricFiltersSection({
                 and
               </span>
             )}
-            <FilterChip
-              filter={filter}
-              fields={fields}
-              onUpdate={(f: SimpleFilter) => updateFilter(i, f)}
-              onRemove={() => removeFilter(i)}
-            />
+            {isSimpleFilter(filter) && filter.op !== "not-in" ? (
+              <FilterChip
+                filter={filter}
+                fields={fields}
+                onUpdate={(f: SimpleFilter) => updateFilter(i, f)}
+                onRemove={() => removeFilter(i)}
+              />
+            ) : (
+              <div
+                className="flex items-center gap-1 rounded-md border px-2 py-1 text-xs"
+                title={describeFilter(filter)}
+              >
+                <span className="max-w-[420px] truncate font-mono text-[11px]">
+                  {describeFilter(filter)}
+                </span>
+                <Button
+                  variant="ghost"
+                  size="icon-sm"
+                  onClick={() => removeFilter(i)}
+                  className="text-muted-foreground hover:text-foreground"
+                  aria-label="Remove filter"
+                >
+                  <X />
+                </Button>
+              </div>
+            )}
           </div>
         ))}
         <Button

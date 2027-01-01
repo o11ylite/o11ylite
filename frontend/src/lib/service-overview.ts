@@ -2,13 +2,16 @@ import { createUnitFormatter } from "@/lib/format-metric-value"
 import { urlSafeEncode } from "@/lib/url-codec"
 import type {
   QueryBuilderState,
+  ServiceActivity,
+  ServiceActivityCoverage,
+  ServiceActivityKind,
   ServiceCoverageStatus,
-  ServiceOverview,
   ServiceOverviewCoverage,
   ServiceOverviewOperation,
   ServiceOverviewSummary,
   ServiceProvenance,
   ServiceRedDefinitions,
+  QueryFilter,
   SimpleFilter,
 } from "@/types"
 
@@ -16,11 +19,14 @@ import type {
 // Service Overview Formatting
 // ============================================================================
 
-export function formatRate(value: number | null | undefined): string {
+export function formatRate(
+  value: number | null | undefined,
+  unit = "requests",
+): string {
   if (value == null) return "—"
   return `${new Intl.NumberFormat(undefined, {
     maximumFractionDigits: 2,
-  }).format(value)} req/s`
+  }).format(value)} ${unit}/s`
 }
 
 export function formatCount(value: number | null | undefined): string {
@@ -56,11 +62,32 @@ export function formatPlural(
   return `${formatCount(count)} ${count === 1 ? singular : plural}`
 }
 
+function singularUnit(unit: string): string {
+  switch (unit) {
+    case "requests":
+      return "request"
+    case "messages":
+      return "message"
+    case "operations":
+      return "operation"
+    default:
+      return unit.endsWith("s") ? unit.slice(0, -1) : unit
+  }
+}
+
+function formatUnitCount(count: number, unit: string): string {
+  return `${formatCount(count)} ${count === 1 ? singularUnit(unit) : unit}`
+}
+
+function formatFailedCount(count: number, unit: string): string {
+  return `${formatCount(count)} failed ${count === 1 ? singularUnit(unit) : unit}`
+}
+
 // ============================================================================
 // RED Signal Copy and Definitions
 // ============================================================================
 
-export type RedSignal = "request" | "error" | "latency"
+export type RedSignal = "rate" | "error" | "latency"
 
 export interface SignalInfo {
   title: string
@@ -74,6 +101,8 @@ export function protocolLabel(protocol: string): string {
       return "HTTP"
     case "rpc":
       return "RPC/gRPC"
+    case "messaging":
+      return "Messaging"
     case "span":
       return "Span"
     default:
@@ -81,18 +110,65 @@ export function protocolLabel(protocol: string): string {
   }
 }
 
-export function describeSignalSource(provenance: ServiceProvenance): string {
+export function activityBadgeLabel(kind: ServiceActivityKind): string {
+  switch (kind) {
+    case "http_server":
+      return "HTTP"
+    case "rpc_server":
+      return "RPC/gRPC"
+    case "messaging_consumer":
+      return "Messaging"
+    case "generic":
+      return "Span"
+  }
+}
+
+export function activitySourceLabel(
+  activity: Pick<ServiceActivity, "kind" | "provenance" | "coverage">,
+): string {
+  const source = activity.provenance.source ?? activity.coverage.source
+  if (source === "spans") {
+    return activity.kind === "messaging_consumer"
+      ? "Consumer spans (sampled)"
+      : "Server spans (sampled)"
+  }
+  switch (activity.kind) {
+    case "http_server":
+      return "Request metrics"
+    case "rpc_server":
+      return "RPC metrics"
+    case "messaging_consumer":
+      return "Messaging metrics"
+    default:
+      return "Activity metrics"
+  }
+}
+
+export function describeSignalSource(
+  provenance: ServiceProvenance,
+  kind?: ServiceActivityKind,
+): string {
   if (provenance.source === "spans") {
-    return "Server spans (sampled, approximate; counts are not extrapolated)"
+    const subject = kind === "messaging_consumer" ? "Consumer spans" : "Server spans"
+    return `${subject} (sampled, approximate; counts are not extrapolated)`
   }
   if (provenance.source === "metrics") {
-    const protocols = provenance.protocols.map(protocolLabel).join(" + ")
-    const base = protocols ? `${protocols} server metrics` : "Server metrics"
+    let base: string
+    if (kind === "http_server") {
+      base = "HTTP server metrics"
+    } else if (kind === "rpc_server") {
+      base = "RPC/gRPC server metrics"
+    } else if (kind === "messaging_consumer") {
+      base = "Messaging consumer metrics"
+    } else {
+      const protocols = provenance.protocols.map(protocolLabel).join(" + ")
+      base = protocols ? `${protocols} metrics` : "Activity metrics"
+    }
     return provenance.metrics.length
       ? `${base} (${provenance.metrics.join(", ")})`
       : base
   }
-  return "No request source"
+  return "No activity source"
 }
 
 function sourceLatencyUnitsLabel(provenance: ServiceProvenance): string {
@@ -106,53 +182,57 @@ export function signalInfoFromDefinitions(
   signal: RedSignal,
 ): SignalInfo {
   switch (signal) {
-    case "request":
+    case "rate":
       return {
-        title: definitions.request.name,
-        definition: definitions.request.definition,
-        details: [],
+        title: definitions.rate.name,
+        definition: definitions.rate.definition,
+        details: [`Rate unit: ${definitions.rate.unit} per second.`],
       }
-    case "error": {
-      const details = [
-        "HTTP 4xx responses are client errors and excluded from Error rate.",
-        "Application error logs and exceptions are not included.",
-      ]
-      if (definitions.error.span_fallback_rule) {
-        details.push(definitions.error.span_fallback_rule)
-      }
+    case "error":
       return {
         title: definitions.error.name,
         definition: definitions.error.definition,
-        details,
+        details: [
+          definitions.error.client_errors_classified
+            ? "HTTP 4xx responses are client errors and excluded from Error rate."
+            : "HTTP 4xx client-error classification does not apply to this activity.",
+          "Application error logs and exceptions are not included.",
+        ],
       }
-    }
     case "latency":
       return {
         title: definitions.latency.name,
         definition: definitions.latency.definition,
         details: [
-          `Server-side latency in seconds (p50/p90/p99). Client latency is excluded.`,
+          `Quantiles p50/p90/p99 are reported in seconds (${definitions.latency.unit}).`,
         ],
       }
   }
 }
 
 export function signalInfo(
-  overview: Pick<ServiceOverview, "definitions" | "provenance" | "coverage">,
+  activity: Pick<
+    ServiceActivity,
+    "kind" | "definitions" | "provenance" | "coverage"
+  >,
   signal: RedSignal,
 ): SignalInfo {
-  const info = signalInfoFromDefinitions(overview.definitions, signal)
-  const { provenance, coverage } = overview
+  const info = signalInfoFromDefinitions(activity.definitions, signal)
+  const { provenance, coverage } = activity
   switch (signal) {
-    case "request": {
-      const details = [`Source: ${describeSignalSource(provenance)}.`]
+    case "rate": {
+      const details = [
+        `Source: ${describeSignalSource(provenance, activity.kind)}.`,
+      ]
       if (provenance.source === "spans") {
         details.push("Span counts are sampled observations, not extrapolated.")
       }
       return { ...info, details: [...details, ...info.details] }
     }
     case "error": {
-      const details = [`Source: ${describeSignalSource(provenance)}.`]
+      const details = [
+        `Source: ${describeSignalSource(provenance, activity.kind)}.`,
+      ]
       if (provenance.error_source) {
         details.push(`Error status source: ${provenance.error_source}.`)
       }
@@ -165,7 +245,7 @@ export function signalInfo(
     }
     case "latency": {
       const details = [
-        `Source: ${describeSignalSource(provenance)}.`,
+        `Source: ${describeSignalSource(provenance, activity.kind)}.`,
         `Latency is normalized to seconds; source units: ${sourceLatencyUnitsLabel(provenance)}.`,
       ]
       return { ...info, details: [...details, ...info.details] }
@@ -173,29 +253,28 @@ export function signalInfo(
   }
 }
 
-export function summarizeRequestRate(
-  summary: ServiceOverviewSummary,
-  coverage: ServiceOverviewCoverage,
-  provenance?: ServiceProvenance,
+export function summarizeActivityRate(
+  activity: Pick<ServiceActivity, "summary" | "coverage" | "provenance" | "unit">,
 ): { value: string; detail: string } {
-  if (summary.request_rate == null) {
+  const { summary, coverage, provenance, unit } = activity
+  if (summary.rate == null) {
     return {
       value: "—",
-      detail: coverage.source ? "No requests in range" : "No request source",
+      detail: coverage.source ? `No ${unit} in range` : "No activity source",
     }
   }
-  const requests = summary.requests ?? 0
-  const sampled = provenance?.source === "spans" || coverage.source === "spans"
+  const count = summary.count ?? 0
+  const sampled = provenance.source === "spans" || coverage.source === "spans"
   return {
-    value: formatRate(summary.request_rate),
-    detail: `${formatPlural(requests, "request")}${sampled ? " (sampled)" : ""}`,
+    value: formatRate(summary.rate, unit),
+    detail: `${formatUnitCount(count, unit)}${sampled ? " (sampled)" : ""}`,
   }
 }
 
 export function summarizeError(
-  summary: ServiceOverviewSummary,
-  coverage: ServiceOverviewCoverage,
+  activity: Pick<ServiceActivity, "summary" | "coverage" | "unit">,
 ): { value: string; detail: string; secondary?: string } {
+  const { summary, coverage, unit } = activity
   if (coverage.error_status === "partial") {
     return { value: "—", detail: "Error status coverage incomplete" }
   }
@@ -205,7 +284,10 @@ export function summarizeError(
   if (summary.error_count == null || summary.error_rate == null) {
     return {
       value: "—",
-      detail: summary.requests === 0 ? "No requests in range" : "Error data unavailable",
+      detail:
+        summary.count === 0
+          ? `No ${unit} in range`
+          : "Error data unavailable",
     }
   }
   const secondary =
@@ -214,7 +296,7 @@ export function summarizeError(
       : `${formatPlural(summary.client_error_count, "client error")} excluded`
   return {
     value: formatRatio(summary.error_rate),
-    detail: formatPlural(summary.error_count, "failed request"),
+    detail: formatFailedCount(summary.error_count, unit),
     secondary,
   }
 }
@@ -228,7 +310,7 @@ interface ExploreHrefOptions {
   from: string
   to: string
   signal?: "span" | "log"
-  filters?: SimpleFilter[]
+  filters?: QueryFilter[]
 }
 
 /**
@@ -242,7 +324,7 @@ export function buildExploreHref({
   signal,
   filters = [],
 }: ExploreHrefOptions): string {
-  const allFilters: SimpleFilter[] = []
+  const allFilters: QueryFilter[] = []
   if (signal) {
     allFilters.push({
       field: "meta.signal_type",
@@ -271,40 +353,239 @@ export function buildExploreHref({
   return `/explore?${params.toString()}`
 }
 
-/**
- * Build Explore filters that identify a generalized operation. Returns null
- * when required operation identity fields are incomplete.
- */
-export function operationExploreFilters(
+function spanNameFilters(
   operation: ServiceOverviewOperation,
 ): SimpleFilter[] | null {
-  if (operation.protocol === "http") {
+  const spanName = operation.span_name ?? operation.operation
+  return spanName ? [{ field: "name", op: "=", value: spanName }] : null
+}
+
+const messagingFieldAliases = {
+  system: ["attr.messaging.system.name", "attr.messaging.system"],
+  destination: [
+    "attr.messaging.destination.name",
+    "attr.messaging.destination.template",
+    "attr.messaging.destination",
+  ],
+  subscription: ["attr.messaging.destination.subscription.name"],
+  consumerGroup: [
+    "attr.messaging.consumer.group.name",
+    "attr.messaging.kafka.consumer.group",
+  ],
+  operationType: ["attr.messaging.operation.type", "attr.messaging.operation"],
+} as const
+
+function availableAliases(
+  candidates: readonly string[],
+  catalog: Set<string> | null,
+): string[] {
+  if (catalog == null) {
+    return candidates.length > 0 ? [candidates[0]] : []
+  }
+  return candidates.filter((field) => catalog.has(field))
+}
+
+function equalityFilters(fields: string[], value: string): SimpleFilter[] {
+  return fields.map((field) => ({ field, op: "=" as const, value }))
+}
+
+function combineOr(filters: QueryFilter[]): QueryFilter | null {
+  if (filters.length === 0) return null
+  if (filters.length === 1) return filters[0]
+  return { or: filters }
+}
+
+function messagingIdentityFilters(
+  operation: ServiceOverviewOperation,
+  availableFields?: readonly string[],
+): QueryFilter[] | null {
+  if (!operation.messaging_destination) return null
+  const catalog = availableFields ? new Set(availableFields) : null
+  const destinationAliases = availableAliases(
+    messagingFieldAliases.destination,
+    catalog,
+  )
+  if (destinationAliases.length === 0) return null
+
+  const filters: QueryFilter[] = []
+  if (operation.messaging_system) {
+    const systemGroup = combineOr(
+      equalityFilters(
+        availableAliases(messagingFieldAliases.system, catalog),
+        operation.messaging_system,
+      ),
+    )
+    if (systemGroup) filters.push(systemGroup)
+  }
+  const destinationGroup = combineOr(
+    equalityFilters(destinationAliases, operation.messaging_destination),
+  )
+  if (destinationGroup) filters.push(destinationGroup)
+  if (operation.messaging_subscription) {
+    const subscriptionGroup = combineOr(
+      equalityFilters(
+        availableAliases(messagingFieldAliases.subscription, catalog),
+        operation.messaging_subscription,
+      ),
+    )
+    if (subscriptionGroup) filters.push(subscriptionGroup)
+  }
+  if (operation.messaging_consumer_group) {
+    const groupGroup = combineOr(
+      equalityFilters(
+        availableAliases(messagingFieldAliases.consumerGroup, catalog),
+        operation.messaging_consumer_group,
+      ),
+    )
+    if (groupGroup) filters.push(groupGroup)
+  }
+  return filters
+}
+
+/**
+ * Build Explore filters that identify an operation for its activity kind.
+ * Returns null when required operation identity fields are incomplete or no
+ * matching event attribute column is available.
+ */
+export function operationExploreFilters(
+  kind: ServiceActivityKind,
+  operation: ServiceOverviewOperation,
+  availableFields?: readonly string[],
+): QueryFilter[] | null {
+  switch (kind) {
+    case "http_server":
+      if (operation.http_method && operation.http_route) {
+        return [
+          {
+            field: "attr.http.request.method",
+            op: "=",
+            value: operation.http_method,
+          },
+          { field: "attr.http.route", op: "=", value: operation.http_route },
+        ]
+      }
+      if (!operation.http_method && !operation.http_route) {
+        return spanNameFilters(operation)
+      }
+      return null
+    case "rpc_server":
+      if (operation.rpc_service && operation.rpc_method) {
+        return [
+          { field: "attr.rpc.service", op: "=", value: operation.rpc_service },
+          { field: "attr.rpc.method", op: "=", value: operation.rpc_method },
+        ]
+      }
+      if (!operation.rpc_service && !operation.rpc_method) {
+        return spanNameFilters(operation)
+      }
+      return null
+    case "messaging_consumer":
+      return messagingIdentityFilters(operation, availableFields)
+    case "generic":
+      return spanNameFilters(operation)
+  }
+}
+
+/**
+ * Build Explore filters for the spans of an operation. HTTP/RPC/generic
+ * operations are inbound server spans; messaging process operations match the
+ * backend consumer predicate (consumer spans without an operation type, or
+ * non-producer spans with process operation type), and receive operations
+ * require the receive operation-type attribute.
+ */
+export function operationTraceFilters(
+  kind: ServiceActivityKind,
+  operation: ServiceOverviewOperation,
+  availableFields?: readonly string[],
+): QueryFilter[] | null {
+  const filters = operationExploreFilters(kind, operation, availableFields)
+  if (filters == null) return null
+  if (kind === "messaging_consumer") {
+    const catalog = availableFields ? new Set(availableFields) : null
+    const operationTypeFields = availableAliases(
+      messagingFieldAliases.operationType,
+      catalog,
+    )
+    if (operation.messaging_operation_type === "receive") {
+      const opTypeGroup = combineOr(
+        equalityFilters(operationTypeFields, "receive"),
+      )
+      if (opTypeGroup == null) return null
+      return [
+        ...filters,
+        { field: "span.kind", op: "!=", value: "producer" },
+        opTypeGroup,
+      ]
+    }
+    if (operationTypeFields.length === 0) {
+      return [...filters, { field: "span.kind", op: "=", value: "consumer" }]
+    }
+    const excludedProcessOperations = [
+      "receive",
+      "create",
+      "send",
+      "send_batch",
+      "publish",
+      "settle",
+      "create_batch",
+    ]
+    const consumerBranch: QueryFilter = {
+      and: [
+        { field: "span.kind", op: "=", value: "consumer" },
+        ...operationTypeFields.map((field) => ({
+          field,
+          op: "not-in" as const,
+          value: excludedProcessOperations,
+        })),
+      ],
+    }
+    const processValue = combineOr(
+      equalityFilters(operationTypeFields, "process"),
+    )
+    if (processValue == null) return null
+    const nonConsumerBranch: QueryFilter = {
+      and: [
+        { field: "span.kind", op: "!=", value: "consumer" },
+        processValue,
+      ],
+    }
+    return [
+      ...filters,
+      { field: "span.kind", op: "!=", value: "producer" },
+      { or: [consumerBranch, nonConsumerBranch] },
+    ]
+  }
+  return [{ field: "span.kind", op: "=", value: "server" }, ...filters]
+}
+
+/**
+ * Build Explore filters for logs correlated by protocol attributes. HTTP/RPC
+ * identity attributes work for logs; span-name fallback, messaging, and
+ * generic operations do not have reliable log correlation.
+ */
+export function operationLogFilters(
+  kind: ServiceActivityKind,
+  operation: ServiceOverviewOperation,
+): SimpleFilter[] | null {
+  if (kind === "http_server") {
     if (!operation.http_method || !operation.http_route) return null
     return [
-      { field: "attr.http.request.method", op: "=", value: operation.http_method },
+      {
+        field: "attr.http.request.method",
+        op: "=",
+        value: operation.http_method,
+      },
       { field: "attr.http.route", op: "=", value: operation.http_route },
     ]
   }
-  if (operation.protocol === "rpc") {
+  if (kind === "rpc_server") {
     if (!operation.rpc_service || !operation.rpc_method) return null
     return [
       { field: "attr.rpc.service", op: "=", value: operation.rpc_service },
       { field: "attr.rpc.method", op: "=", value: operation.rpc_method },
     ]
   }
-  const spanName = operation.span_name ?? operation.operation
-  return spanName ? [{ field: "name", op: "=", value: spanName }] : null
-}
-
-/**
- * Build Explore filters for the inbound server spans of an operation.
- */
-export function operationTraceFilters(
-  operation: ServiceOverviewOperation,
-): SimpleFilter[] | null {
-  const filters = operationExploreFilters(operation)
-  if (filters == null) return null
-  return [{ field: "span.kind", op: "=", value: "server" }, ...filters]
+  return null
 }
 
 /**
@@ -331,48 +612,68 @@ export interface ServiceCoverageDisplay {
   tone: CoverageTone
 }
 
+function telemetryWarnings(serviceCoverage: Pick<ServiceOverviewCoverage, "traces" | "logs">): string[] {
+  if (!serviceCoverage.traces && !serviceCoverage.logs) {
+    return ["no traces/logs"]
+  }
+  if (!serviceCoverage.traces) return ["no traces"]
+  if (!serviceCoverage.logs) return ["no logs"]
+  return []
+}
+
 /**
- * Describe a service's coverage state for list/table UIs. Missing request
- * sources are labelled by the telemetry that is present instead of looking
- * like a healthy zero.
+ * Describe one activity's coverage for list/table UIs, including its source,
+ * provenance warnings, attribute coverage, and service telemetry presence.
+ */
+export function describeActivityCoverage(
+  activity: Pick<ServiceActivity, "kind" | "provenance" | "coverage">,
+  serviceCoverage: Pick<ServiceOverviewCoverage, "traces" | "logs">,
+): ServiceCoverageDisplay {
+  const label = activitySourceLabel(activity)
+  const warnings: string[] = []
+  const isSampled =
+    activity.coverage.source === "spans" ||
+    activity.provenance.source === "spans"
+  if (isSampled) {
+    warnings.push("sampled · approximate")
+  }
+  if (activity.coverage.operation_attrs !== "complete") {
+    warnings.push(`operation attrs ${activity.coverage.operation_attrs}`)
+  }
+  if (activity.coverage.error_status !== "complete") {
+    warnings.push(`error status ${activity.coverage.error_status}`)
+  }
+  warnings.push(...telemetryWarnings(serviceCoverage))
+  const hasAttributeWarning =
+    activity.coverage.operation_attrs !== "complete" ||
+    activity.coverage.error_status !== "complete"
+  return {
+    label,
+    detail: warnings.join(" · "),
+    tone: hasAttributeWarning || isSampled ? "warning" : "ok",
+  }
+}
+
+/**
+ * Describe a service with no activity source for list/table UIs. Missing
+ * activity sources are labelled by the telemetry that is present instead of
+ * looking like a healthy zero.
  */
 export function describeServiceCoverage(
   coverage: ServiceOverviewCoverage,
-  provenance?: ServiceProvenance,
 ): ServiceCoverageDisplay {
-  if (coverage.status === "ok") {
-    const warnings: string[] = []
-    const isSampled = coverage.source === "spans" || provenance?.source === "spans"
-    if (isSampled) {
-      warnings.push("sampled · approximate")
-    }
-    if (coverage.operation_attrs && coverage.operation_attrs !== "complete") {
-      warnings.push(`operation attrs ${coverage.operation_attrs}`)
-    }
-    if (coverage.error_status && coverage.error_status !== "complete") {
-      warnings.push(`error status ${coverage.error_status}`)
-    }
-    if (!coverage.traces && !coverage.logs) {
-      warnings.push("no traces/logs")
-    } else if (!coverage.traces) {
-      warnings.push("no traces")
-    } else if (!coverage.logs) {
-      warnings.push("no logs")
-    }
-    const hasAttributeWarning =
-      (coverage.operation_attrs !== null && coverage.operation_attrs !== "complete") ||
-      (coverage.error_status !== null && coverage.error_status !== "complete")
-    return {
-      label: isSampled ? "Server spans (sampled)" : "Request metrics",
-      detail: warnings.join(" · "),
-      tone: hasAttributeWarning || isSampled ? "warning" : "ok",
-    }
-  }
-
   switch (coverage.status) {
-    case "missing_server_metric": {
+    case "ok": {
+      const warnings = telemetryWarnings(coverage)
+      return {
+        label: "Activity available",
+        detail: warnings.join(" · "),
+        tone: "ok",
+      }
+    }
+    case "missing_activity_source": {
       const hasMetrics = coverage.has_metrics ?? false
-      let label = "No request source"
+      let label = "No activity source"
       if (coverage.traces && coverage.logs) {
         label = hasMetrics ? "Traces + logs + metrics" : "Traces + logs"
       } else if (coverage.traces) {
@@ -384,7 +685,7 @@ export function describeServiceCoverage(
       }
       return {
         label,
-        detail: "No request metric or server span",
+        detail: "No supported activity metric or span",
         tone: "warning",
       }
     }
@@ -397,7 +698,7 @@ export function describeServiceCoverage(
 
 const coverageStatusOrder: Record<ServiceCoverageStatus, number> = {
   ok: 0,
-  missing_server_metric: 1,
+  missing_activity_source: 1,
   stale: 2,
   no_data: 3,
 }
@@ -409,7 +710,9 @@ export function coverageSortRank(status: ServiceCoverageStatus): number {
 /**
  * Error figures are only trustworthy when error-status coverage is complete.
  */
-export function canDisplayErrorMetrics(coverage: ServiceOverviewCoverage): boolean {
+export function canDisplayErrorMetrics(
+  coverage: Pick<ServiceActivityCoverage, "error_status">,
+): boolean {
   return coverage.error_status === "complete"
 }
 
@@ -418,10 +721,14 @@ export function buildServiceHref(
   from: string,
   to: string,
   live = false,
+  activityKind?: ServiceActivityKind,
 ): string {
   const params = new URLSearchParams({ from, to })
   if (live) {
     params.set("live", "true")
+  }
+  if (activityKind) {
+    params.set("activity", activityKind)
   }
   return `/services/${encodeURIComponent(serviceName)}?${params.toString()}`
 }

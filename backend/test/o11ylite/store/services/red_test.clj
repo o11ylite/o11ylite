@@ -1,7 +1,8 @@
 ;; ---------------------------------------------------------
 ;; o11ylite.store.services.red-test
 ;;
-;; Unit tests for RED semantics, unit normalization, and error/coverage rules.
+;; Unit tests for RED semantics, activity metadata, unit normalization, and
+;; error/coverage rules.
 ;; ---------------------------------------------------------
 
 (ns o11ylite.store.services.red-test
@@ -9,20 +10,57 @@
     [clojure.test :refer [deftest is testing]]
     [o11ylite.store.services.red :as red]))
 
-(deftest definitions-test
-  (testing "definitions explain RED signals and exclusions"
-    (is (= "Request rate" (get-in red/definitions [:request :name])))
-    (is (= "Error rate" (get-in red/definitions [:error :name])))
-    (is (= "Request latency" (get-in red/definitions [:latency :name])))
-    (is (true? (get-in red/definitions [:error :client_errors_excluded])))
-    (is (false? (get-in red/definitions [:error :application_errors_included])))
-    (is (= "s" (get-in red/definitions [:latency :unit])))
-    (is (= ["protocol_server_metrics" "server_spans"]
-           (get-in red/definitions [:request :source_priority])))
-    (is (some #(= "rpc" (:protocol %))
-              (get-in red/definitions [:error :rules])))
-    (is (some #(and (= "span" (:protocol %)) (:fallback %))
-              (get-in red/definitions [:error :rules])))))
+(deftest activity-config-test
+  (testing "activity metadata exposes explicit units and RED definitions"
+    (let [http (red/activity-config :http_server)
+          rpc (red/activity-config :rpc_server)
+          messaging (red/activity-config :messaging_consumer)
+          generic (red/activity-config :generic)]
+      (is (= "http_server" (:kind http)))
+      (is (= "HTTP server" (:label http)))
+      (is (= "requests" (:unit http)))
+      (is (= "Request rate" (:rate_label http)))
+      (is (= "Request latency" (:latency_label http)))
+      (is (= "Request rate" (get-in http [:definitions :rate :name])))
+      (is (= "requests" (get-in http [:definitions :rate :unit])))
+      (is (= "Error rate" (get-in http [:definitions :error :name])))
+      (is (= "Request latency" (get-in http [:definitions :latency :name])))
+      (is (= "s" (get-in http [:definitions :latency :unit])))
+      (is (true? (get-in http [:definitions :error :client_errors_classified])))
+      (is (false? (get-in http [:definitions :error :application_errors_included])))
+      (is (some #(= "http.response.status_code" (:attribute %))
+                (get-in http [:definitions :error :rules])))
+      (is (some #(and (= "span.status_code" (:attribute %)) (:fallback %))
+                (get-in http [:definitions :error :rules])))
+
+      (is (= "RPC/gRPC server" (:label rpc)))
+      (is (= "requests" (:unit rpc)))
+      (is (false? (get-in rpc [:definitions :error :client_errors_classified])))
+      (is (some #(= ["rpc.response.status_code" "rpc.grpc.status_code"]
+                    (:attributes %))
+                (get-in rpc [:definitions :error :rules])))
+
+      (is (= "Messaging consumer" (:label messaging)))
+      (is (= "messages" (:unit messaging)))
+      (is (= "Message rate" (:rate_label messaging)))
+      (is (= "Processing latency" (:latency_label messaging)))
+      (is (= "messages" (get-in messaging [:definitions :rate :unit])))
+      (is (= "messaging.process.duration"
+             (first (get-in messaging [:definitions :rate :source_priority]))))
+      (is (some #{"messaging.client.operation.duration (process)"}
+                (get-in messaging [:definitions :rate :source_priority])))
+      (is (= "consumer_spans"
+             (last (get-in messaging [:definitions :rate :source_priority]))))
+      (is (false? (get-in messaging [:definitions :error :client_errors_classified])))
+      (is (some #(and (= "error.type" (:attribute %)) (= "present" (:match %)))
+                (get-in messaging [:definitions :error :rules])))
+
+      (is (= "Other server spans" (:label generic)))
+      (is (= "operations" (:unit generic)))
+      (is (= "Operation rate" (:rate_label generic)))
+      (is (= "Operation latency" (:latency_label generic)))
+      (is (= ["server_spans"]
+             (get-in generic [:definitions :rate :source_priority]))))))
 
 (deftest duration-unit-test
   (testing "known duration units normalize to factors relative to seconds"
@@ -108,7 +146,7 @@
            (red/attribute-coverage true 2 0 0 0)))))
 
 (deftest error-metrics-test
-  (testing "complete coverage with requests computes error and client-error fields"
+  (testing "complete coverage with counts computes error and client-error fields"
     (is (= {:error_count 6
             :error_rate (/ 6.0 11.0)
             :client_error_count 2
@@ -123,7 +161,7 @@
               :client_error_rate nil}
              (red/error-metrics 11 0 0 coverage)))))
 
-  (testing "zero requests produce nil error fields"
+  (testing "zero counts produce nil error fields"
     (is (= {:error_count nil
             :error_rate nil
             :client_error_count nil
@@ -138,21 +176,36 @@
       (is (nil? (:client_error_rate errors))))))
 
 (deftest summary-metrics-test
-  (testing "combines request rate, errors, quantiles, and canonical latency unit"
+  (testing "combines neutral count/rate, errors, quantiles, and canonical latency unit"
     (let [summary (red/summary-metrics
                     5
                     2000
                     {:latency_p50 0.01 :latency_p90 0.02 :latency_p99 0.03}
                     (red/error-metrics 5 1 0 "complete"))]
-      (is (= 5 (:requests summary)))
-      (is (= 2.5 (:request_rate summary)))
+      (is (= 5 (:count summary)))
+      (is (= 2.5 (:rate summary)))
       (is (= 1 (:error_count summary)))
       (is (= 0.2 (:error_rate summary)))
       (is (= 0.01 (:latency_p50 summary)))
       (is (= "s" (:latency_unit summary))))))
 
 (deftest provenance-test
-  (testing "metric provenance describes adapters, units, and signal sources"
+  (testing "metric provenance describes adapter, units, and signal sources"
+    (let [provenance (red/metric-provenance
+                       [{:protocol "messaging"
+                         :metric-name "messaging.process.duration"
+                         :source-unit "s"
+                         :error-source "error.type"}])]
+      (is (= "metrics" (:source provenance)))
+      (is (= ["messaging"] (:protocols provenance)))
+      (is (= ["messaging.process.duration"] (:metrics provenance)))
+      (is (= ["s"] (:source_latency_units provenance)))
+      (is (= "complete" (:sampling provenance)))
+      (is (false? (:approximate provenance)))
+      (is (= "messaging.process.duration" (:rate_source provenance)))
+      (is (= "error.type" (:error_source provenance)))
+      (is (= "messaging.process.duration" (:latency_source provenance))))
+
     (let [provenance (red/metric-provenance
                        [{:protocol "http"
                          :metric-name "http.server.request.duration"
@@ -162,38 +215,40 @@
                          :metric-name "rpc.server.call.duration"
                          :source-unit "ms"
                          :error-source "rpc.response.status_code/rpc.grpc.status_code"}])]
-      (is (= "metrics" (:source provenance)))
       (is (= ["http" "rpc"] (:protocols provenance)))
       (is (= ["http.server.request.duration" "rpc.server.call.duration"]
              (:metrics provenance)))
       (is (= ["s" "ms"] (:source_latency_units provenance)))
-      (is (= "complete" (:sampling provenance)))
-      (is (false? (:approximate provenance)))
       (is (= "http.server.request.duration, rpc.server.call.duration"
-             (:request_source provenance)))
+             (:rate_source provenance)))
       (is (= "http.response.status_code, rpc.response.status_code/rpc.grpc.status_code"
              (:error_source provenance)))
       (is (= "http.server.request.duration, rpc.server.call.duration"
              (:latency_source provenance)))))
 
-  (testing "span provenance marks sampled/approximate server-span fallback"
-    (let [provenance (red/span-provenance ["rpc" "http"])]
-      (is (= "spans" (:source provenance)))
-      (is (= ["http" "rpc"] (:protocols provenance)))
-      (is (= [] (:metrics provenance)))
-      (is (= "sampled" (:sampling provenance)))
-      (is (true? (:approximate provenance)))
-      (is (= ["ms"] (:source_latency_units provenance)))
-      (is (= "server_spans" (:request_source provenance)))
-      (is (= "server_span_status" (:error_source provenance)))
-      (is (= "server_spans" (:latency_source provenance))))))
+  (testing "span provenance marks sampled/approximate activity fallback"
+    (doseq [[kind protocol rate-source error-source]
+            [[:http_server "http" "server_spans" "http.response.status_code/span.status_code"]
+             [:rpc_server "rpc" "server_spans" "rpc.status/span.status_code"]
+             [:messaging_consumer "messaging" "consumer_spans" "error.type/span.status_code"]
+             [:generic "span" "server_spans" "span.status_code"]]]
+      (let [provenance (red/span-provenance kind)]
+        (is (= "spans" (:source provenance)) (name kind))
+        (is (= [protocol] (:protocols provenance)) (name kind))
+        (is (= [] (:metrics provenance)) (name kind))
+        (is (= "sampled" (:sampling provenance)) (name kind))
+        (is (true? (:approximate provenance)) (name kind))
+        (is (= ["ms"] (:source_latency_units provenance)) (name kind))
+        (is (= rate-source (:rate_source provenance)) (name kind))
+        (is (= error-source (:error_source provenance)) (name kind))
+        (is (= rate-source (:latency_source provenance)) (name kind))))))
 
 ;; ---------------------------------------------------------
 ;; Rich Comment
 (comment
 
   (require '[kaocha.repl :as k])
-  (k/run #'definitions-test)
+  (k/run #'activity-config-test)
 
   #_()) ; End of rich comment block
 ;; ---------------------------------------------------------

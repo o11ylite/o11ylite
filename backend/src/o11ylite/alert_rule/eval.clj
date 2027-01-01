@@ -34,6 +34,7 @@
     [o11ylite.alert-rule.transitions :as transitions]
     [o11ylite.store.events.query :as events.query]
     [o11ylite.store.metrics.query :as metrics.query]
+    [o11ylite.store.query-util :as query-util]
     [o11ylite.store.schema :as schema]
     [o11ylite.util.telemetry :as telemetry]
     [steffan-westcott.clj-otel.api.trace.span :as span]))
@@ -139,7 +140,8 @@
               fields (schema/fetch-event-fields duckdb)]
           (if-let [validation-error (events.query/validate fields full-query)]
             {:present nil :error (str "Validation error: " (:error validation-error))}
-            (let [result (events.query/execute duckdb full-query)]
+            (let [normalized-query (query-util/normalize-filter fields full-query)
+                  result (events.query/execute duckdb normalized-query)]
               {:present (or (-events-presence result group-fields) {}) :error nil})))
 
         "metrics"

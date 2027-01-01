@@ -46,13 +46,26 @@
 ;; Filter Schemas
 
 (def filter-op
-  [:enum "=" "!=" ">" "<" ">=" "<=" "contains" "exists" "starts-with"])
+  [:enum "=" "!=" ">" "<" ">=" "<=" "contains" "exists" "starts-with" "not-in"])
+
+(def ^:private not-in-value
+  "Non-empty list of non-null scalar values for the not-in operator."
+  [:sequential {:min 1} [:or :string number? :boolean]])
 
 (def simple-filter
-  [:map {:closed true}
-   [:field field-name]
-   [:op filter-op]
-   [:value :any]])
+  "Simple filter. `not-in` requires a non-empty list of non-null scalars."
+  [:multi {:dispatch (fn [{:keys [op]}]
+                       (if (= op "not-in") :not-in :other))}
+   [:not-in
+    [:map {:closed true}
+     [:field field-name]
+     [:op [:= "not-in"]]
+     [:value not-in-value]]]
+   [:other
+    [:map {:closed true}
+     [:field field-name]
+     [:op filter-op]
+     [:value :any]]]])
 
 (def filter-expr
   "Recursive filter expression: simple | {and: [...]} | {or: [...]}."

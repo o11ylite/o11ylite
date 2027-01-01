@@ -16,11 +16,11 @@ import {
   type Visualization,
   type VisualizationType,
   type TimeSeriesVisualization,
-  type SimpleFilter,
   type Aggregation,
 } from "@/types"
 import { useEventFieldsQuery } from "@/hooks/use-event-fields-query"
 import { useServicesQuery } from "@/hooks/use-services-query"
+import { isQueryFilterComplete } from "@/lib/query-helpers"
 import { FiltersSection } from "./filters-section"
 import { AggregationSection } from "./aggregation-section"
 import { MetricsSection } from "./metrics-section"
@@ -30,14 +30,11 @@ import { MetricFiltersSection } from "./metric-filters-section"
 import { LimitSelector } from "./limit-selector"
 import { HavingSection } from "./having-section"
 
-const isFilterComplete = (f: SimpleFilter) =>
-  f.field !== "" && (f.op === "exists" || f.value !== "")
-
 const isAggregationComplete = (a: Aggregation) =>
   a.function === "count" || (a.field !== "" && a.field !== "*")
 
 const isStateComplete = (state: QueryBuilderState) =>
-  state.filters.every(isFilterComplete) &&
+  state.filters.every(isQueryFilterComplete) &&
   state.aggregations.every(isAggregationComplete)
 
 export function QueryBuilder({

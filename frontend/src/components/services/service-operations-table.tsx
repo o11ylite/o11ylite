@@ -10,7 +10,9 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table"
+import { useEventFieldsQuery } from "@/hooks/use-event-fields-query"
 import {
+  activityBadgeLabel,
   buildExploreHref,
   formatCount,
   formatLatency,
@@ -18,32 +20,60 @@ import {
   formatRatio,
   latencyUnit,
   operationExploreFilters,
+  operationLogFilters,
   operationTraceFilters,
-  protocolLabel,
   signalInfo,
 } from "@/lib/service-overview"
-import type { ServiceOverview } from "@/types"
+import type { ServiceActivityDetail } from "@/types"
 
 import { RedSignalInfo } from "./red-signal-info"
 
+function logsUnavailableReason(
+  activity: ServiceActivityDetail,
+  operation: ServiceActivityDetail["operations"][number],
+): string {
+  if (activity.kind === "messaging_consumer") {
+    return "Logs are not reliably correlated to messaging operations; open a trace or use Explore to find logs."
+  }
+  const spanNameFallback =
+    (activity.kind === "http_server" &&
+      (!operation.http_method || !operation.http_route)) ||
+    (activity.kind === "rpc_server" &&
+      (!operation.rpc_service || !operation.rpc_method))
+  if (activity.kind === "generic" || spanNameFallback) {
+    return "Logs are not correlated to span names; open a trace or use Explore to find logs."
+  }
+  return "Logs are not available for this operation."
+}
+
 export function ServiceOperationsTable({
-  overview,
+  activity,
   service,
   from,
   to,
 }: {
-  overview: ServiceOverview
+  activity: ServiceActivityDetail
   service: string
   from: string
   to: string
 }) {
-  const unit = latencyUnit(overview.summary, overview.provenance)
-  const operations = overview.operations
+  const unit = latencyUnit(activity.summary, activity.provenance)
+  const operations = activity.operations
+  const { fields: eventFields, isLoading: eventFieldsLoading } =
+    useEventFieldsQuery()
+  const availableEventFields = eventFieldsLoading
+    ? []
+    : eventFields.map((field) => field.name)
   const errorIncomplete =
-    overview.coverage.error_status !== null &&
-    overview.coverage.error_status !== "complete"
-  const errorInfo = signalInfo(overview, "error")
-  const latencyInfo = signalInfo(overview, "latency")
+    activity.coverage.error_status !== "complete"
+  const errorInfo = signalInfo(activity, "error")
+  const latencyInfo = signalInfo(activity, "latency")
+  const countHeaderBase =
+    activity.unit.charAt(0).toUpperCase() + activity.unit.slice(1)
+  const countHeader =
+    activity.coverage.source === "spans"
+      ? `${countHeaderBase} (sampled)`
+      : countHeaderBase
 
   return (
     <div className="rounded-md border">
@@ -53,16 +83,14 @@ export function ServiceOperationsTable({
             <TableHead>Operation</TableHead>
             <TableHead
               className={
-                overview.coverage.source === "spans"
+                activity.coverage.source === "spans"
                   ? "whitespace-normal text-right"
                   : "text-right"
               }
             >
-              {overview.coverage.source === "spans"
-                ? "Requests (sampled)"
-                : "Requests"}
+              {countHeader}
             </TableHead>
-            <TableHead className="text-right">Request rate</TableHead>
+            <TableHead className="text-right">{activity.rate_label}</TableHead>
             <TableHead className="text-right">Error count</TableHead>
             <TableHead className="text-right">
               <div className="inline-flex items-center justify-end gap-1">
@@ -93,8 +121,16 @@ export function ServiceOperationsTable({
             </TableRow>
           ) : (
             operations.map((operation, index) => {
-              const filters = operationExploreFilters(operation)
-              const traceFilters = operationTraceFilters(operation)
+              const filters = operationExploreFilters(
+                activity.kind,
+                operation,
+                availableEventFields,
+              )
+              const traceFilters = operationTraceFilters(
+                activity.kind,
+                operation,
+                availableEventFields,
+              )
               const tracesHref =
                 traceFilters == null
                   ? null
@@ -105,15 +141,16 @@ export function ServiceOperationsTable({
                       signal: "span",
                       filters: traceFilters,
                     })
+              const logFilters = operationLogFilters(activity.kind, operation)
               const logsHref =
-                filters == null || operation.protocol === "span"
+                logFilters == null
                   ? null
                   : buildExploreHref({
                       service,
                       from,
                       to,
                       signal: "log",
-                      filters,
+                      filters: logFilters,
                     })
               const errorCount =
                 errorIncomplete || operation.error_count == null
@@ -129,12 +166,12 @@ export function ServiceOperationsTable({
                   : undefined
               return (
                 <TableRow
-                  key={`${operation.protocol}-${operation.operation ?? "unknown"}-${index}`}
+                  key={`${activity.kind}-${operation.operation ?? "unknown"}-${index}`}
                 >
                   <TableCell>
                     <div className="flex items-center gap-2">
                       <Badge variant="outline">
-                        {protocolLabel(operation.protocol)}
+                        {activityBadgeLabel(activity.kind)}
                       </Badge>
                       <span className="font-mono text-xs">
                         {operation.operation ?? (
@@ -146,10 +183,10 @@ export function ServiceOperationsTable({
                     </div>
                   </TableCell>
                   <TableCell className="text-right tabular-nums">
-                    {formatCount(operation.requests)}
+                    {formatCount(operation.count)}
                   </TableCell>
                   <TableCell className="text-right tabular-nums">
-                    {formatRate(operation.request_rate)}
+                    {formatRate(operation.rate, activity.unit)}
                   </TableCell>
                   <TableCell
                     className="text-right tabular-nums"
@@ -170,12 +207,12 @@ export function ServiceOperationsTable({
                     {formatLatency(operation.latency_p99, unit)}
                   </TableCell>
                   <TableCell>
-                    {filters != null ? (
+                    {filters != null && tracesHref != null ? (
                       <div className="flex items-center gap-1">
                         <Button
                           variant="ghost"
                           size="xs"
-                          render={<Link href={tracesHref!} />}
+                          render={<Link href={tracesHref} />}
                         >
                           Traces
                         </Button>
@@ -190,7 +227,7 @@ export function ServiceOperationsTable({
                         ) : (
                           <span
                             className="text-xs text-muted-foreground"
-                            title="Logs are not correlated to span names; open a trace or use Explore to find logs."
+                            title={logsUnavailableReason(activity, operation)}
                           >
                             Logs unavailable
                           </span>
@@ -199,7 +236,7 @@ export function ServiceOperationsTable({
                     ) : (
                       <span
                         className="text-xs text-muted-foreground"
-                        title="Cannot build an operation-scoped drilldown without complete HTTP method/route, RPC service/method, or span name fields."
+                        title="Cannot build an operation-scoped drilldown without complete HTTP method/route, RPC service/method, messaging destination, or span name fields."
                       >
                         Operation filter unavailable
                       </span>

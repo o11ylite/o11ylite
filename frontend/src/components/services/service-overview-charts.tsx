@@ -1,28 +1,38 @@
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { TimeSeriesChart } from "@/components/results/time-series/time-series-chart"
 import { latencyUnit } from "@/lib/service-overview"
-import type { ServiceOverview, TimeSeriesQueryResult } from "@/types"
+import type {
+  ServiceActivityDetail,
+  ServiceOverview,
+  TimeSeriesQueryResult,
+} from "@/types"
 
-function rateChartData(overview: ServiceOverview): TimeSeriesQueryResult {
+function rateChartData(
+  activity: ServiceActivityDetail,
+  window: ServiceOverview["window"],
+): TimeSeriesQueryResult {
   return {
-    bucket_ms: overview.window.bucket_ms,
-    start_ms: overview.window.start_ms,
-    end_ms: overview.window.end_ms,
+    bucket_ms: window.bucket_ms,
+    start_ms: window.start_ms,
+    end_ms: window.end_ms,
     series: [
       {
         labels: {},
-        name: "Requests/s",
-        data: overview.series.map((point) => ({
+        name: `${activity.unit}/s`,
+        data: activity.series.map((point) => ({
           timestamp: point.timestamp,
-          value: point.request_rate,
+          value: point.rate,
         })),
       },
     ],
   }
 }
 
-function latencyChartData(overview: ServiceOverview): TimeSeriesQueryResult | null {
-  const unit = latencyUnit(overview.summary, overview.provenance)
+function latencyChartData(
+  activity: ServiceActivityDetail,
+  window: ServiceOverview["window"],
+): TimeSeriesQueryResult | null {
+  const unit = latencyUnit(activity.summary, activity.provenance)
   const quantiles = [
     { key: "latency_p50", name: "Latency p50" },
     { key: "latency_p90", name: "Latency p90" },
@@ -34,7 +44,7 @@ function latencyChartData(overview: ServiceOverview): TimeSeriesQueryResult | nu
       labels: {},
       name,
       unit,
-      data: overview.series.flatMap((point) =>
+      data: activity.series.flatMap((point) =>
         point[key] == null
           ? []
           : [{ timestamp: point.timestamp, value: point[key] }],
@@ -45,26 +55,34 @@ function latencyChartData(overview: ServiceOverview): TimeSeriesQueryResult | nu
   if (series.length === 0) return null
 
   return {
-    bucket_ms: overview.window.bucket_ms,
-    start_ms: overview.window.start_ms,
-    end_ms: overview.window.end_ms,
+    bucket_ms: window.bucket_ms,
+    start_ms: window.start_ms,
+    end_ms: window.end_ms,
     series,
   }
 }
 
-export function ServiceOverviewCharts({ overview }: { overview: ServiceOverview }) {
-  if (overview.series.length === 0) return null
-  const latency = latencyChartData(overview)
+export function ServiceOverviewCharts({
+  activity,
+  window,
+}: {
+  activity: ServiceActivityDetail
+  window: ServiceOverview["window"]
+}) {
+  if (activity.series.length === 0) return null
+  const latency = latencyChartData(activity, window)
 
   return (
     <div className="grid gap-4 lg:grid-cols-2">
       <Card>
         <CardHeader>
-          <CardTitle className="text-sm font-medium">Request rate over time</CardTitle>
+          <CardTitle className="text-sm font-medium">
+            {activity.rate_label} over time
+          </CardTitle>
         </CardHeader>
         <CardContent>
           <TimeSeriesChart
-            data={rateChartData(overview)}
+            data={rateChartData(activity, window)}
             containerClassName="h-[220px] w-full px-2 pb-2 pt-1 touch-pan-y"
           />
         </CardContent>
@@ -74,7 +92,7 @@ export function ServiceOverviewCharts({ overview }: { overview: ServiceOverview 
         <Card>
           <CardHeader>
             <CardTitle className="text-sm font-medium">
-              Request latency quantiles over time
+              {activity.latency_label} quantiles over time
             </CardTitle>
           </CardHeader>
           <CardContent>

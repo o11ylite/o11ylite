@@ -127,6 +127,50 @@
         (is (number? (:last_eval_at rule))
             "last_eval_at should be a numeric timestamp")))))
 
+(deftest not-in-filter-evaluation-test
+  (testing "not-in filter matches missing/empty attributes and excludes listed values"
+    (let [rule-id (create-alert-rule!
+                    {:name "Not-in filter alert"
+                     :query {:filter {:and [{:field "service" :op "=" :value "not-in-svc"}
+                                            {:field "attr.messaging.operation.type"
+                                             :op "not-in"
+                                             :value ["receive" "settle"]}]}
+                             :visualization {:type "table"}}
+                     :eval_window_ms 7200000})]
+      ;; Excluded operation types only: no match, and the query must normalize
+      ;; instead of failing evaluation.
+      (h/ingest-sample-events! 1 {:service "not-in-svc"
+                                  :attr.messaging.operation.type "receive"})
+      (h/ingest-sample-events! 1 {:service "not-in-svc"
+                                  :attr.messaging.operation.type "settle"})
+      (alert-rule/run-evaluation-cycle! (duckdb) (sqlite) nil)
+      (let [rule (store/get-by-id (sqlite) rule-id)]
+        (is (= "ok" (get-rule-state rule-id)))
+        (is (nil? (:last_eval_error rule))
+            "not-in query should normalize before alert evaluation"))
+
+      ;; A span missing the optional operation type matches not-in.
+      (h/ingest-sample-events! 1 {:service "not-in-svc"})
+      (alert-rule/run-evaluation-cycle! (duckdb) (sqlite) nil)
+      (is (= "firing" (get-rule-state rule-id))
+          "missing operation type should match not-in"))
+
+    (testing "not-in keeps non-excluded operation types"
+      (let [rule-id (create-alert-rule!
+                      {:name "Not-in process alert"
+                       :query {:filter {:and [{:field "service" :op "=" :value "not-in-process-svc"}
+                                              {:field "attr.messaging.operation.type"
+                                               :op "not-in"
+                                               :value ["receive" "settle"]}]}
+                               :visualization {:type "table"}}
+                       :eval_window_ms 7200000})]
+        (h/ingest-sample-events! 1 {:service "not-in-process-svc"
+                                    :attr.messaging.operation.type "process"})
+        (alert-rule/run-evaluation-cycle! (duckdb) (sqlite) nil)
+        (let [rule (store/get-by-id (sqlite) rule-id)]
+          (is (= "firing" (get-rule-state rule-id)))
+          (is (nil? (:last_eval_error rule))))))))
+
 ;; ---------------------------------------------------------
 ;; Absence Detection (no_result mode)
 

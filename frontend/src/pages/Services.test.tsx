@@ -7,6 +7,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest
 import * as React from "react"
 
 import type {
+  ServiceActivity,
   ServiceOverviewSummary,
   ServiceProvenance,
   ServiceRedDefinitions,
@@ -18,47 +19,63 @@ const NOW_MS = Date.now()
 const EDGE_LAST_SEEN = NOW_MS - 30_000
 const ORDERS_LAST_SEEN = NOW_MS - 60_000
 const SPAN_LAST_SEEN = NOW_MS - 90_000
+const MIXED_LAST_SEEN = NOW_MS - 100_000
 const TRACES_LAST_SEEN = NOW_MS - 120_000
 const STALE_LAST_SEEN = NOW_MS - 3_600_000
 
-const definitions: ServiceRedDefinitions = {
-  request: {
+const httpDefinitions: ServiceRedDefinitions = {
+  rate: {
     name: "Request rate",
+    unit: "requests",
     definition:
-      "One count per inbound server request or operation. Protocol server metrics are preferred; server spans are used only when no supported server metrics exist. Client spans are excluded.",
-    source_priority: ["protocol_server_metrics", "server_spans"],
+      "One count per inbound HTTP server request. Client requests and other activity kinds are excluded; activity kinds are never summed.",
+    source_priority: ["http.server.request.duration", "server_spans"],
   },
   error: {
     name: "Error rate",
     definition:
-      "Failed server requests. HTTP 5xx responses and non-OK RPC/gRPC statuses count as errors; HTTP 4xx responses are client errors and are excluded from Error rate. Application errors from logs or exceptions are not included.",
+      "Failed server requests. HTTP 5xx responses count as errors; HTTP 4xx responses are client errors and are excluded from Error rate. Application errors from logs or exceptions are not included.",
     rules: [],
-    span_fallback_rule:
-      "HTTP/RPC server spans use their protocol status attribute when present; otherwise span.status_code = ERROR counts as a failed request.",
-    client_errors_excluded: true,
+    client_errors_classified: true,
     application_errors_included: false,
   },
   latency: {
     name: "Request latency",
     definition:
-      "Server-side request latency from the same source as request rate. Client latency is excluded.",
+      "Server-side HTTP request latency from the same source as Request rate. Client latency is excluded.",
     unit: "s",
     quantiles: ["p50", "p90", "p99"],
-    source_priority: ["protocol_server_metrics", "server_spans"],
+    source_priority: ["http.server.request.duration", "server_spans"],
   },
 }
 
-const emptySummary: ServiceOverviewSummary = {
-  requests: null,
-  request_rate: null,
-  error_count: null,
-  error_rate: null,
-  client_error_count: null,
-  client_error_rate: null,
-  latency_p50: null,
-  latency_p90: null,
-  latency_p99: null,
-  latency_unit: "s",
+const messagingDefinitions: ServiceRedDefinitions = {
+  rate: {
+    name: "Message rate",
+    unit: "messages",
+    definition:
+      "One count per consumed/processed message operation. Producer/sent messages are excluded; activity kinds are never summed.",
+    source_priority: [
+      "messaging.process.duration",
+      "messaging.client.operation.duration (process)",
+    ],
+  },
+  error: {
+    name: "Error rate",
+    definition:
+      "Failed consumer processing operations: error.type is set on the messaging metric or a consumer span has error.type or span.status_code = ERROR.",
+    rules: [],
+    client_errors_classified: false,
+    application_errors_included: false,
+  },
+  latency: {
+    name: "Processing latency",
+    definition:
+      "Consumer-side message processing latency from the same source as Message rate.",
+    unit: "s",
+    quantiles: ["p50", "p90", "p99"],
+    source_priority: ["messaging.process.duration", "consumer_spans"],
+  },
 }
 
 const httpMetricsProvenance: ServiceProvenance = {
@@ -69,7 +86,7 @@ const httpMetricsProvenance: ServiceProvenance = {
   approximate: false,
   latency_unit: "s",
   source_latency_units: ["s"],
-  request_source: "http.server.request.duration",
+  rate_source: "http.server.request.duration",
   error_source: "http.response.status_code",
   latency_source: "http.server.request.duration",
 }
@@ -82,30 +99,43 @@ const spansProvenance: ServiceProvenance = {
   approximate: true,
   latency_unit: "s",
   source_latency_units: ["ms"],
-  request_source: "server_spans",
-  error_source: "server_span_status",
+  rate_source: "server_spans",
+  error_source: "http.response.status_code/span.status_code",
   latency_source: "server_spans",
 }
 
-const noSourceProvenance: ServiceProvenance = {
-  source: null,
-  protocols: [],
-  metrics: [],
-  sampling: "unknown",
+const messagingMetricsProvenance: ServiceProvenance = {
+  source: "metrics",
+  protocols: ["messaging"],
+  metrics: ["messaging.process.duration"],
+  sampling: "complete",
   approximate: false,
   latency_unit: "s",
-  source_latency_units: [],
-  request_source: null,
-  error_source: null,
-  latency_source: null,
+  source_latency_units: ["s"],
+  rate_source: "messaging.process.duration",
+  error_source: "error.type",
+  latency_source: "messaging.process.duration",
 }
 
-const mockServices: ServiceSummaryEntry[] = [
-  {
-    name: "edge",
+function activity(overrides: Partial<ServiceActivity> = {}): ServiceActivity {
+  return {
+    kind: "http_server",
+    label: "HTTP server",
+    unit: "requests",
+    rate_label: "Request rate",
+    latency_label: "Request latency",
+    definitions: httpDefinitions,
+    provenance: httpMetricsProvenance,
+    coverage: {
+      status: "ok",
+      source: "metrics",
+      operation_attrs: "complete",
+      error_status: "complete",
+      issues: [],
+    },
     summary: {
-      requests: 87,
-      request_rate: 1.45,
+      count: 87,
+      rate: 1.45,
       error_count: 0,
       error_rate: 0,
       client_error_count: 0,
@@ -115,15 +145,32 @@ const mockServices: ServiceSummaryEntry[] = [
       latency_p99: 0.00495,
       latency_unit: "s",
     },
-    provenance: httpMetricsProvenance,
+    ...overrides,
+  }
+}
+
+const emptySummary: ServiceOverviewSummary = {
+  count: null,
+  rate: null,
+  error_count: null,
+  error_rate: null,
+  client_error_count: null,
+  client_error_rate: null,
+  latency_p50: null,
+  latency_p90: null,
+  latency_p99: null,
+  latency_unit: "s",
+}
+
+const mockServices: ServiceSummaryEntry[] = [
+  {
+    name: "edge",
+    activities: [activity()],
     coverage: {
       status: "ok",
-      source: "metrics",
       traces: true,
       logs: false,
       has_metrics: true,
-      operation_attrs: "complete",
-      error_status: "complete",
       last_activity_at: EDGE_LAST_SEEN,
       issues: ["missing_logs"],
     },
@@ -131,55 +178,122 @@ const mockServices: ServiceSummaryEntry[] = [
   },
   {
     name: "orders-api",
-    summary: {
-      requests: 100,
-      request_rate: 0.0278,
-      error_count: null,
-      error_rate: null,
-      client_error_count: null,
-      client_error_rate: null,
-      latency_p50: 0.01,
-      latency_p90: 0.02,
-      latency_p99: 0.03,
-      latency_unit: "s",
-    },
-    provenance: httpMetricsProvenance,
+    activities: [
+      activity({
+        coverage: {
+          status: "ok",
+          source: "metrics",
+          operation_attrs: "complete",
+          error_status: "partial",
+          issues: ["missing_error_status"],
+        },
+        summary: {
+          ...emptySummary,
+          count: 100,
+          rate: 0.0278,
+          latency_p50: 0.01,
+          latency_p90: 0.02,
+          latency_p99: 0.03,
+        },
+      }),
+    ],
     coverage: {
       status: "ok",
-      source: "metrics",
       traces: false,
       logs: true,
       has_metrics: true,
-      operation_attrs: "complete",
-      error_status: "partial",
       last_activity_at: ORDERS_LAST_SEEN,
-      issues: ["missing_error_status", "missing_traces"],
+      issues: ["missing_traces"],
     },
     last_telemetry_at: ORDERS_LAST_SEEN,
   },
   {
-    name: "span-only",
-    summary: {
-      requests: 6,
-      request_rate: 0.1,
-      error_count: 3,
-      error_rate: 0.5,
-      client_error_count: 1,
-      client_error_rate: 1 / 6,
-      latency_p50: 0.035,
-      latency_p90: 0.055,
-      latency_p99: 0.0595,
-      latency_unit: "s",
-    },
-    provenance: spansProvenance,
+    name: "mixed",
+    activities: [
+      activity({
+        summary: {
+          ...emptySummary,
+          count: 5,
+          rate: 5 / 60,
+          error_count: 1,
+          error_rate: 0.2,
+          client_error_count: 0,
+          client_error_rate: 0,
+          latency_p50: 0.00625,
+          latency_p90: 0.015,
+          latency_p99: 0.0195,
+        },
+      }),
+      activity({
+        kind: "messaging_consumer",
+        label: "Messaging consumer",
+        unit: "messages",
+        rate_label: "Message rate",
+        latency_label: "Processing latency",
+        definitions: messagingDefinitions,
+        provenance: messagingMetricsProvenance,
+        coverage: {
+          status: "ok",
+          source: "metrics",
+          operation_attrs: "complete",
+          error_status: "complete",
+          issues: [],
+        },
+        summary: {
+          count: 8,
+          rate: 8 / 60,
+          error_count: 2,
+          error_rate: 0.25,
+          client_error_count: null,
+          client_error_rate: null,
+          latency_p50: 0.0166666667,
+          latency_p90: 0.026,
+          latency_p99: 0.0296,
+          latency_unit: "s",
+        },
+      }),
+    ],
     coverage: {
       status: "ok",
-      source: "spans",
+      traces: false,
+      logs: false,
+      has_metrics: true,
+      last_activity_at: MIXED_LAST_SEEN,
+      issues: ["missing_traces", "missing_logs"],
+    },
+    last_telemetry_at: MIXED_LAST_SEEN,
+  },
+  {
+    name: "span-only",
+    activities: [
+      activity({
+        provenance: spansProvenance,
+        coverage: {
+          status: "ok",
+          source: "spans",
+          operation_attrs: "complete",
+          error_status: "complete",
+          issues: [],
+        },
+        summary: {
+          count: 6,
+          rate: 0.1,
+          error_count: 3,
+          error_rate: 0.5,
+          client_error_count: 1,
+          client_error_rate: 1 / 6,
+          latency_p50: 0.035,
+          latency_p90: 0.055,
+          latency_p99: 0.0595,
+          latency_unit: "s",
+        },
+      }),
+    ],
+    coverage: {
+      status: "ok",
       traces: true,
       logs: false,
       has_metrics: false,
-      operation_attrs: "complete",
-      error_status: "complete",
       last_activity_at: SPAN_LAST_SEEN,
       issues: ["missing_logs"],
     },
@@ -187,33 +301,25 @@ const mockServices: ServiceSummaryEntry[] = [
   },
   {
     name: "traces-only",
-    summary: emptySummary,
-    provenance: noSourceProvenance,
+    activities: [],
     coverage: {
-      status: "missing_server_metric",
-      source: null,
+      status: "missing_activity_source",
       traces: true,
       logs: false,
       has_metrics: false,
-      operation_attrs: null,
-      error_status: null,
       last_activity_at: TRACES_LAST_SEEN,
-      issues: ["missing_server_metric", "missing_logs"],
+      issues: ["missing_activity_source", "missing_logs"],
     },
     last_telemetry_at: TRACES_LAST_SEEN,
   },
   {
     name: "stale-service",
-    summary: emptySummary,
-    provenance: noSourceProvenance,
+    activities: [],
     coverage: {
       status: "stale",
-      source: null,
       traces: false,
       logs: false,
       has_metrics: false,
-      operation_attrs: null,
-      error_status: null,
       last_activity_at: STALE_LAST_SEEN,
       issues: ["stale", "missing_traces", "missing_logs"],
     },
@@ -221,16 +327,12 @@ const mockServices: ServiceSummaryEntry[] = [
   },
   {
     name: "catalog-only",
-    summary: emptySummary,
-    provenance: noSourceProvenance,
+    activities: [],
     coverage: {
       status: "no_data",
-      source: null,
       traces: false,
       logs: false,
       has_metrics: false,
-      operation_attrs: null,
-      error_status: null,
       last_activity_at: null,
       issues: ["no_data", "missing_traces", "missing_logs"],
     },
@@ -243,7 +345,6 @@ const mockSummaryResponse: ServicesSummaryResponse = {
     start_ms: NOW_MS - 3_600_000,
     end_ms: NOW_MS,
   },
-  definitions,
   services: mockServices,
 }
 
@@ -311,7 +412,7 @@ function rowServiceNames(): string[] {
 }
 
 describe("Services page", () => {
-  it("renders RED summaries, coverage states, and time-range-scoped links", async () => {
+  it("renders per-activity RED summaries, coverage states, and activity-scoped links", async () => {
     renderServices()
 
     expect(await screen.findByRole("link", { name: "edge" })).toBeInTheDocument()
@@ -332,10 +433,12 @@ describe("Services page", () => {
     expect(edgeUrl.pathname).toBe("/services/edge")
     expect(edgeUrl.searchParams.get("from")).toBe("now-1h")
     expect(edgeUrl.searchParams.get("to")).toBe("now")
+    expect(edgeUrl.searchParams.get("activity")).toBe("http_server")
 
     for (const header of [
       "Service",
-      "Request rate",
+      "Activity",
+      "Rate",
       "Error rate",
       "Latency p99",
       "Coverage",
@@ -343,49 +446,53 @@ describe("Services page", () => {
     ]) {
       expect(screen.getByRole("button", { name: header })).toBeInTheDocument()
     }
+    expect(screen.queryByRole("button", { name: "Request rate" })).not.toBeInTheDocument()
 
-    expect(screen.getAllByText("1.45 req/s").length).toBeGreaterThan(0)
-    expect(screen.getByText("87 requests")).toBeInTheDocument()
+    expect(screen.getByText("8 of 8 service activities")).toBeInTheDocument()
+    expect(screen.getAllByText("1.45 requests/s").length).toBeGreaterThan(0)
+    expect(screen.getAllByText("87 requests").length).toBeGreaterThan(0)
     expect(screen.getAllByText("0 failed requests").length).toBeGreaterThan(0)
     expect(screen.getAllByText("4.95 ms").length).toBeGreaterThan(0)
     expect(screen.getByTitle(new Date(EDGE_LAST_SEEN).toLocaleString())).toBeInTheDocument()
     expect(screen.getAllByText("Request metrics").length).toBeGreaterThan(0)
+    expect(screen.getAllByText("HTTP server").length).toBeGreaterThan(0)
 
-    // Missing logs are called out without hiding available request metrics.
-    expect(screen.getByText("no logs")).toBeInTheDocument()
+    // Multi-activity service renders one row per activity without summing.
+    const mixedLinks = screen.getAllByRole("link", { name: "mixed" })
+    expect(mixedLinks).toHaveLength(2)
+    expect(
+      mixedLinks.map((link) => new URL(link.getAttribute("href")!, "https://localhost").searchParams.get("activity")),
+    ).toEqual(["http_server", "messaging_consumer"])
+    expect(screen.getByText("Messaging consumer")).toBeInTheDocument()
+    expect(screen.getByText("Messaging metrics")).toBeInTheDocument()
+    expect(screen.getByText("0.13 messages/s")).toBeInTheDocument()
+    expect(screen.getByText("8 messages")).toBeInTheDocument()
+    expect(screen.getByText("25.00%")).toBeInTheDocument()
+    expect(screen.getByText("2 failed messages")).toBeInTheDocument()
+    expect(screen.getByText("5 requests")).toBeInTheDocument()
+    expect(screen.getByText("1 failed request")).toBeInTheDocument()
+    expect(screen.queryByText("13 requests")).not.toBeInTheDocument()
+
+    // Missing logs are called out without hiding available activity metrics.
+    expect(screen.getAllByText("no logs").length).toBeGreaterThan(0)
 
     // Partial error-status coverage hides potentially undercounted error figures.
     expect(screen.getAllByText("Error status coverage incomplete").length).toBeGreaterThan(0)
     expect(screen.queryByText("2.00%")).not.toBeInTheDocument()
 
     // Server-span fallback is labelled as sampled/approximate, and misses stay explicit.
-    expect(screen.getByText("Server spans (sampled)")).toBeInTheDocument()
-    expect(screen.getByText(/sampled · approximate/)).toBeInTheDocument()
+    expect(screen.getAllByText("Server spans (sampled)").length).toBeGreaterThan(0)
+    expect(screen.getAllByText(/sampled · approximate/).length).toBeGreaterThan(0)
     expect(screen.getByText("6 requests (sampled)")).toBeInTheDocument()
-    expect(screen.getAllByText("50.00%").length).toBeGreaterThan(0)
+    expect(screen.getByText("50.00%")).toBeInTheDocument()
     expect(screen.getByText("Traces only")).toBeInTheDocument()
-    expect(screen.getByText("No request metric or server span")).toBeInTheDocument()
+    expect(screen.getByText("No supported activity metric or span")).toBeInTheDocument()
     expect(screen.getByText("Stale")).toBeInTheDocument()
     expect(screen.getByText("No data")).toBeInTheDocument()
     expect(screen.getAllByText("—").length).toBeGreaterThan(0)
   })
 
-  it("opens reusable RED definitions from the table headers", async () => {
-    const user = userEvent.setup()
-    renderServices()
-
-    await screen.findByRole("link", { name: "edge" })
-    await user.click(screen.getByRole("button", { name: "Error rate definition" }))
-
-    expect(
-      await screen.findByText(/HTTP 4xx responses are client errors and are excluded/i),
-    ).toBeInTheDocument()
-    expect(
-      screen.getByText(/Application error logs and exceptions are not included/i),
-    ).toBeInTheDocument()
-  })
-
-  it("filters services by search and shows a no-match state", async () => {
+  it("filters service activities by search and shows a no-match state", async () => {
     const user = userEvent.setup()
     renderServices()
 
@@ -393,16 +500,22 @@ describe("Services page", () => {
     const search = screen.getByRole("textbox", { name: "Search services" })
     await user.type(search, "traces")
 
-    expect(screen.getByText("1 of 6 services")).toBeInTheDocument()
+    expect(screen.getByText("1 of 8 service activities")).toBeInTheDocument()
     expect(screen.getByRole("link", { name: "traces-only" })).toBeInTheDocument()
     expect(screen.queryByRole("link", { name: "edge" })).not.toBeInTheDocument()
+
+    await user.clear(search)
+    await user.type(search, "mixed")
+
+    expect(screen.getByText("2 of 8 service activities")).toBeInTheDocument()
+    expect(screen.getAllByRole("link", { name: "mixed" })).toHaveLength(2)
 
     await user.clear(search)
     await user.type(search, "does-not-exist")
     expect(screen.getByText("No services match your search.")).toBeInTheDocument()
   })
 
-  it("sorts services by request rate and toggles direction", async () => {
+  it("sorts service activities by rate and toggles direction", async () => {
     const user = userEvent.setup()
     renderServices()
 
@@ -410,26 +523,32 @@ describe("Services page", () => {
     expect(rowServiceNames()).toEqual([
       "catalog-only",
       "edge",
+      "mixed",
+      "mixed",
       "orders-api",
       "span-only",
       "stale-service",
       "traces-only",
     ])
 
-    await user.click(screen.getByRole("button", { name: "Request rate" }))
+    await user.click(screen.getByRole("button", { name: "Rate" }))
     expect(rowServiceNames()).toEqual([
       "orders-api",
+      "mixed",
       "span-only",
+      "mixed",
       "edge",
       "catalog-only",
       "stale-service",
       "traces-only",
     ])
 
-    await user.click(screen.getByRole("button", { name: "Request rate" }))
+    await user.click(screen.getByRole("button", { name: "Rate" }))
     expect(rowServiceNames()).toEqual([
       "edge",
+      "mixed",
       "span-only",
+      "mixed",
       "orders-api",
       "catalog-only",
       "stale-service",
@@ -437,15 +556,15 @@ describe("Services page", () => {
     ])
   })
 
-  it("navigates when a service row is clicked", async () => {
+  it("navigates to the selected activity when a row is clicked", async () => {
     const user = userEvent.setup()
     renderServices()
 
     await screen.findByRole("link", { name: "edge" })
-    await user.click(screen.getAllByText("1.45 req/s")[0])
+    await user.click(screen.getAllByText("1.45 requests/s")[0])
 
     expect(mockRouterVisit).toHaveBeenCalledWith(
-      "/services/edge?from=now-1h&to=now",
+      "/services/edge?from=now-1h&to=now&activity=http_server",
     )
   })
 
@@ -457,10 +576,11 @@ describe("Services page", () => {
     const edgeLink = await screen.findByRole("link", { name: "edge" })
     const edgeUrl = new URL(edgeLink.getAttribute("href")!, "https://localhost")
     expect(edgeUrl.searchParams.get("live")).toBe("true")
+    expect(edgeUrl.searchParams.get("activity")).toBe("http_server")
 
-    await user.click(screen.getAllByText("1.45 req/s")[0])
+    await user.click(screen.getAllByText("1.45 requests/s")[0])
     expect(mockRouterVisit).toHaveBeenCalledWith(
-      "/services/edge?from=now-5m&to=now&live=true",
+      "/services/edge?from=now-5m&to=now&live=true&activity=http_server",
     )
   })
 
