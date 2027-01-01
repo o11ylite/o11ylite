@@ -2,7 +2,12 @@ import { render, screen } from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
 import { beforeEach, describe, expect, it } from "vitest"
 
-import { SidebarProvider, SidebarTrigger, useSidebar } from "./sidebar"
+import {
+  Sidebar,
+  SidebarProvider,
+  SidebarTrigger,
+  useSidebar,
+} from "./sidebar"
 
 const STORAGE_KEY = "sidebar_open"
 
@@ -58,5 +63,24 @@ describe("SidebarProvider — open state persistence", () => {
     renderSidebar()
 
     expect(sidebarState()).toBe("collapsed")
+  })
+})
+
+describe("Sidebar desktop column", () => {
+  it("paints the gap column through the full page height", () => {
+    const { container } = render(
+      <SidebarProvider>
+        <Sidebar>
+          <div>Sidebar content</div>
+        </Sidebar>
+      </SidebarProvider>
+    )
+
+    const gap = container.querySelector('[data-slot="sidebar-gap"]')
+    expect(gap).toHaveClass("h-full", "bg-sidebar", "border-r")
+    expect(gap).toHaveClass(
+      "group-data-[collapsible=offcanvas]:w-0",
+      "group-data-[collapsible=offcanvas]:border-r-0"
+    )
   })
 })
