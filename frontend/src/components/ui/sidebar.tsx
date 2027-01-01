@@ -222,12 +222,17 @@ function Sidebar({
       <div
         data-slot="sidebar-gap"
         className={cn(
-          "relative w-(--sidebar-width) bg-transparent transition-[width] duration-200 ease-linear",
+          "relative w-(--sidebar-width) transition-[width] duration-200 ease-linear",
           "group-data-[collapsible=offcanvas]:w-0",
           "group-data-[side=right]:rotate-180",
+          // O11yLite modification: The fixed sidebar container only covers the
+          // viewport, so paint the full-height gap column with the sidebar
+          // background and border. This keeps the sidebar column continuous in
+          // full-page captures and when printing. `border-r` is also correct
+          // for the right side because the gap is rotated 180 degrees above.
           variant === "floating" || variant === "inset"
-            ? "group-data-[collapsible=icon]:w-[calc(var(--sidebar-width-icon)+(--spacing(4)))]"
-            : "group-data-[collapsible=icon]:w-(--sidebar-width-icon)"
+            ? "bg-transparent group-data-[collapsible=icon]:w-[calc(var(--sidebar-width-icon)+(--spacing(4)))]"
+            : "h-full border-r bg-sidebar group-data-[collapsible=icon]:w-(--sidebar-width-icon) group-data-[collapsible=offcanvas]:border-r-0 group-data-[collapsible=offcanvas]:bg-transparent"
         )}
       />
       <div
