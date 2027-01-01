@@ -139,6 +139,19 @@ const httpProvenance: ServiceProvenance = {
   latency_source: "http.server.request.duration",
 }
 
+const httpSpansProvenance: ServiceProvenance = {
+  source: "spans",
+  protocols: ["http"],
+  metrics: [],
+  sampling: "sampled",
+  approximate: true,
+  latency_unit: "s",
+  source_latency_units: ["ms"],
+  rate_source: "server_spans",
+  error_source: "http.response.status_code/span.status_code",
+  latency_source: "server_spans",
+}
+
 const rpcSpansProvenance: ServiceProvenance = {
   source: "spans",
   protocols: ["rpc"],
@@ -698,6 +711,12 @@ describe("ServiceDetail page", () => {
       "href",
       `/trace/abcdef123456?from=${encodeURIComponent(FIXED_FROM)}&to=${encodeURIComponent(FIXED_TO)}`,
     )
+    expect(
+      screen.queryByRole("region", { name: "Service setup guidance" }),
+    ).not.toBeInTheDocument()
+    expect(
+      screen.queryByRole("link", { name: "OBI setup guide" }),
+    ).not.toBeInTheDocument()
   })
 
   it("switches between multiple activities with kind-specific labels and drilldowns", async () => {
@@ -976,6 +995,29 @@ describe("ServiceDetail page", () => {
     expect(screen.queryByText("0.00%")).not.toBeInTheDocument()
     expect(screen.getByRole("link", { name: /browse traces/i })).toBeInTheDocument()
     expect(screen.getByRole("link", { name: /browse logs/i })).toBeInTheDocument()
+
+    const guidance = screen.getByRole("region", {
+      name: "Service setup guidance",
+    })
+    expect(guidance).toHaveTextContent("No supported RED activity found")
+    expect(guidance).toHaveTextContent(
+      /server-side http\.server\.request\.duration, rpc\.server\.call\.duration, or messaging\.process\.duration/i,
+    )
+    expect(guidance).toHaveTextContent(/Existing SDK or Collector instrumentation works/i)
+    expect(guidance).toHaveTextContent(/zero-code HTTP\/gRPC on Kubernetes, use OBI/i)
+    const obiLink = within(guidance).getByRole("link", { name: "OBI setup guide" })
+    expect(obiLink).toHaveAttribute(
+      "href",
+      "https://github.com/o11ylite/o11ylite/blob/main/docs/kubernetes-otel-setup.md#application-red-metrics-with-obi",
+    )
+    expect(obiLink).toHaveAttribute("target", "_blank")
+    expect(obiLink).toHaveAttribute("rel", "noreferrer")
+    expect(
+      within(guidance).getByRole("link", { name: "Configure SDK / Collector" }),
+    ).toHaveAttribute(
+      "href",
+      "https://github.com/o11ylite/o11ylite/blob/main/docs/kubernetes-otel-setup.md#configuring-your-applications",
+    )
   })
 
   it("falls back to the generic type when type fields are absent", async () => {
@@ -1026,6 +1068,16 @@ describe("ServiceDetail page", () => {
       await screen.findByText(/no telemetry in this range\. last activity:/i),
     ).toBeInTheDocument()
     expect(screen.queryByText("Request rate")).not.toBeInTheDocument()
+
+    const guidance = screen.getByRole("region", {
+      name: "Service setup guidance",
+    })
+    expect(guidance).toHaveTextContent("No telemetry in this range")
+    expect(guidance).toHaveTextContent(/Widen the time range/i)
+    expect(guidance).toHaveTextContent(/server-side HTTP, RPC\/gRPC, or messaging metrics/i)
+    expect(
+      within(guidance).getByRole("link", { name: "OBI setup guide" }),
+    ).toBeInTheDocument()
   })
 
   it("shows no_data state without fabricating metrics", async () => {
@@ -1054,6 +1106,198 @@ describe("ServiceDetail page", () => {
       await screen.findByText("No telemetry for this service in the selected time range."),
     ).toBeInTheDocument()
     expect(screen.queryByText("Request rate")).not.toBeInTheDocument()
+
+    const guidance = screen.getByRole("region", {
+      name: "Service setup guidance",
+    })
+    expect(guidance).toHaveTextContent("Send telemetry for this service")
+    expect(guidance).toHaveTextContent(/No OTLP telemetry was received/i)
+    expect(guidance).toHaveTextContent(/service\.name/)
+    expect(guidance).toHaveTextContent(/Existing SDK or Collector instrumentation works/i)
+    expect(
+      within(guidance).getByRole("link", { name: "OBI setup guide" }),
+    ).toHaveAttribute(
+      "href",
+      "https://github.com/o11ylite/o11ylite/blob/main/docs/kubernetes-otel-setup.md#application-red-metrics-with-obi",
+    )
+  })
+
+  it("shows missing-traces guidance alongside available request metrics", async () => {
+    const metricsOnlyTraces: ServiceOverview = {
+      ...okOverview,
+      coverage: {
+        status: "ok",
+        traces: false,
+        logs: true,
+        has_metrics: true,
+        last_activity_at: WINDOW_END - 5000,
+        issues: ["missing_traces"],
+      },
+      latest_trace: null,
+    }
+    server.use(
+      http.get("/api/services/:service/overview", () =>
+        HttpResponse.json(metricsOnlyTraces),
+      ),
+    )
+
+    renderServiceDetail()
+
+    expect(await screen.findByText("Request metrics: Available")).toBeInTheDocument()
+    expect(screen.getByText("1.45 requests/s")).toBeInTheDocument()
+    expect(screen.getByText("Traces: Missing")).toBeInTheDocument()
+
+    const guidance = screen.getByRole("region", {
+      name: "Service setup guidance",
+    })
+    expect(guidance).toHaveTextContent("Traces are missing")
+    expect(guidance).toHaveTextContent(/No traces were found for this service/i)
+    expect(guidance).toHaveTextContent(/OBI can also export traces for HTTP\/gRPC/i)
+    expect(
+      within(guidance).getByRole("link", { name: "OBI setup guide" }),
+    ).toBeInTheDocument()
+    expect(
+      within(guidance).getByRole("link", { name: "Configure SDK / Collector" }),
+    ).toBeInTheDocument()
+  })
+
+  it("explains sampled span fallback and links to OBI for HTTP without server metrics", async () => {
+    const spanOnlyOverview: ServiceOverview = {
+      ...okOverview,
+      coverage: {
+        status: "ok",
+        traces: true,
+        logs: false,
+        has_metrics: false,
+        last_activity_at: WINDOW_END - 5000,
+        issues: ["missing_logs"],
+      },
+      activities: [
+        httpActivity({
+          provenance: httpSpansProvenance,
+          coverage: {
+            status: "ok",
+            source: "spans",
+            operation_attrs: "complete",
+            error_status: "complete",
+            issues: [],
+          },
+          summary: {
+            ...baseSummary,
+            count: 6,
+            rate: 0.1,
+            error_count: 3,
+            error_rate: 0.5,
+            client_error_count: 1,
+            client_error_rate: 1 / 6,
+            latency_p50: 0.035,
+            latency_p90: 0.055,
+            latency_p99: 0.0595,
+          },
+          operations: [
+            httpOperation({
+              count: 6,
+              rate: 0.1,
+              error_count: 3,
+              error_rate: 0.5,
+              client_error_count: 1,
+              client_error_rate: 1 / 6,
+              latency_p50: 0.035,
+              latency_p90: 0.055,
+              latency_p99: 0.0595,
+            }),
+          ],
+        }),
+      ],
+    }
+    server.use(
+      http.get("/api/services/:service/overview", () =>
+        HttpResponse.json(spanOnlyOverview),
+      ),
+    )
+
+    renderServiceDetail()
+
+    expect(
+      await screen.findByText("Server spans (sampled): Available"),
+    ).toBeInTheDocument()
+    expect(screen.queryByText("Request metrics: Available")).not.toBeInTheDocument()
+    expect(screen.getByText("6 requests (sampled)")).toBeInTheDocument()
+
+    const guidance = screen.getByRole("region", {
+      name: "Service setup guidance",
+    })
+    expect(guidance).toHaveTextContent("Add server-side HTTP server metrics")
+    expect(guidance).toHaveTextContent(/Showing HTTP server from Server spans \(sampled\)/i)
+    expect(guidance).toHaveTextContent(/no http\.server\.request\.duration metric was found/i)
+    expect(guidance).toHaveTextContent(/Counts from spans are sampled and approximate/i)
+    expect(guidance).toHaveTextContent(/use OBI for zero-code HTTP\/gRPC on Kubernetes/i)
+    expect(
+      within(guidance).getByRole("link", { name: "OBI setup guide" }),
+    ).toBeInTheDocument()
+  })
+
+  it("keeps messaging span guidance specific to server-side messaging metrics", async () => {
+    const messagingSpansOverview: ServiceOverview = {
+      ...okOverview,
+      coverage: {
+        status: "ok",
+        traces: true,
+        logs: false,
+        has_metrics: false,
+        last_activity_at: WINDOW_END - 5000,
+        issues: ["missing_logs"],
+      },
+      activities: [
+        messagingActivity({
+          provenance: {
+            source: "spans",
+            protocols: ["messaging"],
+            metrics: [],
+            sampling: "sampled",
+            approximate: true,
+            latency_unit: "s",
+            source_latency_units: ["ms"],
+            rate_source: "consumer_spans",
+            error_source: "error.type/span.status_code",
+            latency_source: "consumer_spans",
+          },
+          coverage: {
+            status: "ok",
+            source: "spans",
+            operation_attrs: "complete",
+            error_status: "complete",
+            issues: [],
+          },
+        }),
+      ],
+    }
+    server.use(
+      http.get("/api/services/:service/overview", () =>
+        HttpResponse.json(messagingSpansOverview),
+      ),
+    )
+
+    renderServiceDetail()
+
+    expect(
+      await screen.findByText("Consumer spans (sampled): Available"),
+    ).toBeInTheDocument()
+
+    const guidance = screen.getByRole("region", {
+      name: "Service setup guidance",
+    })
+    expect(guidance).toHaveTextContent(
+      "Add server-side Messaging consumer metrics",
+    )
+    expect(guidance).toHaveTextContent(/no messaging\.process\.duration metric was found/i)
+    expect(guidance).toHaveTextContent(/OBI covers HTTP\/gRPC traffic only/i)
+    expect(
+      within(guidance).queryByRole("link", { name: "OBI setup guide" }),
+    ).not.toBeInTheDocument()
+    expect(
+      within(guidance).getByRole("link", { name: "Configure SDK / Collector" }),
+    ).toBeInTheDocument()
   })
 
   it("handles missing operation/error attrs with Unknown operation labels and dashes", async () => {

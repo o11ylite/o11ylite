@@ -1,6 +1,7 @@
 import { Link } from "@inertiajs/react"
 import { AlertTriangle, ExternalLink, Info } from "lucide-react"
 
+import { ServiceCoverageGuidance } from "@/components/services/service-onboarding"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
@@ -152,6 +153,8 @@ export function ServiceCoveragePanel({
               : "Some operations are missing error status attributes; error metrics are omitted rather than reported as zero."}
           </p>
         )}
+
+        <ServiceCoverageGuidance overview={overview} activity={activity} />
 
         <div className="flex flex-wrap gap-2">
           <Button variant="outline" size="sm" render={<Link href={tracesHref} />}>

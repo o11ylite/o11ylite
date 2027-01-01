@@ -666,4 +666,185 @@ describe("Services page", () => {
       await screen.findByText("Failed to fetch services summary"),
     ).toBeInTheDocument()
   })
+
+  it("shows onboarding guidance and OBI docs link in the empty state", async () => {
+    server.use(
+      http.get("/api/services/summary", () =>
+        HttpResponse.json({ ...mockSummaryResponse, services: [] }),
+      ),
+    )
+    renderServices()
+
+    expect(await screen.findByText("No services discovered yet")).toBeInTheDocument()
+    expect(screen.getByText(/OTLP telemetry/i)).toBeInTheDocument()
+    expect(screen.getByText(/service\.name/)).toBeInTheDocument()
+    expect(
+      screen.getByText(/server-side RED metrics for HTTP, RPC\/gRPC, or messaging activity/i),
+    ).toBeInTheDocument()
+    expect(screen.getByText(/Existing SDK or Collector/i)).toBeInTheDocument()
+    expect(
+      screen.getByText(/server-side activity metrics such as/i),
+    ).toBeInTheDocument()
+    expect(screen.getByText(/OpenTelemetry eBPF Instrumentation \(OBI\)/i)).toBeInTheDocument()
+
+    const obiLink = screen.getByRole("link", { name: "OBI setup guide" })
+    expect(obiLink).toHaveAttribute(
+      "href",
+      "https://github.com/o11ylite/o11ylite/blob/main/docs/kubernetes-otel-setup.md#application-red-metrics-with-obi",
+    )
+    expect(obiLink).toHaveAttribute("target", "_blank")
+    expect(obiLink).toHaveAttribute("rel", "noreferrer")
+
+    const sdkLink = screen.getByRole("link", { name: "Configure SDK / Collector" })
+    expect(sdkLink).toHaveAttribute(
+      "href",
+      "https://github.com/o11ylite/o11ylite/blob/main/docs/kubernetes-otel-setup.md#configuring-your-applications",
+    )
+    expect(sdkLink).toHaveAttribute("target", "_blank")
+  })
+
+  it("guides services that lack supported activity or server-side metrics", async () => {
+    renderServices()
+
+    expect(await screen.findByRole("link", { name: "edge" })).toBeInTheDocument()
+    expect(
+      screen.getByText("Some services have no supported activity source"),
+    ).toBeInTheDocument()
+    expect(
+      screen.getByText(/Some services have telemetry in range but no server-side HTTP, RPC\/gRPC, or messaging metrics/i),
+    ).toBeInTheDocument()
+    expect(
+      screen.getByText(/Other services have no telemetry in this range/i),
+    ).toBeInTheDocument()
+    expect(
+      screen.getByText(/Some services are showing sampled spans without server-side metrics/i),
+    ).toBeInTheDocument()
+    expect(
+      screen.getByRole("link", { name: "OBI setup guide" }),
+    ).toHaveAttribute(
+      "href",
+      "https://github.com/o11ylite/o11ylite/blob/main/docs/kubernetes-otel-setup.md#application-red-metrics-with-obi",
+    )
+    expect(
+      screen.getByRole("link", { name: "Configure SDK / Collector" }),
+    ).toBeInTheDocument()
+  })
+
+  it("shows guidance when only sampled spans are available", async () => {
+    const spanOnly = mockServices.filter((service) => service.name === "span-only")
+    server.use(
+      http.get("/api/services/summary", () =>
+        HttpResponse.json({ ...mockSummaryResponse, services: spanOnly }),
+      ),
+    )
+    renderServices()
+
+    expect(await screen.findByRole("link", { name: "span-only" })).toBeInTheDocument()
+    expect(
+      screen.getByText("Some services lack server-side metrics"),
+    ).toBeInTheDocument()
+    expect(
+      screen.getByText(/showing sampled spans because no server-side HTTP, RPC\/gRPC, or messaging metrics/i),
+    ).toBeInTheDocument()
+    expect(screen.getByRole("link", { name: "OBI setup guide" })).toBeInTheDocument()
+  })
+
+  it("shows range and export guidance when only stale or no-data services exist", async () => {
+    const inactiveServices = mockServices.filter((service) =>
+      ["stale-service", "catalog-only"].includes(service.name),
+    )
+    server.use(
+      http.get("/api/services/summary", () =>
+        HttpResponse.json({ ...mockSummaryResponse, services: inactiveServices }),
+      ),
+    )
+    renderServices()
+
+    expect(await screen.findByRole("link", { name: "stale-service" })).toBeInTheDocument()
+    expect(
+      screen.getByText("No telemetry in the selected time range"),
+    ).toBeInTheDocument()
+    expect(
+      screen.getByText(/No telemetry was received for these services in this range/i),
+    ).toBeInTheDocument()
+    expect(
+      screen.getByText(/widen the time range if they are still active, or check their OTLP export/i),
+    ).toBeInTheDocument()
+    expect(
+      screen.queryByText(/Telemetry is present/i),
+    ).not.toBeInTheDocument()
+    expect(
+      screen.queryByText(/No supported activity source yet/i),
+    ).not.toBeInTheDocument()
+    expect(
+      screen.getByRole("link", { name: "OBI setup guide" }),
+    ).toHaveAttribute(
+      "href",
+      "https://github.com/o11ylite/o11ylite/blob/main/docs/kubernetes-otel-setup.md#application-red-metrics-with-obi",
+    )
+  })
+
+  it("uses no-telemetry guidance for an inactive service alongside healthy services", async () => {
+    const mixedInactive = mockServices.filter((service) =>
+      ["edge", "stale-service"].includes(service.name),
+    )
+    server.use(
+      http.get("/api/services/summary", () =>
+        HttpResponse.json({ ...mockSummaryResponse, services: mixedInactive }),
+      ),
+    )
+    renderServices()
+
+    expect(await screen.findByRole("link", { name: "edge" })).toBeInTheDocument()
+    expect(
+      screen.getByText("Some services have no telemetry in this range"),
+    ).toBeInTheDocument()
+    expect(
+      screen.getByText(/Some services have no telemetry in this range; widen the time range/i),
+    ).toBeInTheDocument()
+    expect(
+      screen.queryByText(/Telemetry is present/i),
+    ).not.toBeInTheDocument()
+    expect(
+      screen.queryByText(/no supported activity source/i),
+    ).not.toBeInTheDocument()
+  })
+
+  it("shows guidance when telemetry exists but no activity source is supported", async () => {
+    const tracesOnly = mockServices.filter(
+      (service) => service.name === "traces-only",
+    )
+    server.use(
+      http.get("/api/services/summary", () =>
+        HttpResponse.json({ ...mockSummaryResponse, services: tracesOnly }),
+      ),
+    )
+    renderServices()
+
+    expect(await screen.findByRole("link", { name: "traces-only" })).toBeInTheDocument()
+    expect(screen.getByText("No supported activity source yet")).toBeInTheDocument()
+    expect(
+      screen.getByText(/Telemetry is present, but no service has server-side HTTP, RPC\/gRPC, or messaging metrics/i),
+    ).toBeInTheDocument()
+    expect(screen.getByRole("link", { name: "OBI setup guide" })).toBeInTheDocument()
+  })
+
+  it("hides coverage onboarding when every service has server-side metrics", async () => {
+    const metricsOnly = mockServices.filter((service) =>
+      ["edge", "orders-api", "mixed"].includes(service.name),
+    )
+    server.use(
+      http.get("/api/services/summary", () =>
+        HttpResponse.json({ ...mockSummaryResponse, services: metricsOnly }),
+      ),
+    )
+    renderServices()
+
+    expect(await screen.findByRole("link", { name: "edge" })).toBeInTheDocument()
+    expect(screen.queryByText("No supported activity source yet")).not.toBeInTheDocument()
+    expect(
+      screen.queryByText("Some services lack server-side metrics"),
+    ).not.toBeInTheDocument()
+    expect(screen.queryByRole("link", { name: "OBI setup guide" })).not.toBeInTheDocument()
+  })
 })
