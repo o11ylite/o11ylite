@@ -1120,6 +1120,38 @@ describe("ServiceDetail page", () => {
     ).toBeInTheDocument()
   })
 
+
+  it("hides operation Logs drilldowns when log coverage is missing", async () => {
+    const missingLogsOverview: ServiceOverview = {
+      ...okOverview,
+      coverage: {
+        status: "ok",
+        traces: true,
+        logs: false,
+        has_metrics: true,
+        last_activity_at: WINDOW_END - 1000,
+        issues: ["missing_logs"],
+      },
+    }
+    server.use(
+      http.get("/api/services/:service/overview", () =>
+        HttpResponse.json(missingLogsOverview),
+      ),
+    )
+
+    renderServiceDetail()
+
+    const row = await screen.findByRole("row", { name: /GET \/api\/items/ })
+    expect(within(row).getByRole("link", { name: "Traces" })).toBeInTheDocument()
+    expect(
+      within(row).queryByRole("link", { name: "Logs" }),
+    ).not.toBeInTheDocument()
+    const unavailable = within(row).getByText("Logs unavailable")
+    expect(unavailable.getAttribute("title")).toMatch(
+      /Logs coverage is missing for this service in the selected time range/i,
+    )
+  })
+
   it("switches between multiple activities with kind-specific labels and drilldowns", async () => {
     const user = userEvent.setup()
     inertiaState.serviceName = "mixed"
@@ -1224,14 +1256,13 @@ describe("ServiceDetail page", () => {
       { field: "attr.rpc.service", op: "=", value: "orders.OrderService" },
       { field: "attr.rpc.method", op: "=", value: "GetOrder" },
     ])
-    const rpcLogs = decodeExploreHref(
-      within(rpcRow).getByRole("link", { name: "Logs" }).getAttribute("href")!,
+    expect(
+      within(rpcRow).queryByRole("link", { name: "Logs" }),
+    ).not.toBeInTheDocument()
+    const rpcLogsUnavailable = within(rpcRow).getByText("Logs unavailable")
+    expect(rpcLogsUnavailable.getAttribute("title")).toMatch(
+      /Logs coverage is missing for this service in the selected time range/i,
     )
-    expect(rpcLogs.filters).toEqual([
-      { field: "meta.signal_type", op: "=", value: "log" },
-      { field: "attr.rpc.service", op: "=", value: "orders.OrderService" },
-      { field: "attr.rpc.method", op: "=", value: "GetOrder" },
-    ])
 
     await user.click(screen.getByRole("button", { name: "Other server spans" }))
     expect(

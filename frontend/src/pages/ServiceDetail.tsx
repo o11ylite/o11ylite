@@ -118,6 +118,7 @@ export default function ServiceDetail() {
                   service={service_name}
                   from={from}
                   to={to}
+                  logsAvailable={overview.coverage.logs}
                 />
               </>
             )}
