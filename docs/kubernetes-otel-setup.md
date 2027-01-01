@@ -565,7 +565,10 @@ If your applications already emit the OpenTelemetry HTTP server metric `http.ser
        meter_provider:
          readers:
            - periodic:
-               interval: 60000
+               # Metrics export interval in milliseconds. 10s gives ~10s chart
+               # resolution and faster error/latency visibility; set 60000 to
+               # restore the previous 60s interval.
+               interval: 10000
                exporter:
                  otlp_grpc:
                    endpoint: http://o11ylite.o11ylite:80 # adjust to your O11yLite Service
@@ -681,6 +684,7 @@ If your applications already emit the OpenTelemetry HTTP server metric `http.ser
    - `extensions.obi.capture.rules` replaces the chart's `application` preset rules, so the built-in exclusions are repeated above. Keep them when editing the list. In particular, `exclude-otlp-exporters` is how Config v2 enables duplicate-telemetry suppression for SDK-instrumented services.
    - `exclude-o11ylite` matches the O11yLite chart's `app.kubernetes.io/name: o11ylite` pod label so OBI does not instrument O11yLite itself. Update the match if you changed the O11yLite labels.
    - `default_histogram_aggregation: explicit_bucket_histogram` keeps metric histograms compatible with the Services page latency calculation.
+   - The metrics export `interval` is set to `10000` ms (10 seconds) instead of the chart default `60000` ms (60 seconds). O11yLite stores cumulative metrics as delta rows timestamped at each export, so the export interval sets the finest chart bucket and how quickly new errors or latency spikes become visible (in a 2-service validation, first 5xx visibility improved from ~50.6s to ~9.9s). The cost is more frequent metrics exports: ~6x metric data points and serialized metrics bytes for the same active series, while total OTLP traffic in that validation grew only ~3.6% because traces dominated and CPU/memory stayed close (OBI +~4%, O11yLite +~10%). To restore the previous 60s behavior, set `interval: 60000` and keep the rest of the `periodic` reader configuration (exporter, histogram aggregation, and headers). Only the metrics export cadence changes; metric temporality and Services calculations are unchanged, and existing deployments can keep their current interval.
    - For large clusters, consider setting `k8sCache.replicas: 1` to centralize Kubernetes metadata watches instead of having every OBI pod watch the API server.
 
 3. Install OBI:
@@ -780,7 +784,7 @@ Patch patterns accept `:name` or `{name}` and a `*` prefix wildcard. `ignored_pa
 
    For more detail, set the top-level `log_level` in `config.data` to `debug` and update the release. OBI logs export errors and configuration problems.
 
-2. Generate traffic to an application in a namespace OBI instruments. Keep traffic flowing across at least two export intervals and allow roughly two minutes before diagnosing missing metrics: new processes must be at least `min_process_age` (5 seconds) old, process discovery polls every 5 seconds, the example metrics exporter flushes every 60 seconds, and O11yLite drops the first cumulative histogram observation for each series to establish a baseline.
+2. Generate traffic to an application in a namespace OBI instruments. Keep traffic flowing across at least two export intervals and allow roughly 30 seconds before diagnosing missing metrics: new processes must be at least `min_process_age` (5 seconds) old, process discovery polls every 5 seconds, the example metrics exporter flushes every 10 seconds, and O11yLite drops the first cumulative histogram observation for each series to establish a baseline. If you restored a 60-second export interval, allow roughly two minutes instead.
 
 3. Open the **Services** page (`/services`) in O11yLite. The application should appear under its Kubernetes-derived service name (for example the `app.kubernetes.io/name` pod label or Deployment name) or its configured `service.name`.
 
@@ -811,7 +815,7 @@ If an SDK-instrumented service already emits the required `http.server.request.d
 ### Troubleshooting
 
 - **No services on the Services page.** Check that traffic is reaching an instrumented process, the OBI pod is running on that node (taints need tolerations), the namespace is not excluded (system namespaces and `monitoring` are excluded by the preset rules), and the export interval has elapsed. Check OBI logs for `401`/`403` export errors when API key auth is enabled; the Secret value must include `Bearer `.
-- **Service appears, but `Server metric: Missing`.** The service has some telemetry in the selected window but no usable `http.server.request.duration` histogram. This happens for non-HTTP services, services whose SDK emits only traces or other metrics, when OBI is not seeing server-side traffic, or before O11yLite has received a second cumulative histogram snapshot to produce delta rows (allow roughly two minutes of continuous traffic after OBI discovers the process). Verify with Explore and OBI logs. The Services page intentionally shows `missing_server_metric` instead of zeros.
+- **Service appears, but `Server metric: Missing`.** The service has some telemetry in the selected window but no usable `http.server.request.duration` histogram. This happens for non-HTTP services, services whose SDK emits only traces or other metrics, when OBI is not seeing server-side traffic, or before O11yLite has received a second cumulative histogram snapshot to produce delta rows (allow roughly 30 seconds of continuous traffic after OBI discovers the process, or roughly two minutes with a 60-second export interval). Verify with Explore and OBI logs. The Services page intentionally shows `missing_server_metric` instead of zeros.
 - **OBI does not see traffic for an application.** Confirm the process is older than `min_process_age` (default `5s`) and that the protocol is HTTP/1.x, HTTP/2, or gRPC supported by OBI. OBI uses eBPF probes and TLS uprobes for supported runtimes and libraries; unsupported TLS stacks or generic encrypted HTTP/2 may not be decoded. For Go applications, also check the kernel's `perf_event_paranoid` and tracefs settings.
 - **Route or status attributes are partial/missing.** Add explicit `routes.incoming.patterns` (and `ignored_patterns` for health checks) for frameworks or paths OBI cannot normalize. Without `http.route` or method, endpoints are grouped under “Unknown”; partial status coverage hides the 5xx ratio.
 - **Host header / dependency attribution looks wrong.** OBI uses the HTTP `Host` header (and Kubernetes metadata) when naming client-side destinations for `http.client.*` metrics and spans, and as a fallback when resolving a destination Kubernetes Service name. A reverse proxy that forwards the original `Host` header can make outbound calls appear to target the frontend Service name instead of the upstream Service. This affects client-side metrics, dependency views, and trace metadata, not the server-side `http.server.request.duration` data used by the Services page. Make sure proxies set the upstream `Host` header when dependency names matter.
