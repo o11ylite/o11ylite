@@ -4,6 +4,7 @@ import { usePage } from "@inertiajs/react"
 import ApplicationLayout from "@/components/layouts/application-layout"
 import { ResultsError } from "@/components/results"
 import { ServiceCoveragePanel } from "@/components/services/service-coverage"
+import { ServiceObservedDependencies } from "@/components/services/service-observed-dependencies"
 import { ServiceOverviewCharts } from "@/components/services/service-overview-charts"
 import { ServiceOperationsTable } from "@/components/services/service-operations-table"
 import { ServiceSummaryCards } from "@/components/services/service-summary-cards"
@@ -74,6 +75,12 @@ export default function ServiceDetail() {
               service={service_name}
               from={from}
               to={to}
+            />
+            <ServiceObservedDependencies
+              observed={overview.observed_dependencies}
+              from={from}
+              to={to}
+              live={live}
             />
             {overview.coverage.status === "ok" && selectedActivity && (
               <>

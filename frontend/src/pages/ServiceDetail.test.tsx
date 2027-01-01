@@ -10,9 +10,11 @@ import { urlSafeDecode } from "@/lib/url-codec"
 import type {
   QueryBuilderState,
   ServiceActivityDetail,
+  ServiceDependency,
   ServiceOverview,
   ServiceOverviewOperation,
   ServiceOverviewSummary,
+  ServiceObservedDependencies,
   QueryFilter,
   ServiceProvenance,
   ServiceRedDefinitions,
@@ -338,10 +340,107 @@ const okOverview: ServiceOverview = {
     issues: [],
   },
   activities: [httpActivity()],
+  observed_dependencies: {
+    provenance: {
+      source: "traces",
+      method: "span_parent_child",
+      sampling: "sampled",
+      approximate: true,
+      uses_client_metrics: false,
+      destination_source: "callee_span_service",
+      latency_source: "caller_span_duration",
+      error_source: "caller_callee_span_status",
+      latency_unit: "s",
+    },
+    coverage: {
+      status: "ok",
+      traces: true,
+      spans_in_range: 10,
+      traces_in_range: 6,
+      cross_service_edges: 4,
+      issues: [],
+    },
+    empty_reason: null,
+    dependencies: [
+      {
+        direction: "outbound",
+        source_service: "edge",
+        target_service: "api",
+        call_count: 4,
+        call_rate: 4 / 60,
+        last_observed_at: WINDOW_END - 5000,
+        error_status: "complete",
+        error_count: 0,
+        error_rate: 0,
+        latency_status: "complete",
+        latency_observed_count: 4,
+        latency_p50: 0.012,
+        latency_p90: 0.024,
+        latency_p99: 0.03,
+        latency_unit: "s",
+        source: "traces",
+        evidence: "span_parent_child",
+      },
+    ],
+  },
   latest_trace: {
     trace_id: "abcdef123456",
     timestamp: WINDOW_END - 2000,
   },
+}
+
+function dependency(
+  overrides: Partial<ServiceDependency> = {},
+): ServiceDependency {
+  return {
+    direction: "outbound",
+    source_service: "edge",
+    target_service: "api",
+    call_count: 4,
+    call_rate: 4 / 60,
+    last_observed_at: WINDOW_END - 5000,
+    error_status: "complete",
+    error_count: 0,
+    error_rate: 0,
+    latency_status: "complete",
+    latency_observed_count: 4,
+    latency_p50: 0.012,
+    latency_p90: 0.024,
+    latency_p99: 0.03,
+    latency_unit: "s",
+    source: "traces",
+    evidence: "span_parent_child",
+    ...overrides,
+  }
+}
+
+function observedDependencies(
+  overrides: Partial<ServiceObservedDependencies> = {},
+): ServiceObservedDependencies {
+  return {
+    provenance: {
+      source: "traces",
+      method: "span_parent_child",
+      sampling: "sampled",
+      approximate: true,
+      uses_client_metrics: false,
+      destination_source: "callee_span_service",
+      latency_source: "caller_span_duration",
+      error_source: "caller_callee_span_status",
+      latency_unit: "s",
+    },
+    coverage: {
+      status: "ok",
+      traces: true,
+      spans_in_range: 10,
+      traces_in_range: 6,
+      cross_service_edges: 4,
+      issues: [],
+    },
+    empty_reason: null,
+    dependencies: [dependency()],
+    ...overrides,
+  }
 }
 
 function rpcActivity(): ServiceActivityDetail {
@@ -553,10 +652,17 @@ const inertiaState = {
   serviceName: "edge",
 }
 
+const routerMock = vi.hoisted(() => ({
+  visit: vi.fn(),
+  push: vi.fn(),
+  on: vi.fn(),
+}))
+
 beforeAll(() => server.listen())
 afterEach(() => {
   server.resetHandlers()
   window.localStorage.clear()
+  vi.clearAllMocks()
   inertiaState.url = `https://localhost/services/edge?from=${encodeURIComponent(FIXED_FROM)}&to=${encodeURIComponent(FIXED_TO)}`
   inertiaState.serviceName = "edge"
 })
@@ -567,10 +673,7 @@ vi.mock("@inertiajs/react", () => ({
     url: inertiaState.url,
     props: { service_name: inertiaState.serviceName },
   }),
-  router: {
-    push: vi.fn(),
-    on: vi.fn(),
-  },
+  router: routerMock,
   Link: ({ children, href }: { children: React.ReactNode; href: string }) =>
     React.createElement("a", { href }, children),
 }))
@@ -698,6 +801,304 @@ describe("ServiceDetail page", () => {
       "href",
       `/trace/abcdef123456?from=${encodeURIComponent(FIXED_FROM)}&to=${encodeURIComponent(FIXED_TO)}`,
     )
+  })
+
+  it("renders observed dependencies with downstream link, direction, evidence, and sampled note", async () => {
+    const user = userEvent.setup()
+    renderServiceDetail()
+
+    const section = await screen.findByRole("region", {
+      name: "Observed dependencies",
+    })
+    expect(within(section).getByText("Sampled traces")).toBeInTheDocument()
+    expect(
+      within(section).getByText(
+        /Downstream services observed from parent-child trace spans\. Sampled evidence, not full request traffic\./,
+      ),
+    ).toBeInTheDocument()
+    expect(
+      within(section).getByText(
+        /4 observed edges across 6 traces · 10 non-internal spans in range/,
+      ),
+    ).toBeInTheDocument()
+
+    const graph = within(section).getByRole("group", {
+      name: "Observed dependency graph",
+    })
+    expect(within(graph).getByText("edge")).toBeInTheDocument()
+    expect(within(graph).getByText("api")).toBeInTheDocument()
+    expect(within(graph).getByText("This service · source")).toBeInTheDocument()
+    expect(within(graph).getByText("Downstream · target")).toBeInTheDocument()
+    expect(within(graph).getByText("4 calls · 0 failed")).toBeInTheDocument()
+    expect(
+      within(graph).getByText("p50 12 ms · 0.07 calls/s"),
+    ).toBeInTheDocument()
+    expect(
+      within(section).getByText(
+        /Arrows point from caller to downstream service\. Select a downstream node to open its service detail\./,
+      ),
+    ).toBeInTheDocument()
+
+    const graphTarget = within(graph).getByRole("link", {
+      name: "Open api service details",
+    })
+    await user.click(graphTarget)
+    expect(routerMock.visit).toHaveBeenCalledTimes(1)
+    const graphUrl = new URL(
+      routerMock.visit.mock.calls[0][0] as string,
+      "https://localhost",
+    )
+    expect(graphUrl.pathname).toBe("/services/api")
+    expect(graphUrl.searchParams.get("from")).toBe(FIXED_FROM)
+    expect(graphUrl.searchParams.get("to")).toBe(FIXED_TO)
+    expect(graphUrl.searchParams.get("live")).toBeNull()
+    graphTarget.focus()
+    await user.keyboard("{Enter}")
+    expect(routerMock.visit).toHaveBeenCalledTimes(2)
+
+    for (const header of [
+      "Dependency",
+      "Direction",
+      "Observed calls",
+      "Failed",
+      "Call p50",
+      "Call p90",
+      "Call p99",
+      "Last observed",
+    ]) {
+      expect(
+        within(section).getByRole("columnheader", { name: header }),
+      ).toBeInTheDocument()
+    }
+
+    const row = within(section).getByRole("row", { name: /api/ })
+    expect(within(row).getByText("edge")).toBeInTheDocument()
+    expect(within(row).getByText("to")).toBeInTheDocument()
+    expect(within(row).getByText("Outbound")).toBeInTheDocument()
+    expect(within(row).getByText("4")).toBeInTheDocument()
+    expect(within(row).getByText("0.07 calls/s")).toBeInTheDocument()
+    expect(within(row).getByText("0 (0.00%)")).toBeInTheDocument()
+    expect(within(row).getByText("12 ms")).toBeInTheDocument()
+    expect(within(row).getByText("24 ms")).toBeInTheDocument()
+    expect(within(row).getByText("30 ms")).toBeInTheDocument()
+
+    const targetLink = within(row).getByRole("link", { name: "api" })
+    const targetUrl = new URL(targetLink.getAttribute("href")!, "https://localhost")
+    expect(targetUrl.pathname).toBe("/services/api")
+    expect(targetUrl.searchParams.get("from")).toBe(FIXED_FROM)
+    expect(targetUrl.searchParams.get("to")).toBe(FIXED_TO)
+    expect(targetUrl.searchParams.get("live")).toBeNull()
+
+    expect(
+      within(section).getByText(
+        /Evidence: trace parent-child spans \(sampled, not extrapolated\)\. Client metrics and server\.address are not used because proxies can forward the Host header\./,
+      ),
+    ).toBeInTheDocument()
+  })
+
+  it("preserves live refresh in observed dependency target links", async () => {
+    const user = userEvent.setup()
+    inertiaState.url = `https://localhost/services/edge?from=${encodeURIComponent(FIXED_FROM)}&to=${encodeURIComponent(FIXED_TO)}&live=true`
+
+    renderServiceDetail()
+
+    const section = await screen.findByRole("region", {
+      name: "Observed dependencies",
+    })
+    const targetLink = within(section).getByRole("link", { name: "api" })
+    const targetUrl = new URL(targetLink.getAttribute("href")!, "https://localhost")
+    expect(targetUrl.pathname).toBe("/services/api")
+    expect(targetUrl.searchParams.get("from")).toBe(FIXED_FROM)
+    expect(targetUrl.searchParams.get("to")).toBe(FIXED_TO)
+    expect(targetUrl.searchParams.get("live")).toBe("true")
+
+    const graph = within(section).getByRole("group", {
+      name: "Observed dependency graph",
+    })
+    await user.click(
+      within(graph).getByRole("link", {
+        name: "Open api service details",
+      }),
+    )
+    expect(routerMock.visit).toHaveBeenCalledTimes(1)
+    const graphUrl = new URL(
+      routerMock.visit.mock.calls[0][0] as string,
+      "https://localhost",
+    )
+    expect(graphUrl.pathname).toBe("/services/api")
+    expect(graphUrl.searchParams.get("live")).toBe("true")
+  })
+
+  it("shows missing-traces dependency empty state with OBI docs hint", async () => {
+    const missingTracesOverview: ServiceOverview = {
+      ...okOverview,
+      observed_dependencies: observedDependencies({
+        coverage: {
+          status: "empty",
+          traces: false,
+          spans_in_range: 0,
+          traces_in_range: 0,
+          cross_service_edges: 0,
+          issues: ["missing_traces"],
+        },
+        empty_reason: "missing_traces",
+        dependencies: [],
+      }),
+    }
+    server.use(
+      http.get("/api/services/:service/overview", () =>
+        HttpResponse.json(missingTracesOverview),
+      ),
+    )
+
+    renderServiceDetail()
+
+    const section = await screen.findByRole("region", {
+      name: "Observed dependencies",
+    })
+    expect(
+      within(section).getByText("No trace spans to derive dependencies from."),
+    ).toBeInTheDocument()
+    expect(
+      within(section).getByText(
+        /Enable OBI traces or SDK tracing with context propagation to observe downstream calls\./,
+      ),
+    ).toBeInTheDocument()
+    expect(
+      within(section).getByText(
+        "No trace spans were observed for this service in range.",
+      ),
+    ).toBeInTheDocument()
+    const docsLink = within(section).getByRole("link", {
+      name: /OBI traces and context propagation/i,
+    })
+    expect(docsLink).toHaveAttribute(
+      "href",
+      "https://github.com/o11ylite/o11ylite/blob/main/docs/kubernetes-otel-setup.md#optional-traces-and-context-propagation",
+    )
+    expect(docsLink).toHaveAttribute("target", "_blank")
+    expect(
+      within(section).queryByRole("columnheader", { name: "Dependency" }),
+    ).not.toBeInTheDocument()
+    expect(
+      within(section).queryByRole("group", {
+        name: "Observed dependency graph",
+      }),
+    ).not.toBeInTheDocument()
+    expect(within(section).queryByRole("link", { name: "api" })).not.toBeInTheDocument()
+  })
+
+  it("shows no-cross-service-edges empty state with propagation hint and coverage", async () => {
+    const noEdgesOverview: ServiceOverview = {
+      ...okOverview,
+      observed_dependencies: observedDependencies({
+        coverage: {
+          status: "empty",
+          traces: true,
+          spans_in_range: 4,
+          traces_in_range: 4,
+          cross_service_edges: 0,
+          issues: ["no_cross_service_edges"],
+        },
+        empty_reason: "no_cross_service_edges",
+        dependencies: [],
+      }),
+    }
+    server.use(
+      http.get("/api/services/:service/overview", () =>
+        HttpResponse.json(noEdgesOverview),
+      ),
+    )
+
+    renderServiceDetail()
+
+    const section = await screen.findByRole("region", {
+      name: "Observed dependencies",
+    })
+    expect(
+      within(section).getByText("No cross-service trace links observed."),
+    ).toBeInTheDocument()
+    expect(
+      within(section).getByText(
+        /This may be a leaf service, or trace context is not propagated between services\./,
+      ),
+    ).toBeInTheDocument()
+    expect(
+      within(section).getByText(
+        "4 traces and 4 non-internal spans observed in range.",
+      ),
+    ).toBeInTheDocument()
+    expect(
+      within(section).getByRole("link", {
+        name: /OBI traces and context propagation/i,
+      }),
+    ).toHaveAttribute(
+      "href",
+      "https://github.com/o11ylite/o11ylite/blob/main/docs/kubernetes-otel-setup.md#optional-traces-and-context-propagation",
+    )
+  })
+
+  it("hides failed calls and notes partial coverage for observed dependencies", async () => {
+    const partialDependenciesOverview: ServiceOverview = {
+      ...okOverview,
+      observed_dependencies: observedDependencies({
+        dependencies: [
+          dependency({
+            target_service: "reports",
+            call_count: 4,
+            call_rate: 4 / 60,
+            error_status: "partial",
+            error_count: null,
+            error_rate: null,
+            latency_status: "partial",
+            latency_observed_count: 2,
+            latency_p50: 0.02,
+            latency_p90: 0.025,
+            latency_p99: 0.03,
+          }),
+        ],
+      }),
+    }
+    server.use(
+      http.get("/api/services/:service/overview", () =>
+        HttpResponse.json(partialDependenciesOverview),
+      ),
+    )
+
+    renderServiceDetail()
+
+    const section = await screen.findByRole("region", {
+      name: "Observed dependencies",
+    })
+    const graph = within(section).getByRole("group", {
+      name: "Observed dependency graph",
+    })
+    expect(
+      within(graph).getByText("4 calls · failed —"),
+    ).toBeInTheDocument()
+    expect(
+      within(section).getByText(/Dashed edges mark incomplete error coverage\./),
+    ).toBeInTheDocument()
+    expect(
+      within(section).getByTitle(
+        "Error status coverage is partial; failed calls are hidden.",
+      ),
+    ).toHaveTextContent("—")
+    expect(
+      within(section).getByTitle(
+        "Caller span duration p50 (sampled); latency available for 2 of 4 observed calls.",
+      ),
+    ).toHaveTextContent("20 ms")
+    expect(
+      within(section).getByText(
+        /Failed calls are hidden for dependencies without complete span status coverage\./,
+      ),
+    ).toBeInTheDocument()
+    expect(
+      within(section).getByText(
+        /Latency for some dependencies covers only observed calls with a recorded span duration\./,
+      ),
+    ).toBeInTheDocument()
   })
 
   it("switches between multiple activities with kind-specific labels and drilldowns", async () => {
