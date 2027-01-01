@@ -121,6 +121,94 @@ activity kind (span names do not split HTTP, RPC, or messaging operations):
 - All activity kinds include `span_name` (null unless fallback) and `operation`
   (null when identity is unknown).
 
+### Observed dependencies
+
+The service overview response includes top-level `observed_dependencies`:
+outbound cross-service dependencies derived from trace span parent-child pairs.
+An edge exists when a caller span (parent) on this service has a callee span
+(child) on another service in the same trace (`child.parent_span_id =
+parent.span_id`). Internal spans (for example OBI `in queue` / `processing`),
+same-service parent-child pairs, non-span events, and spans without trace
+context are excluded. Client metric attributes such as `server.address` are
+not used as a dependency source, so reverse-proxy `Host` header rewriting
+cannot create a false edge.
+
+```json
+{
+  "provenance": {
+    "source": "traces",
+    "method": "span_parent_child",
+    "sampling": "sampled",
+    "approximate": true,
+    "uses_client_metrics": false,
+    "destination_source": "callee_span_service",
+    "latency_source": "caller_span_duration",
+    "error_source": "caller_callee_span_status",
+    "latency_unit": "s"
+  },
+  "coverage": {
+    "status": "ok",
+    "traces": true,
+    "spans_in_range": 10,
+    "traces_in_range": 6,
+    "cross_service_edges": 4,
+    "issues": []
+  },
+  "empty_reason": null,
+  "dependencies": [
+    {
+      "direction": "outbound",
+      "source_service": "edge",
+      "target_service": "api",
+      "call_count": 4,
+      "call_rate": 0.06666666666666667,
+      "last_observed_at": 1798532643088,
+      "error_status": "complete",
+      "error_count": 0,
+      "error_rate": 0.0,
+      "latency_status": "complete",
+      "latency_observed_count": 4,
+      "latency_p50": 0.0001048525,
+      "latency_p90": 0.0001168365,
+      "latency_p99": 0.000120545,
+      "latency_unit": "s",
+      "source": "traces",
+      "evidence": "span_parent_child"
+    }
+  ]
+}
+```
+
+- Dependencies are service-level, outbound only (`source_service` ->
+  `target_service`), sorted by `call_count` descending then target name.
+- Trace evidence is sampled: counts and rates are observed span pairs, not
+  extrapolated request totals, and `provenance.sampling` is `sampled` /
+  `approximate` is `true`. `call_rate` is observed calls per second over the
+  requested window. Incomplete trace pairs (missing parent or child span) are
+  not guessed.
+- `latency_*` quantiles are computed from caller (parent) span durations in
+  seconds. `latency_status` is `complete`, `partial`, or `missing`, and
+  `latency_observed_count` reports how many edge observations had a duration.
+- `error_*` counts failed observed calls when `error_status` is `complete`:
+  either span reports HTTP 5xx, a non-OK RPC/gRPC status, `error.type`, or
+  `span.status_code = ERROR`. Failure signals are evaluated independently, so
+  a span with HTTP 200 plus a non-OK `rpc.grpc.status_code` still counts as
+  failed; HTTP 4xx is excluded from the span-status fallback so client errors
+  are not counted as dependency errors, and an `error.type` that only repeats
+  the span's HTTP 4xx status is excluded as well. Outcome coverage requires an
+  explicit HTTP/RPC status, `error.type`, or `ok`/`error` span status; `unset`
+  alone is unknown. `error_count` and `error_rate` are `null` when
+  `error_status` is `partial` or `missing`.
+- `coverage` counts non-internal spans and distinct traces for this service in
+  the range, plus the observed cross-service edge count. `coverage.status` is
+  `ok` when at least one dependency exists, otherwise `empty` with
+  `empty_reason`:
+  - `missing_traces`: no trace span rows for this service in the range
+    (`span_event` and log rows alone do not count as trace span evidence).
+  - `no_cross_service_edges`: traces exist, but no matched cross-service
+    parent-child span pairs were observed (a leaf service, or trace context
+    was not propagated across services). `coverage.issues` mirrors the reason.
+
 ### Batch service summary
 
 `GET /api/services/summary?start=<epoch_ms>&end=<epoch_ms>`
