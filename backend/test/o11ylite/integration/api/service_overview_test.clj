@@ -165,18 +165,7 @@
       (testing "latest trace is available for drilldown"
         (is (string? (get-in body [:latest_trace :trace_id])))
         (is (not (str/blank? (get-in body [:latest_trace :trace_id]))))
-        (is (number? (get-in body [:latest_trace :timestamp]))))
-
-      (testing "deprecated compatibility aliases remain until the UI migrates"
-        (is (= {:name "http.server.request.duration" :unit "s"}
-               (:metric body)))
-        (is (= 0 (get-in body [:summary :error_5xx_count])))
-        (is (= 0.0 (get-in body [:summary :error_5xx_ratio])))
-        (is (= 0 (:error_5xx_count (first (:series body)))))
-        (is (= 0.0 (:error_5xx_ratio (first (:endpoints body)))))
-        (is (true? (get-in body [:coverage :server_metric])))
-        (is (= "complete" (get-in body [:coverage :route_attrs])))
-        (is (= "complete" (get-in body [:coverage :status_codes])))))))
+        (is (number? (get-in body [:latest_trace :timestamp])))))))
 
 (deftest service-overview-custom-metrics-test
   (testing "error classification, unit conversion, and attribute coverage"
@@ -639,8 +628,6 @@
       (is (= ["ms"] (get-in body [:provenance :source_latency_units])))
       (is (= "complete" (get-in body [:coverage :operation_attrs])))
       (is (= "complete" (get-in body [:coverage :error_status])))
-      (is (nil? (get-in body [:summary :error_5xx_count])))
-      (is (nil? (get-in body [:summary :error_5xx_ratio])))
       (is (= 2 (count operations)))
       (is (= "rpc" (:protocol get-order)))
       (is (= "orders.OrderService/GetOrder" (:operation get-order)))
@@ -853,10 +840,7 @@
       (is (= "span" (:protocol background)))
       (is (= "background-job" (:span_name background)))
       (is (= 1 (:error_count background)))
-      (is (= 1.0 (:error_rate background)))
-      (is (nil? (:error_5xx_count summary)))
-      (is (nil? (:error_5xx_count (first (:series body)))))
-      (is (nil? (:error_5xx_count (first (:endpoints body)))))))
+      (is (= 1.0 (:error_rate background)))))
 
   (testing "traces without server spans do not fabricate request signals"
     (h/export-traces!
@@ -982,11 +966,7 @@
       (is (= 0 (:error_count (by-name "status-only-rpc-ok"))))
       (is (= 0.0 (:error_rate (by-name "status-only-rpc-ok"))))
       (is (= 2 (:error_count (first (:series body)))))
-      (is (= 1 (:client_error_count (first (:series body)))))
-      (is (false? (get-in body [:coverage :server_metric])))
-      (is (nil? (:error_5xx_count summary)))
-      (is (nil? (:error_5xx_count (first (:series body)))))
-      (is (nil? (:error_5xx_count (first (:endpoints body)))))))
+      (is (= 1 (:client_error_count (first (:series body)))))))
 
   (testing "client-error applicability is determined per time bucket"
     (h/export-traces!

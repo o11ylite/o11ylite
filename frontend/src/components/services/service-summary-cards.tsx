@@ -1,79 +1,85 @@
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import {
-  formatCount,
   formatLatency,
-  formatRate,
-  formatRatio,
+  latencyUnit,
+  signalInfo,
+  summarizeError,
+  summarizeRequestRate,
 } from "@/lib/service-overview"
 import type { ServiceOverview } from "@/types"
 
+import { RedSignalInfo } from "./red-signal-info"
+
 export function ServiceSummaryCards({ overview }: { overview: ServiceOverview }) {
-  const { summary, metric } = overview
-  const unit = metric.unit ?? summary.latency_unit
-  const statusCodesIncomplete =
-    overview.coverage.status_codes !== null &&
-    overview.coverage.status_codes !== "complete"
+  const { summary, provenance, coverage } = overview
+  const unit = latencyUnit(summary, provenance)
+  const requests = summarizeRequestRate(summary, coverage, provenance)
+  const errors = summarizeError(summary, coverage)
 
   return (
     <div className="grid gap-4 md:grid-cols-3">
       <Card>
         <CardHeader>
-          <CardTitle className="text-sm font-medium text-muted-foreground">
-            Request rate
-          </CardTitle>
+          <div className="flex items-center gap-1">
+            <CardTitle className="text-sm font-medium text-muted-foreground">
+              Request rate
+            </CardTitle>
+            <RedSignalInfo info={signalInfo(overview, "request")} />
+          </div>
         </CardHeader>
         <CardContent className="space-y-1">
           <div className="text-2xl font-semibold tabular-nums">
-            {formatRate(summary.request_rate)}
+            {requests.value}
           </div>
-          <p className="text-xs text-muted-foreground">
-            {formatCount(summary.requests)} requests in range
-          </p>
+          <p className="text-xs text-muted-foreground">{requests.detail}</p>
         </CardContent>
       </Card>
 
       <Card>
         <CardHeader>
-          <CardTitle className="text-sm font-medium text-muted-foreground">
-            HTTP 5xx
-          </CardTitle>
+          <div className="flex items-center gap-1">
+            <CardTitle className="text-sm font-medium text-muted-foreground">
+              Error rate
+            </CardTitle>
+            <RedSignalInfo info={signalInfo(overview, "error")} />
+          </div>
         </CardHeader>
         <CardContent className="space-y-1">
           <div className="text-2xl font-semibold tabular-nums">
-            {statusCodesIncomplete
-              ? "—"
-              : formatRatio(summary.error_5xx_ratio)}
+            {errors.value}
           </div>
-          <p className="text-xs text-muted-foreground">
-            {statusCodesIncomplete
-              ? "Status code coverage incomplete"
-              : `${formatCount(summary.error_5xx_count)} 5xx responses`}
-          </p>
+          <p className="text-xs text-muted-foreground">{errors.detail}</p>
+          {errors.secondary && (
+            <p className="text-xs text-muted-foreground">{errors.secondary}</p>
+          )}
         </CardContent>
       </Card>
 
       <Card>
         <CardHeader>
-          <CardTitle className="text-sm font-medium text-muted-foreground">
-            Latency
-          </CardTitle>
+          <div className="flex items-center gap-1">
+            <CardTitle className="text-sm font-medium text-muted-foreground">
+              Request latency
+            </CardTitle>
+            <RedSignalInfo info={signalInfo(overview, "latency")} />
+          </div>
         </CardHeader>
         <CardContent>
           <dl className="grid grid-cols-3 gap-2 text-sm">
             <div>
-              <dt className="text-xs text-muted-foreground">p50</dt>
+              <dt className="text-xs text-muted-foreground">Latency p50</dt>
               <dd className="font-semibold tabular-nums">
                 {formatLatency(summary.latency_p50, unit)}
               </dd>
             </div>
             <div>
-              <dt className="text-xs text-muted-foreground">p90</dt>
+              <dt className="text-xs text-muted-foreground">Latency p90</dt>
               <dd className="font-semibold tabular-nums">
                 {formatLatency(summary.latency_p90, unit)}
               </dd>
             </div>
             <div>
-              <dt className="text-xs text-muted-foreground">p99</dt>
+              <dt className="text-xs text-muted-foreground">Latency p99</dt>
               <dd className="font-semibold tabular-nums">
                 {formatLatency(summary.latency_p99, unit)}
               </dd>

@@ -3,8 +3,8 @@ import { usePage } from "@inertiajs/react"
 import ApplicationLayout from "@/components/layouts/application-layout"
 import { ResultsError } from "@/components/results"
 import { ServiceCoveragePanel } from "@/components/services/service-coverage"
-import { ServiceEndpointsTable } from "@/components/services/service-endpoints-table"
 import { ServiceOverviewCharts } from "@/components/services/service-overview-charts"
+import { ServiceOperationsTable } from "@/components/services/service-operations-table"
 import { ServiceSummaryCards } from "@/components/services/service-summary-cards"
 import { Skeleton } from "@/components/ui/skeleton"
 import { useServiceOverview } from "@/hooks/use-service-overview"
@@ -54,7 +54,7 @@ export default function ServiceDetail() {
               <>
                 <ServiceSummaryCards overview={overview} />
                 <ServiceOverviewCharts overview={overview} />
-                <ServiceEndpointsTable
+                <ServiceOperationsTable
                   overview={overview}
                   service={service_name}
                   from={from}

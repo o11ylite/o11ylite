@@ -84,10 +84,7 @@ protocol, so span names do not split HTTP/RPC operations.
 
 Values that cannot be derived are `null` (never fabricated zero). Responses
 include `latest_trace` when spans exist; unknown services return 404
-`service_not_found`. Deprecated compatibility fields (`metric`, `endpoints`,
-`coverage.server_metric` / `route_attrs` / `status_codes`, and HTTP-only
-`error_5xx_*` aliases) are still returned until the Services UI migration
-completes.
+`service_not_found`.
 
 ### Batch service summary
 

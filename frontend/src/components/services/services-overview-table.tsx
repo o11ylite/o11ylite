@@ -18,19 +18,23 @@ import {
   canDisplayErrorMetrics,
   coverageSortRank,
   describeServiceCoverage,
-  formatCount,
   formatLatency,
-  formatRate,
-  formatRatio,
+  latencyUnit,
+  signalInfoFromDefinitions,
+  summarizeError,
+  summarizeRequestRate,
   type CoverageTone,
+  type SignalInfo,
 } from "@/lib/service-overview"
 import { cn } from "@/lib/utils"
-import type { ServiceSummaryEntry } from "@/types"
+import type { ServiceRedDefinitions, ServiceSummaryEntry } from "@/types"
+
+import { RedSignalInfo } from "./red-signal-info"
 
 type SortKey =
   | "name"
   | "request_rate"
-  | "error_5xx_ratio"
+  | "error_rate"
   | "latency_p99"
   | "coverage"
   | "last_telemetry_at"
@@ -50,9 +54,9 @@ function sortValue(service: ServiceSummaryEntry, key: SortKey): string | number 
       return service.name.toLowerCase()
     case "request_rate":
       return service.summary.request_rate
-    case "error_5xx_ratio":
+    case "error_rate":
       return canDisplayErrorMetrics(service.coverage)
-        ? service.summary.error_5xx_ratio
+        ? service.summary.error_rate
         : null
     case "latency_p99":
       return service.summary.latency_p99
@@ -88,52 +92,20 @@ function coverageBadgeClass(tone: CoverageTone): string {
   }
 }
 
-function requestRateCell(service: ServiceSummaryEntry): { value: string; detail: string } {
-  if (service.summary.request_rate == null) {
-    return {
-      value: "—",
-      detail: service.coverage.server_metric ? "No requests in range" : "No server metric",
-    }
-  }
-  return {
-    value: formatRate(service.summary.request_rate),
-    detail: `${formatCount(service.summary.requests)} requests`,
-  }
-}
-
-function errorRatioCell(service: ServiceSummaryEntry): { value: string; detail: string } {
-  if (!canDisplayErrorMetrics(service.coverage)) {
-    return {
-      value: "—",
-      detail: service.coverage.server_metric
-        ? "Status codes incomplete"
-        : "No server metric",
-    }
-  }
-  if (service.summary.error_5xx_ratio == null || service.summary.error_5xx_count == null) {
-    return {
-      value: "—",
-      detail: service.summary.requests === 0 ? "No requests in range" : "No 5xx data",
-    }
-  }
-  return {
-    value: formatRatio(service.summary.error_5xx_ratio),
-    detail: `${formatCount(service.summary.error_5xx_count)} 5xx`,
-  }
-}
-
 function SortableHeader({
   label,
   sortKey,
   sort,
   onSort,
   align = "left",
+  info,
 }: {
   label: string
   sortKey: SortKey
   sort: SortState
   onSort: (key: SortKey) => void
   align?: "left" | "right"
+  info?: SignalInfo
 }) {
   const active = sort.key === sortKey
   const Icon = active
@@ -146,26 +118,31 @@ function SortableHeader({
       aria-sort={active ? (sort.direction === "asc" ? "ascending" : "descending") : "none"}
       className={align === "right" ? "text-right" : undefined}
     >
-      <button
-        type="button"
-        onClick={() => onSort(sortKey)}
-        title={`Sort by ${label}`}
-        className="inline-flex items-center gap-1 hover:text-foreground"
-      >
-        {label}
-        <Icon className="size-3.5 opacity-50" aria-hidden="true" />
-      </button>
+      <div className={align === "right" ? "inline-flex items-center justify-end gap-1" : "inline-flex items-center gap-1"}>
+        <button
+          type="button"
+          onClick={() => onSort(sortKey)}
+          title={`Sort by ${label}`}
+          className="inline-flex items-center gap-1 hover:text-foreground"
+        >
+          {label}
+          <Icon className="size-3.5 opacity-50" aria-hidden="true" />
+        </button>
+        {info && <RedSignalInfo info={info} />}
+      </div>
     </TableHead>
   )
 }
 
 export function ServicesOverviewTable({
   services,
+  definitions,
   from,
   to,
   live,
 }: {
   services: ServiceSummaryEntry[]
+  definitions: ServiceRedDefinitions
   from: string
   to: string
   live?: boolean
@@ -173,6 +150,9 @@ export function ServicesOverviewTable({
   const [search, setSearch] = useState("")
   const [sort, setSort] = useState<SortState>(DEFAULT_SORT)
   const now = useNow(30_000)
+  const requestInfo = signalInfoFromDefinitions(definitions, "request")
+  const errorInfo = signalInfoFromDefinitions(definitions, "error")
+  const latencyInfo = signalInfoFromDefinitions(definitions, "latency")
 
   const filtered = useMemo(() => {
     const query = search.trim().toLowerCase()
@@ -222,20 +202,23 @@ export function ServicesOverviewTable({
                 sort={sort}
                 onSort={handleSort}
                 align="right"
+                info={requestInfo}
               />
               <SortableHeader
-                label="5xx ratio"
-                sortKey="error_5xx_ratio"
+                label="Error rate"
+                sortKey="error_rate"
                 sort={sort}
                 onSort={handleSort}
                 align="right"
+                info={errorInfo}
               />
               <SortableHeader
-                label="p99"
+                label="Latency p99"
                 sortKey="latency_p99"
                 sort={sort}
                 onSort={handleSort}
                 align="right"
+                info={latencyInfo}
               />
               <SortableHeader
                 label="Coverage"
@@ -265,13 +248,21 @@ export function ServicesOverviewTable({
             ) : (
               filtered.map((service) => {
                 const href = buildServiceHref(service.name, from, to, live)
-                const coverage = describeServiceCoverage(service.coverage)
-                const requests = requestRateCell(service)
-                const errors = errorRatioCell(service)
+                const coverage = describeServiceCoverage(
+                  service.coverage,
+                  service.provenance,
+                )
+                const requests = summarizeRequestRate(
+                  service.summary,
+                  service.coverage,
+                  service.provenance,
+                )
+                const errors = summarizeError(service.summary, service.coverage)
+                const unit = latencyUnit(service.summary, service.provenance)
                 const latencyTitle =
                   service.summary.latency_p99 == null
                     ? "No latency data"
-                    : `p50 ${formatLatency(service.summary.latency_p50, service.summary.latency_unit)} · p90 ${formatLatency(service.summary.latency_p90, service.summary.latency_unit)} · p99 ${formatLatency(service.summary.latency_p99, service.summary.latency_unit)}`
+                    : `Latency p50 ${formatLatency(service.summary.latency_p50, unit)} · Latency p90 ${formatLatency(service.summary.latency_p90, unit)} · Latency p99 ${formatLatency(service.summary.latency_p99, unit)}`
 
                 return (
                   <TableRow
@@ -294,7 +285,10 @@ export function ServicesOverviewTable({
                         {requests.detail}
                       </div>
                     </TableCell>
-                    <TableCell className="text-right">
+                    <TableCell
+                      className="text-right"
+                      title={errors.secondary}
+                    >
                       <div className="tabular-nums">{errors.value}</div>
                       <div className="text-xs text-muted-foreground">
                         {errors.detail}
@@ -302,10 +296,7 @@ export function ServicesOverviewTable({
                     </TableCell>
                     <TableCell className="text-right" title={latencyTitle}>
                       <div className="tabular-nums">
-                        {formatLatency(
-                          service.summary.latency_p99,
-                          service.summary.latency_unit,
-                        )}
+                        {formatLatency(service.summary.latency_p99, unit)}
                       </div>
                     </TableCell>
                     <TableCell>

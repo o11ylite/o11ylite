@@ -238,37 +238,6 @@
   [v]
   (when (number? v) (.longValue ^Number v)))
 
-(defn- -http-only-protocols?
-  [protocols]
-  (= ["http"] (vec (sort protocols))))
-
-(defn- -with-compat-error
-  "Deprecated HTTP 5xx aliases retained until the Services UI migrates.
-   Only populated when the source protocols are exactly HTTP so RPC/span
-   errors are never mislabeled as 5xx."
-  [item protocols]
-  (assoc item
-         :error_5xx_count (when (-http-only-protocols? protocols)
-                            (:error_count item))
-         :error_5xx_ratio (when (-http-only-protocols? protocols)
-                            (:error_rate item))))
-
-(defn- -compat-metric
-  "Deprecated top-level metric descriptor retained until the Services UI
-   migrates to provenance."
-  [provenance]
-  {:name (or (first (:metrics provenance))
-             (when (= "spans" (:source provenance)) "server_spans"))
-   :unit (:latency_unit provenance)})
-
-(defn- -compat-coverage
-  "Deprecated coverage aliases retained until the Services UI migrates."
-  [coverage]
-  (assoc coverage
-         :server_metric (= "metrics" (:source coverage))
-         :route_attrs (:operation_attrs coverage)
-         :status_codes (:error_status coverage)))
-
 (defn- -sum-long
   [rows k]
   (reduce + 0 (map #(or (-long (get % k)) 0) rows)))
@@ -349,13 +318,11 @@
         requests (or (-long (:request_count combined)) 0)
         summary (red/summary-metrics requests duration-ms quantiles error-fields)
         adapters (mapv :adapter selected)
-        provenance (red/metric-provenance adapters)
-        protocols (vec (sort (distinct (map :protocol adapters))))]
-    {:summary (-with-compat-error summary protocols)
+        provenance (red/metric-provenance adapters)]
+    {:summary summary
      :provenance provenance
      :operation_attrs operation-attrs
-     :error_status error-status
-     :protocols protocols}))
+     :error_status error-status}))
 
 (defn- -bucket-point
   [entries {:keys [start end bucket_ms]}]
@@ -371,17 +338,14 @@
         error-status (-error-coverage combined)
         error-fields (-error-fields combined error-status)
         quantiles (-combined-quantiles selected)
-        requests (or (-long (:request_count combined)) 0)
-        protocols (mapv #(:protocol (:adapter %)) entries)]
-    (-with-compat-error
-      (merge
-        {:timestamp bucket-ts
-         :requests requests
-         :request_rate (when (pos? bucket-duration-ms)
-                         (/ (double requests) (/ (double bucket-duration-ms) 1000.0)))}
-        error-fields
-        quantiles)
-      protocols)))
+        requests (or (-long (:request_count combined)) 0)]
+    (merge
+      {:timestamp bucket-ts
+       :requests requests
+       :request_rate (when (pos? bucket-duration-ms)
+                       (/ (double requests) (/ (double bucket-duration-ms) 1000.0)))}
+      error-fields
+      quantiles)))
 
 (defn- -bucket-series
   [duckdb service start end bucket-ms fields selected]
@@ -461,23 +425,6 @@
                    (:protocol op)
                    (or (:operation op) "")]))
        vec))
-
-(defn- -compat-endpoints
-  "Deprecated HTTP-shaped endpoint rows retained until the Services UI
-   migrates to generalized operations."
-  [operations protocols]
-  (let [http-only? (-http-only-protocols? protocols)]
-    (mapv (fn [op]
-            {:method (or (:http_method op) (:rpc_method op))
-             :route (or (:http_route op) (:rpc_service op))
-             :requests (:requests op)
-             :request_rate (:request_rate op)
-             :error_5xx_count (when http-only? (:error_count op))
-             :error_5xx_ratio (when http-only? (:error_rate op))
-             :latency_p50 (:latency_p50 op)
-             :latency_p90 (:latency_p90 op)
-             :latency_p99 (:latency_p99 op)})
-          operations)))
 
 (defn- -display-window
   "Bucket-aligned window covering [start, end), always at least one bucket."
@@ -575,11 +522,6 @@
          {:seen #{} :selected []})
        :selected))
 
-(defn- -span-summary-entry
-  [span-info]
-  (assoc span-info
-         :summary (-with-compat-error (:summary span-info) [])))
-
 (defn- -summary-entry
   [service-name {:keys [metrics-row events-row last-telemetry catalog?
                         duration-ms selected span-info]}]
@@ -605,8 +547,8 @@
                  :else nil)
         summary (cond
                   metric-shape (:summary metric-shape)
-                  effective-span (-with-compat-error (:summary effective-span) [])
-                  :else (-with-compat-error (red/empty-summary) []))
+                  effective-span (:summary effective-span)
+                  :else (red/empty-summary))
         provenance (cond
                      metric-shape (:provenance metric-shape)
                      effective-span (:provenance effective-span)
@@ -623,21 +565,20 @@
       {:name service-name
        :summary summary
        :provenance provenance
-       :coverage (-compat-coverage
-                   {:status status
-                    :source source
-                    :traces traces?
-                    :logs logs?
-                    :has_metrics other-metrics?
-                    :operation_attrs operation-attrs
-                    :error_status error-status
-                    :last_activity_at last-ts
-                    :issues (-issues status
-                                     source
-                                     operation-attrs
-                                     error-status
-                                     traces?
-                                     logs?)})
+       :coverage {:status status
+                  :source source
+                  :traces traces?
+                  :logs logs?
+                  :has_metrics other-metrics?
+                  :operation_attrs operation-attrs
+                  :error_status error-status
+                  :last_activity_at last-ts
+                  :issues (-issues status
+                                   source
+                                   operation-attrs
+                                   error-status
+                                   traces?
+                                   logs?)}
        :last_telemetry_at last-ts})))
 
 ;; ---------------------------------------------------------
@@ -648,12 +589,11 @@
 
    `bucket-ms` defaults to the standard metrics query bucket selection.
    Returns a map with :service, :window, :definitions, :provenance, :coverage,
-   :summary, :series, :operations, deprecated compatibility fields (:metric,
-   :endpoints, and HTTP 5xx error aliases), and :latest_trace (when traces
-   exist). Protocol server metrics are used when available; server spans are
-   used only when no supported server metric exists in the window. Returns nil
-   when the service is unknown (no telemetry in the window, no historical
-   data, and not in the service catalog)."
+   :summary, :series, :operations, and :latest_trace (when traces exist).
+   Protocol server metrics are used when available; server spans are used only
+   when no supported server metric exists in the window. Returns nil when the
+   service is unknown (no telemetry in the window, no historical data, and not
+   in the service catalog)."
   [duckdb sqlite service start end bucket-ms]
   (let [bucket-ms (or bucket-ms (query-util/select-bucket-ms (- end start)))
         fields (schema/fetch-metrics-field-names duckdb)
@@ -701,54 +641,46 @@
             provenance (:provenance shape)]
         (assoc base
                :provenance provenance
-               :metric (-compat-metric provenance)
-               :coverage (-compat-coverage
-                           {:status "ok"
-                            :source "metrics"
-                            :traces traces?
-                            :logs logs?
-                            :has_metrics other-metrics?
-                            :operation_attrs (:operation_attrs shape)
-                            :error_status (:error_status shape)
-                            :last_activity_at (when (pos? last-activity) last-activity)
-                            :issues (-issues "ok"
-                                             "metrics"
-                                             (:operation_attrs shape)
-                                             (:error_status shape)
-                                             traces?
-                                             logs?)})
+               :coverage {:status "ok"
+                          :source "metrics"
+                          :traces traces?
+                          :logs logs?
+                          :has_metrics other-metrics?
+                          :operation_attrs (:operation_attrs shape)
+                          :error_status (:error_status shape)
+                          :last_activity_at (when (pos? last-activity) last-activity)
+                          :issues (-issues "ok"
+                                           "metrics"
+                                           (:operation_attrs shape)
+                                           (:error_status shape)
+                                           traces?
+                                           logs?)}
                :summary (:summary shape)
                :series series
-               :operations operations
-               :endpoints (-compat-endpoints operations (:protocols shape))))
+               :operations operations))
 
       span-info
-      (let [span-info (-span-summary-entry span-info)
-            provenance (:provenance span-info)
-            operations (:operations span-info)
-            series (mapv #(-with-compat-error % []) (:series span-info))]
+      (let [provenance (:provenance span-info)
+            operations (:operations span-info)]
         (assoc base
                :provenance provenance
-               :metric (-compat-metric provenance)
-               :coverage (-compat-coverage
-                           {:status "ok"
-                            :source "spans"
-                            :traces traces?
-                            :logs logs?
-                            :has_metrics other-metrics?
-                            :operation_attrs (:operation_attrs span-info)
-                            :error_status (:error_status span-info)
-                            :last_activity_at (when (pos? last-activity) last-activity)
-                            :issues (-issues "ok"
-                                             "spans"
-                                             (:operation_attrs span-info)
-                                             (:error_status span-info)
-                                             traces?
-                                             logs?)})
+               :coverage {:status "ok"
+                          :source "spans"
+                          :traces traces?
+                          :logs logs?
+                          :has_metrics other-metrics?
+                          :operation_attrs (:operation_attrs span-info)
+                          :error_status (:error_status span-info)
+                          :last_activity_at (when (pos? last-activity) last-activity)
+                          :issues (-issues "ok"
+                                           "spans"
+                                           (:operation_attrs span-info)
+                                           (:error_status span-info)
+                                           traces?
+                                           logs?)}
                :summary (:summary span-info)
-               :series series
-               :operations operations
-               :endpoints (-compat-endpoints operations [])))
+               :series (:series span-info)
+               :operations operations))
 
       :else
       (let [window-empty? (and (not other-metrics?) (not traces?) (not logs?))
@@ -771,21 +703,18 @@
                                 :else nil)]
             (assoc base
                    :provenance red/no-source-provenance
-                   :metric (-compat-metric red/no-source-provenance)
-                   :coverage (-compat-coverage
-                               {:status status
-                                :source nil
-                                :traces traces?
-                                :logs logs?
-                                :has_metrics other-metrics?
-                                :operation_attrs nil
-                                :error_status nil
-                                :last_activity_at last-activity
-                                :issues (-issues status nil nil nil traces? logs?)})
-                   :summary (-with-compat-error (red/empty-summary) [])
+                   :coverage {:status status
+                              :source nil
+                              :traces traces?
+                              :logs logs?
+                              :has_metrics other-metrics?
+                              :operation_attrs nil
+                              :error_status nil
+                              :last_activity_at last-activity
+                              :issues (-issues status nil nil nil traces? logs?)}
+                   :summary (red/empty-summary)
                    :series []
-                   :operations []
-                   :endpoints [])))))))
+                   :operations [])))))))
 
 (defn services-summary
   "Build batch service summaries for all discoverable services over
