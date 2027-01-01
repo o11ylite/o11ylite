@@ -21,6 +21,16 @@
 ;;
 ;; This module works with the metric-temporality-normalizer component,
 ;; which maintains the in-memory state of previous values per series.
+;;
+;; start_timestamp semantics:
+;; - Delta sum/histogram points use their validated OTLP start time.
+;; - Cumulative sum/histogram deltas use the previous successfully persisted
+;;   point's source end time when source timestamps are present, strictly
+;;   increasing, the series did not reset, and the cumulative start does not
+;;   indicate a source restart/gap (start later than previous source end).
+;; - Gauges, unspecified temporality, missing/invalid/out-of-order timestamps,
+;;   and reset rows keep start_timestamp NULL.
+;; - The transient parser source-end marker is removed before persistence.
 ;; ---------------------------------------------------------
 
 (ns o11ylite.store.metrics.temporality
@@ -31,16 +41,40 @@
 ;; ---------------------------------------------------------
 ;; Normalization
 
+(def ^:private source-end-key :o11ylite.metrics/source-end)
+(def ^:private source-start-key :o11ylite.metrics/source-start)
+
 (defn- -histogram-data-point?
   "Check if data point is a histogram (has :hist.counts key)."
   [data-point]
   (contains? data-point :hist.counts))
+
+(defn- -interval-start
+  "Return the interval start timestamp for a cumulative delta, or nil when no
+   trustworthy interval can be established."
+  [previous-end current-end reset? source-start]
+  (when (and (not reset?)
+             previous-end
+             current-end
+             (pos? (compare current-end previous-end))
+             (not (and source-start
+                       (pos? (compare source-start previous-end)))))
+    previous-end))
+
+(defn- -normalized-point
+  "Remove transient parser metadata and set the nullable start timestamp."
+  [data-point start-timestamp]
+  (-> data-point
+      (dissoc source-end-key source-start-key)
+      (assoc :start_timestamp start-timestamp)))
 
 (defn- -normalize-cumulative-sum
   "Normalize a cumulative sum data point to delta.
    
    For monotonic sums, detects resets (current < previous) and uses
    the current value as delta instead of computing a negative delta.
+   start_timestamp is the previous persisted source end time only when it is
+   present, strictly before the current source end, and no reset occurred.
    
    Arguments:
      norm          - The normalizer component
@@ -51,16 +85,23 @@
      :normalized - data point with delta value, or nil if first-seen
      :original   - original data point (always, for normalizer state tracking)"
   [norm data-point is-monotonic?]
-  (if-let [{:keys [delta]} (normalizer/compute-delta norm data-point)]
+  (if-let [{:keys [delta previous-source-timestamp]} (normalizer/compute-delta norm data-point)]
     ;; Has previous state - convert to delta
     (let [reset? (and is-monotonic? (neg? delta))
-          effective-delta (if reset? (:value data-point) delta)]
+          effective-delta (if reset? (:value data-point) delta)
+          current-end (normalizer/source-end-timestamp data-point)
+          current-start (normalizer/source-start-timestamp data-point)
+          start-timestamp (-interval-start previous-source-timestamp
+                                           current-end
+                                           reset?
+                                           current-start)]
       (when reset?
         (mulog/log ::monotonic-reset-detected
                    :o11ylite.temporality.metric_name (:name data-point)
                    :o11ylite.temporality.previous_value (+ (:value data-point) (- delta)) ; reconstruct previous
                    :o11ylite.temporality.current_value (:value data-point)))
-      {:normalized (assoc data-point :value effective-delta)
+      {:normalized (-normalized-point (assoc data-point :value effective-delta)
+                                      start-timestamp)
        :original data-point})
     ;; First observation - drop but track for state initialization
     {:normalized nil
@@ -75,6 +116,7 @@
    Detects resets (any bucket count goes negative) and uses current values as delta.
    Histograms are inherently monotonic (bucket counts can only increase within an
    aggregation period), so reset detection always applies.
+   start_timestamp follows the same rule as cumulative sums; reset rows keep NULL.
    
    Arguments:
      norm       - The normalizer component
@@ -87,20 +129,31 @@
   (if-let [delta-result (normalizer/compute-delta norm data-point)]
     ;; Has previous state - convert to delta
     ;; Check for reset: any bucket count delta is negative indicates a counter reset
-    (let [reset? (some neg? (:hist.counts delta-result))]
+    (let [{:keys [previous-source-timestamp]} delta-result
+          hist-counts (:hist.counts delta-result)
+          hist-count (:hist.count delta-result)
+          hist-sum (:hist.sum delta-result)
+          reset? (some neg? hist-counts)
+          current-end (normalizer/source-end-timestamp data-point)
+          current-start (normalizer/source-start-timestamp data-point)
+          start-timestamp (-interval-start previous-source-timestamp
+                                           current-end
+                                           reset?
+                                           current-start)]
       (if reset?
         ;; Reset detected - use current values as delta
         (do
           (mulog/log ::histogram-reset-detected
                      :o11ylite.temporality.metric_name (:name data-point))
-          {:normalized data-point
+          {:normalized (-normalized-point data-point nil)
            :original data-point})
         ;; Normal case - apply computed deltas
         {:normalized (-> data-point
-                         (assoc :hist.counts (:hist.counts delta-result))
-                         (assoc :hist.count (:hist.count delta-result))
-                         (cond-> (:hist.sum delta-result)
-                           (assoc :hist.sum (:hist.sum delta-result))))
+                         (assoc :hist.counts hist-counts)
+                         (assoc :hist.count hist-count)
+                         (cond-> hist-sum
+                           (assoc :hist.sum hist-sum))
+                         (-normalized-point start-timestamp))
          :original data-point}))
     ;; First observation - drop but track for state initialization
     {:normalized nil
@@ -121,8 +174,8 @@
    - :cumulative - Convert to delta using normalizer state
                    First-seen series are dropped but tracked for state commit
                    For monotonic sums, resets are detected and handled
-   - :delta      - Pass through unchanged
-   - nil/other   - Pass through unchanged (gauges, etc.)
+   - :delta      - Pass through with its validated start_timestamp
+   - nil/other   - Pass through with start_timestamp nil (gauges, unspecified)
    
    Arguments:
      normalizer       - The metric-temporality-normalizer component
@@ -140,10 +193,10 @@
                          (case temporality
                            :cumulative (let [is-monotonic? (:is_monotonic meta false)]
                                          (-normalize-cumulative normalizer dp is-monotonic?))
-                           :delta {:normalized dp
+                           :delta {:normalized (-normalized-point dp (:start_timestamp dp))
                                    :original nil}
                            ;; Gauges and other types pass through unchanged
-                           {:normalized dp
+                           {:normalized (-normalized-point dp nil)
                             :original nil})))
                      data-points)]
     {:normalized (vec (keep :normalized results))
@@ -167,7 +220,7 @@
 
   ;; Second observation (cumulative = 150)
   ;; normalize-temporality returns:
-  ;;   {:normalized [{:name "m" :value 50}]  ; delta = 150 - 100
+  ;;   {:normalized [{:name "m" :value 50 :start_timestamp <prev-end>}]  ; delta = 150 - 100
   ;;    :cumulative-to-commit [{:name "m" :value 150}]}
   ;; -> Persist delta=50, then commit-batch! updates state to value=150
 
@@ -175,19 +228,19 @@
   ;; Previous state = 1000, current observation = 50 (service restarted)
   ;; Metadata: {"m" {:temporality :cumulative :is_monotonic true}}
   ;; normalize-temporality returns:
-  ;;   {:normalized [{:name "m" :value 50}]  ; use current as delta, not -950
+  ;;   {:normalized [{:name "m" :value 50 :start_timestamp nil}]  ; use current as delta, not -950
   ;;    :cumulative-to-commit [{:name "m" :value 50}]}
   ;; -> Logs ::monotonic-reset-detected, persists delta=50
 
-  ;; Delta metrics pass through unchanged
+  ;; Delta metrics pass through with their validated start_timestamp
   ;; Data point: {:name "m" :value 10}
   ;; Metadata: {"m" {:temporality :delta}}
-  ;; -> in :normalized as {:name "m" :value 10}
+  ;; -> in :normalized as {:name "m" :value 10 :start_timestamp <valid-start-or-nil>}
 
-  ;; Gauges have no temporality in metadata, pass through as-is
+  ;; Gauges have no temporality in metadata, pass through with start_timestamp nil
   ;; Data point: {:name "g" :value 42}
   ;; Metadata: {"g" {:metric_type :gauge}}  ; no :temporality key
-  ;; -> in :normalized as {:name "g" :value 42}
+  ;; -> in :normalized as {:name "g" :value 42 :start_timestamp nil}
 
   #_()) ; End of rich comment block
 ;; ---------------------------------------------------------

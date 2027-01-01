@@ -73,6 +73,24 @@
   [k]
   (str "attr." (str/replace (str k) "/" ".")))
 
+(def ^:private source-end-key
+  "Transient key carrying the validated OTLP end timestamp for cumulative
+   points (nil when missing or invalid). Removed before persistence."
+  :o11ylite.metrics/source-end)
+
+(def ^:private source-start-key
+  "Transient key carrying the cumulative aggregation start timestamp (nil when
+   missing or invalid), used to detect source restarts/gaps. Removed before
+   persistence."
+  :o11ylite.metrics/source-start)
+
+(defn- -interval-start
+  "Return the OTLP start timestamp when start and end form a valid interval,
+   otherwise nil."
+  [start end]
+  (when (and start end (not (.isAfter ^Instant start ^Instant end)))
+    start))
+
 (defn- -extract-attribute-names
   "Extract attribute names with attr. prefix from a NumberDataPoint."
   [^NumberDataPoint dp]
@@ -85,12 +103,13 @@
   "Convert a Gauge NumberDataPoint to a data point map."
   [^NumberDataPoint dp metric-name resource-attrs scope-name scope-version service-name observed-time]
   (let [dp-attrs (-extract-string-attributes (.getAttributesList dp))
+        end (proto/nanos->instant (.getTimeUnixNano dp))
         prefixed-attrs (-prefix-string-attributes resource-attrs dp-attrs)]
     (merge
       {:name metric-name
        :service service-name
-       :timestamp (or (proto/nanos->instant (.getTimeUnixNano dp))
-                      observed-time)
+       :timestamp (or end observed-time)
+       :start_timestamp nil
        :value (-number-data-point-value dp)
        :scope.name scope-name
        :scope.version scope-version
@@ -132,27 +151,34 @@
 
 (defn- -sum-data-point->map
   "Convert a Sum NumberDataPoint to a data point map."
-  [^NumberDataPoint dp metric-name resource-attrs scope-name scope-version service-name observed-time]
+  [^NumberDataPoint dp metric-name resource-attrs scope-name scope-version service-name observed-time temporality]
   (let [dp-attrs (-extract-string-attributes (.getAttributesList dp))
+        end (proto/nanos->instant (.getTimeUnixNano dp))
+        start (proto/nanos->instant (.getStartTimeUnixNano dp))
         prefixed-attrs (-prefix-string-attributes resource-attrs dp-attrs)]
     (merge
       {:name metric-name
        :service service-name
-       :timestamp (or (proto/nanos->instant (.getTimeUnixNano dp))
-                      observed-time)
+       :timestamp (or end observed-time)
+       :start_timestamp (when (= :delta temporality)
+                          (-interval-start start end))
        :value (-number-data-point-value dp)
        :scope.name scope-name
        :scope.version scope-version
        :meta.observed_time observed-time}
+      (when (= :cumulative temporality)
+        {source-end-key end
+         source-start-key start})
       prefixed-attrs)))
 
 (defn- -sum->data-points
   "Convert Sum metric to sequence of data point maps."
   [^Metric metric resource-attrs scope-name scope-version service-name observed-time]
   (let [metric-name (.getName metric)
-        ^Sum sum (.getSum metric)]
+        ^Sum sum (.getSum metric)
+        temporality (-temporality->keyword (.getAggregationTemporality sum))]
     (for [^NumberDataPoint dp (.getDataPointsList sum)]
-      (-sum-data-point->map dp metric-name resource-attrs scope-name scope-version service-name observed-time))))
+      (-sum-data-point->map dp metric-name resource-attrs scope-name scope-version service-name observed-time temporality))))
 
 (defn- -sum->metadata
   "Extract metadata from a Sum metric.
@@ -191,14 +217,17 @@
 
 (defn- -histogram-data-point->map
   "Convert a HistogramDataPoint to a data point map."
-  [^HistogramDataPoint dp metric-name resource-attrs scope-name scope-version service-name observed-time]
+  [^HistogramDataPoint dp metric-name resource-attrs scope-name scope-version service-name observed-time temporality]
   (let [dp-attrs (-extract-string-attributes (.getAttributesList dp))
+        end (proto/nanos->instant (.getTimeUnixNano dp))
+        start (proto/nanos->instant (.getStartTimeUnixNano dp))
         prefixed-attrs (-prefix-string-attributes resource-attrs dp-attrs)]
     (merge
       {:name metric-name
        :service service-name
-       :timestamp (or (proto/nanos->instant (.getTimeUnixNano dp))
-                      observed-time)
+       :timestamp (or end observed-time)
+       :start_timestamp (when (= :delta temporality)
+                          (-interval-start start end))
        ;; Histograms set value to 0 (ignored, required for NOT NULL constraint
        ;; when batched with gauge/sum metrics that have :value in their fields)
        :value 0.0
@@ -211,15 +240,19 @@
        :scope.name scope-name
        :scope.version scope-version
        :meta.observed_time observed-time}
+      (when (= :cumulative temporality)
+        {source-end-key end
+         source-start-key start})
       prefixed-attrs)))
 
 (defn- -histogram->data-points
   "Convert Histogram metric to sequence of data point maps."
   [^Metric metric resource-attrs scope-name scope-version service-name observed-time]
   (let [metric-name (.getName metric)
-        ^Histogram histogram (.getHistogram metric)]
+        ^Histogram histogram (.getHistogram metric)
+        temporality (-temporality->keyword (.getAggregationTemporality histogram))]
     (for [^HistogramDataPoint dp (.getDataPointsList histogram)]
-      (-histogram-data-point->map dp metric-name resource-attrs scope-name scope-version service-name observed-time))))
+      (-histogram-data-point->map dp metric-name resource-attrs scope-name scope-version service-name observed-time temporality))))
 
 (defn- -histogram->metadata
   "Extract metadata from a Histogram metric.
@@ -363,6 +396,7 @@
    [{:name "cpu.utilization"
      :service "my-service"
      :timestamp #inst "2024-01-15T10:30:00Z"
+     :start_timestamp nil
      :value 42.5
      :scope.name "system-metrics"
      :scope.version "1.0.0"

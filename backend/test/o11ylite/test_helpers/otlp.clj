@@ -299,14 +299,15 @@
 
 (defn- -build-number-data-point
   "Build a NumberDataPoint protobuf from a map."
-  [{:keys [value time-ns attributes]
+  [{:keys [value time-ns start-time-ns attributes]
     :or {time-ns (System/nanoTime)
          attributes {}}}]
-  (-> (NumberDataPoint/newBuilder)
-      (.setTimeUnixNano time-ns)
-      (.setAsDouble (double value))
-      (.addAllAttributes (-attributes attributes))
-      (.build)))
+  (cond-> (NumberDataPoint/newBuilder)
+    true (.setTimeUnixNano time-ns)
+    true (.setAsDouble (double value))
+    start-time-ns (.setStartTimeUnixNano start-time-ns)
+    true (.addAllAttributes (-attributes attributes))
+    true (.build)))
 
 (defn build-gauge-metric
   "Build a Gauge Metric protobuf from a map.
@@ -317,7 +318,8 @@
    Optional keys:
    - :description - metric description
    - :unit        - metric unit
-   - :data-points - vector of data point maps with :value, :time-ns, :attributes"
+   - :data-points - vector of data point maps with :value, :time-ns,
+                    :start-time-ns (optional), :attributes"
   [{:keys [name description unit data-points]
     :or {description ""
          unit ""
@@ -372,11 +374,12 @@
 
 (defn- -build-histogram-data-point
   "Build a HistogramDataPoint protobuf from a map."
-  [{:keys [bucket-counts boundaries count sum min max time-ns attributes]
+  [{:keys [bucket-counts boundaries count sum min max time-ns start-time-ns attributes]
     :or {time-ns (System/nanoTime)
          attributes {}}}]
   (cond-> (HistogramDataPoint/newBuilder)
     true (.setTimeUnixNano time-ns)
+    start-time-ns (.setStartTimeUnixNano start-time-ns)
     true (.addAllBucketCounts (map long bucket-counts))
     true (.addAllExplicitBounds (map double boundaries))
     true (.setCount (long count))
@@ -404,6 +407,7 @@
                      :min           - minimum value (optional)
                      :max           - maximum value (optional)
                      :time-ns       - timestamp (optional)
+                     :start-time-ns - interval start timestamp (optional)
                      :attributes    - map of attributes (optional)"
   [{:keys [name description unit temporality boundaries data-points]
     :or {description ""

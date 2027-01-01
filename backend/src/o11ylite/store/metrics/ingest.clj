@@ -55,6 +55,7 @@
   {:name "VARCHAR"
    :service "VARCHAR"
    :timestamp "TIMESTAMP"
+   :start_timestamp "TIMESTAMP"
    :value "DOUBLE"
    :hist.counts "BIGINT[]"
    :hist.count "BIGINT"

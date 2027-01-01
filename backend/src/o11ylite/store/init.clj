@@ -74,6 +74,9 @@
      name VARCHAR NOT NULL,
      service VARCHAR NOT NULL,
      timestamp TIMESTAMP NOT NULL,
+     -- Optional start of the source aggregation interval (NULL for gauges,
+     -- legacy rows, and unknown intervals)
+     start_timestamp TIMESTAMP,
 
      -- Gauge/Sum value (0 for histograms, ignored)
      value DOUBLE NOT NULL DEFAULT 0,
@@ -103,6 +106,9 @@
 (def ^:private set-metrics-sorted-sql
   "ALTER TABLE o11ylite.metrics SET SORTED BY (timestamp DESC)")
 
+(def ^:private add-metrics-start-timestamp-sql
+  "ALTER TABLE o11ylite.metrics ADD COLUMN IF NOT EXISTS start_timestamp TIMESTAMP")
+
 ;; ---------------------------------------------------------
 ;; Public API
 
@@ -123,6 +129,7 @@
   (jdbc/execute! writer-events [(-set-events-partition-sql events-partition-buckets)])
   (jdbc/execute! writer-events [set-events-sorted-sql])
   (jdbc/execute! writer-metrics [create-metrics-table-sql])
+  (jdbc/execute! writer-metrics [add-metrics-start-timestamp-sql])
   (jdbc/execute! writer-metrics [(-set-metrics-partition-sql metrics-partition-buckets)])
   (jdbc/execute! writer-metrics [set-metrics-sorted-sql])
   (mulog/log ::init-store-completed))
