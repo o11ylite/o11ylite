@@ -192,49 +192,71 @@
     (is (= 200 (h/status response)))
     (is (h/json-response? response))
     (is (= {:start_ms fixture-start :end_ms fixture-end} (:window body)))
+    (is (= "Error rate" (get-in body [:definitions :error :name])))
+    (is (false? (get-in body [:definitions :error :application_errors_included])))
     (is (= (map :name services) (sort (map :name services))))
     (is (not (contains? headers "unknown_service")))
 
     (testing "OBI edge service summary merges instances and reports coverage"
       (let [edge (-find-service services "edge")
             summary (:summary edge)
-            coverage (:coverage edge)]
+            coverage (:coverage edge)
+            provenance (:provenance edge)]
         (is (some? edge))
         (is (= 87 (:requests summary)))
         (is (< (Math/abs (- 1.45 (:request_rate summary))) 1e-9))
-        (is (= 0 (:error_5xx_count summary)))
-        (is (= 0.0 (:error_5xx_ratio summary)))
+        (is (= 0 (:error_count summary)))
+        (is (= 0.0 (:error_rate summary)))
+        (is (= 0 (:client_error_count summary)))
+        (is (= 0.0 (:client_error_rate summary)))
         (is (= "s" (:latency_unit summary)))
         (is (-approx? 0.0025 (:latency_p50 summary)))
         (is (-approx? 0.0045 (:latency_p90 summary)))
         (is (-approx? 0.00495 (:latency_p99 summary)))
         (is (= "ok" (:status coverage)))
-        (is (true? (:server_metric coverage)))
+        (is (= "metrics" (:source coverage)))
         (is (true? (:traces coverage)))
         (is (false? (:logs coverage)))
         (is (true? (:has_metrics coverage)))
-        (is (= "complete" (:route_attrs coverage)))
-        (is (= "complete" (:status_codes coverage)))
+        (is (= "complete" (:operation_attrs coverage)))
+        (is (= "complete" (:error_status coverage)))
         (is (some #{"missing_logs"} (:issues coverage)))
         (is (number? (:last_telemetry_at edge)))
-        (is (= (:last_telemetry_at edge) (:last_activity_at coverage)))))
+        (is (= (:last_telemetry_at edge) (:last_activity_at coverage)))
+        (is (= "metrics" (:source provenance)))
+        (is (= ["http"] (:protocols provenance)))
+        (is (= ["http.server.request.duration"] (:metrics provenance)))
+        (is (= "complete" (:sampling provenance)))
+        (is (false? (:approximate provenance)))
+        (is (= ["s"] (:source_latency_units provenance)))
+        (is (= 0 (:error_5xx_count summary)))
+        (is (= 0.0 (:error_5xx_ratio summary)))
+        (is (true? (:server_metric coverage)))
+        (is (= "complete" (:route_attrs coverage)))
+        (is (= "complete" (:status_codes coverage)))))
 
-    (testing "orders-api applies 5xx classification and endpoint coverage"
+    (testing "orders-api applies error/client-error classification and operation coverage"
       (let [orders (-find-service services "orders-api")
             summary (:summary orders)
             coverage (:coverage orders)]
         (is (= 11 (:requests summary)))
         (is (< (Math/abs (- (:request_rate summary) (/ 11.0 60.0))) 1e-9))
-        (is (= 6 (:error_5xx_count summary)))
-        (is (< (Math/abs (- (:error_5xx_ratio summary) (/ 6.0 11.0))) 1e-9))
+        (is (= 6 (:error_count summary)))
+        (is (< (Math/abs (- (:error_rate summary) (/ 6.0 11.0))) 1e-9))
+        (is (= 2 (:client_error_count summary)))
+        (is (< (Math/abs (- (:client_error_rate summary) (/ 2.0 11.0))) 1e-9))
         (is (= "s" (:latency_unit summary)))
         (is (-approx? 1.75 (:latency_p50 summary)))
         (is (-approx? 2.35 (:latency_p90 summary)))
         (is (-approx? 2.485 (:latency_p99 summary)))
         (is (= "ok" (:status coverage)))
-        (is (= "partial" (:route_attrs coverage)))
-        (is (= "complete" (:status_codes coverage)))
-        (is (some #{"missing_route_attrs"} (:issues coverage)))))
+        (is (= "metrics" (:source coverage)))
+        (is (= "partial" (:operation_attrs coverage)))
+        (is (= "complete" (:error_status coverage)))
+        (is (some #{"missing_operation_attrs"} (:issues coverage)))
+        (is (= 6 (:error_5xx_count summary)))
+        (is (< (Math/abs (- (:error_5xx_ratio summary) (/ 6.0 11.0))) 1e-9))
+        (is (= "partial" (:route_attrs coverage)))))
 
     (testing "malformed histogram bucket vectors are excluded from batch quantiles"
       (let [entry (-find-service services "mixed-bucket-service")
@@ -251,10 +273,13 @@
         (is (= "ok" (:status coverage)))
         (is (= 0 (:requests summary)))
         (is (= 0.0 (:request_rate summary)))
-        (is (nil? (:error_5xx_count summary)))
-        (is (nil? (:error_5xx_ratio summary)))
-        (is (= "complete" (:route_attrs coverage)))
-        (is (= "complete" (:status_codes coverage)))))
+        (is (nil? (:error_count summary)))
+        (is (nil? (:error_rate summary)))
+        (is (nil? (:client_error_count summary)))
+        (is (nil? (:client_error_rate summary)))
+        (is (= "metrics" (:source coverage)))
+        (is (= "complete" (:operation_attrs coverage)))
+        (is (= "complete" (:error_status coverage)))))
 
     (testing "telemetry-only services report missing server metric without zeroes"
       (doseq [[service-name expected]
@@ -263,18 +288,26 @@
                ["gauge-only-service" {:traces false :logs false}]]]
         (let [entry (-find-service services service-name)
               summary (:summary entry)
-              coverage (:coverage entry)]
+              coverage (:coverage entry)
+              provenance (:provenance entry)]
           (is (some? entry) service-name)
           (is (= "missing_server_metric" (:status coverage)) service-name)
-          (is (false? (:server_metric coverage)) service-name)
+          (is (nil? (:source coverage)) service-name)
+          (is (nil? (:operation_attrs coverage)) service-name)
+          (is (nil? (:error_status coverage)) service-name)
           (is (= (:traces expected) (:traces coverage)) service-name)
           (is (= (:logs expected) (:logs coverage)) service-name)
           (is (= (= service-name "gauge-only-service")
                  (:has_metrics coverage))
               service-name)
+          (is (nil? (:source provenance)) service-name)
+          (is (= "unknown" (:sampling provenance)) service-name)
           (is (nil? (:requests summary)) service-name)
           (is (nil? (:request_rate summary)) service-name)
-          (is (nil? (:error_5xx_ratio summary)) service-name)
+          (is (nil? (:error_count summary)) service-name)
+          (is (nil? (:error_rate summary)) service-name)
+          (is (nil? (:client_error_count summary)) service-name)
+          (is (nil? (:client_error_rate summary)) service-name)
           (is (nil? (:latency_p99 summary)) service-name)
           (is (number? (:last_telemetry_at entry)) service-name))))
 
@@ -282,13 +315,16 @@
       (let [stale (-find-service services "stale-service")
             catalog-only (-find-service services "catalog-only-service")]
         (is (= "stale" (get-in stale [:coverage :status])))
+        (is (nil? (get-in stale [:coverage :source])))
         (is (= (- fixture-start 60000) (:last_telemetry_at stale)))
         (is (nil? (get-in stale [:summary :requests])))
 
         (is (= "no_data" (get-in catalog-only [:coverage :status])))
+        (is (nil? (get-in catalog-only [:coverage :source])))
         (is (nil? (:last_telemetry_at catalog-only)))
         (is (nil? (get-in catalog-only [:summary :requests])))
         (is (nil? (get-in catalog-only [:summary :request_rate])))
+        (is (nil? (get-in catalog-only [:summary :error_rate])))
         (is (nil? (get-in catalog-only [:summary :latency_p99])))))
 
     (testing "invalid query params return 400"
@@ -297,6 +333,38 @@
                                                       :end fixture-start})))))
       (is (= 400 (h/status (h/get-json (-summary-url {:start "bad"
                                                       :end fixture-end}))))))))
+
+(deftest services-summary-unit-conversion-test
+  (testing "batch summary normalizes millisecond histograms to seconds"
+    (h/export-metrics!
+      {:service-name "millisecond-service"
+       :meter-name "test-meter"
+       :metrics [(h/build-histogram-metric
+                   {:name "http.server.request.duration"
+                    :description "HTTP server request duration"
+                    :unit "ms"
+                    :temporality :delta
+                    :boundaries [10 20 30]
+                    :data-points [{:bucket-counts [4 8 4 4]
+                                   :count 20
+                                   :sum 350
+                                   :time-ns (* (+ fixture-start 1000) 1000000)
+                                   :attributes {"http.request.method" "GET"
+                                                "http.route" "/ms"
+                                                "http.response.status_code" "200"}}]})]})
+    (let [response (-summary fixture-start fixture-end)
+          entry (-find-service (:services (:body response)) "millisecond-service")
+          summary (:summary entry)
+          provenance (:provenance entry)]
+      (is (= 200 (h/status response)))
+      (is (= 20 (:requests summary)))
+      (is (= 0 (:error_count summary)))
+      (is (= 0.0 (:error_rate summary)))
+      (is (= "s" (:latency_unit summary)))
+      (is (-approx? 0.0175 (:latency_p50 summary)))
+      (is (-approx? 0.03 (:latency_p90 summary)))
+      (is (-approx? 0.03 (:latency_p99 summary)))
+      (is (= ["ms"] (:source_latency_units provenance))))))
 
 ;; ---------------------------------------------------------
 ;; Rich Comment

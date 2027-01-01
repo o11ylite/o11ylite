@@ -20,30 +20,54 @@ All endpoints require `Authorization: Bearer <token>`.
 
 `GET /api/services/:service/overview?start=<epoch_ms>&end=<epoch_ms>&bucket_ms=<optional>`
 
-Returns request count/rate, 5xx count/ratio, latency p50/p90/p99 (from
-`http.server.request.duration`), a bucketed series, per-endpoint rows grouped by
-`http.request.method` + `http.route`, and `coverage` flags:
+Returns RED (Rate, Errors, Duration) signals derived from
+`http.server.request.duration`:
 
-- `coverage.status`: `ok`, `no_data`, `missing_server_metric`, or `stale`
-- `coverage.traces` / `coverage.logs`: presence of spans/logs in the window
-- `coverage.has_metrics`: any metric rows in the window (mixed-signal coverage labels)
-- `coverage.route_attrs` / `coverage.status_codes`: `complete`, `partial`, or `missing`
-- `coverage.last_activity_at` and `coverage.issues`
+- `summary`, `series`, and `endpoints` carry `requests`, `request_rate`
+  (requests/second), `error_count`, `error_rate`, `client_error_count`,
+  `client_error_rate`, and `latency_p50` / `latency_p90` / `latency_p99`
+  in seconds (`latency_unit: "s"`; source units such as `ms` are converted).
+- **Request rate** is one count per inbound HTTP server request.
+- **Error rate** counts failed server requests: HTTP 5xx responses. HTTP 4xx
+  responses are reported separately as `client_error_count` /
+  `client_error_rate` and are excluded from Error rate. Application errors
+  from logs/exceptions are a separate signal and are never mixed into Error
+  rate. When `error_status` coverage is `partial` or `missing`, or there are
+  no requests, error fields are `null` (never a fabricated zero).
+- **Latency** is server-side request latency from the same source as Request
+  rate; client latency is excluded. Quantiles come from histogram buckets.
+- `definitions` repeats the request/error/latency rules and exclusions so
+  the UI and agents can explain how each signal is calculated.
+- `provenance` records where data came from: `source` (`metrics`), `protocols`,
+  `metrics`, `sampling` (`complete`), `approximate`, `latency_unit`, and
+  `source_latency_units`.
+- `coverage.status`: `ok`, `no_data`, `missing_server_metric`, or `stale`.
+- `coverage.source`: `metrics` (or `null` when no request source exists).
+- `coverage.traces` / `coverage.logs`: presence of spans/logs in the window.
+- `coverage.has_metrics`: any metric rows in the window (mixed-signal labels).
+- `coverage.operation_attrs` / `coverage.error_status`: `complete`, `partial`,
+  or `missing` (or `null` when there is no request source).
+- `coverage.last_activity_at` and `coverage.issues`.
 
-Values that cannot be derived are `null` (never fabricated zero). Responses include
-`latest_trace` when spans exist; unknown services return 404 `service_not_found`.
+`endpoints` are grouped by `http.request.method` + `http.route`. Values that
+cannot be derived are `null` (never fabricated zero). Responses include
+`latest_trace` when spans exist; unknown services return 404
+`service_not_found`.
 
 ### Batch service summary
 
 `GET /api/services/summary?start=<epoch_ms>&end=<epoch_ms>`
 
 Returns one response for all discoverable services over the range:
-`{"window": {"start_ms", "end_ms"}, "services": [{"name", "summary", "coverage", "last_telemetry_at"}]}`.
-`summary` has request count/rate, 5xx count/ratio, and p50/p90/p99; services
-without `http.server.request.duration` histogram data have `null` summary values.
-`coverage.status` distinguishes `ok`, `missing_server_metric`, `stale`, and
-`no_data`, with `traces`/`logs`/`has_metrics` flags; `last_telemetry_at` is the latest stored
-metric/event timestamp for the service (or `null`).
+`{"window": {"start_ms", "end_ms"}, "definitions": {...}, "services": [{"name", "summary", "provenance", "coverage", "last_telemetry_at"}]}`.
+`summary` uses the same RED fields and units as the detail overview
+(`requests`, `request_rate`, `error_count`, `error_rate`,
+`client_error_count`, `client_error_rate`, latency quantiles in seconds).
+Services without `http.server.request.duration` histogram data have `null`
+summary values. `coverage.status` distinguishes `ok`, `missing_server_metric`,
+`stale`, and `no_data`, with `source`, `traces`/`logs`/`has_metrics`,
+`operation_attrs`, and `error_status` fields; `last_telemetry_at` is the
+latest stored metric/event timestamp for the service (or `null`).
 
 ---
 
