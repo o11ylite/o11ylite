@@ -320,6 +320,10 @@ function httpActivity(
 
 const okOverview: ServiceOverview = {
   service: "edge",
+  type: "nginx",
+  type_label: "nginx",
+  type_source: "k8s",
+  type_confidence: "high",
   window: {
     start_ms: WINDOW_START,
     end_ms: WINDOW_END,
@@ -615,6 +619,13 @@ describe("ServiceDetail page", () => {
     expect(screen.getAllByText("Latency p90").length).toBeGreaterThan(0)
     expect(screen.getAllByText("Latency p99").length).toBeGreaterThan(0)
     expect(screen.getByRole("heading", { name: "edge" })).toBeInTheDocument()
+    const typeBadge = screen.getByRole("img", { name: "nginx" })
+    expect(typeBadge).toHaveTextContent("nginx")
+    expect(typeBadge).toHaveAttribute("data-service-type", "nginx")
+    expect(typeBadge).toHaveAttribute(
+      "title",
+      "Service type: nginx · Detected from Kubernetes metadata (high confidence)",
+    )
     expect(screen.getByText("Request rate over time")).toBeInTheDocument()
     expect(screen.getByText("Request latency quantiles over time")).toBeInTheDocument()
     expect(screen.getByText("Request metrics: Available")).toBeInTheDocument()
@@ -965,6 +976,28 @@ describe("ServiceDetail page", () => {
     expect(screen.queryByText("0.00%")).not.toBeInTheDocument()
     expect(screen.getByRole("link", { name: /browse traces/i })).toBeInTheDocument()
     expect(screen.getByRole("link", { name: /browse logs/i })).toBeInTheDocument()
+  })
+
+  it("falls back to the generic type when type fields are absent", async () => {
+    const untypedOverview: ServiceOverview = {
+      ...okOverview,
+      type: undefined,
+      type_label: undefined,
+      type_source: undefined,
+      type_confidence: undefined,
+    }
+    server.use(
+      http.get("/api/services/:service/overview", () =>
+        HttpResponse.json(untypedOverview),
+      ),
+    )
+
+    renderServiceDetail()
+
+    expect(await screen.findByRole("heading", { name: "edge" })).toBeInTheDocument()
+    const badge = screen.getByRole("img", { name: "Unknown service type" })
+    expect(badge).toHaveTextContent("Service")
+    expect(badge).toHaveAttribute("data-service-type", "generic")
   })
 
   it("shows stale state with last activity and no fake KPIs", async () => {

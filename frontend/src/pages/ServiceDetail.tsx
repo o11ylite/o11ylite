@@ -7,6 +7,7 @@ import { ServiceCoveragePanel } from "@/components/services/service-coverage"
 import { ServiceOverviewCharts } from "@/components/services/service-overview-charts"
 import { ServiceOperationsTable } from "@/components/services/service-operations-table"
 import { ServiceSummaryCards } from "@/components/services/service-summary-cards"
+import { ServiceTypeBadge } from "@/components/services/service-type-icon"
 import { Button } from "@/components/ui/button"
 import { Skeleton } from "@/components/ui/skeleton"
 import { useServiceOverview } from "@/hooks/use-service-overview"
@@ -59,8 +60,13 @@ export default function ServiceDetail() {
           </div>
         ) : (
           <>
-            <div>
+            <div className="flex flex-wrap items-center gap-2">
               <h1 className="font-mono text-lg font-semibold">{service_name}</h1>
+              <ServiceTypeBadge
+                type={overview.type}
+                typeSource={overview.type_source}
+                typeConfidence={overview.type_confidence}
+              />
             </div>
             <ServiceCoveragePanel
               overview={overview}
