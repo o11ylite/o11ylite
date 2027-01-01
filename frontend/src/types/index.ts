@@ -3,7 +3,14 @@
 // ============================================================================
 // Service metadata from the backend's service_metadata table.
 
-export interface Service {
+export interface ServiceTypeInfo {
+  type?: string | null
+  type_label?: string | null
+  type_source?: string | null
+  type_confidence?: string | null
+}
+
+export interface Service extends ServiceTypeInfo {
   name: string
   first_seen_at: number
   updated_at: number
@@ -155,7 +162,7 @@ export interface ServiceActivityDetail extends ServiceActivity {
   operations: ServiceOverviewOperation[]
 }
 
-export interface ServiceOverview {
+export interface ServiceOverview extends ServiceTypeInfo {
   service: string
   window: {
     start_ms: number
@@ -170,7 +177,7 @@ export interface ServiceOverview {
   } | null
 }
 
-export interface ServiceSummaryEntry {
+export interface ServiceSummaryEntry extends ServiceTypeInfo {
   name: string
   activities: ServiceActivity[]
   coverage: ServiceOverviewCoverage

@@ -166,6 +166,10 @@ const mockServices: ServiceSummaryEntry[] = [
   {
     name: "edge",
     activities: [activity()],
+    type: "nginx",
+    type_label: "nginx",
+    type_source: "k8s",
+    type_confidence: "high",
     coverage: {
       status: "ok",
       traces: true,
@@ -197,6 +201,10 @@ const mockServices: ServiceSummaryEntry[] = [
         },
       }),
     ],
+    type: "go",
+    type_label: "Go",
+    type_source: "otel_sdk",
+    type_confidence: "high",
     coverage: {
       status: "ok",
       traces: false,
@@ -302,6 +310,10 @@ const mockServices: ServiceSummaryEntry[] = [
   {
     name: "traces-only",
     activities: [],
+    type: "postgresql",
+    type_label: "PostgreSQL",
+    type_source: "db_attributes",
+    type_confidence: "high",
     coverage: {
       status: "missing_activity_source",
       traces: true,
@@ -315,6 +327,7 @@ const mockServices: ServiceSummaryEntry[] = [
   {
     name: "stale-service",
     activities: [],
+    // Missing type fields exercise the generic fallback.
     coverage: {
       status: "stale",
       traces: false,
@@ -328,6 +341,10 @@ const mockServices: ServiceSummaryEntry[] = [
   {
     name: "catalog-only",
     activities: [],
+    type: "generic",
+    type_label: "Service",
+    type_source: "unknown",
+    type_confidence: "low",
     coverage: {
       status: "no_data",
       traces: false,
@@ -434,6 +451,33 @@ describe("Services page", () => {
     expect(edgeUrl.searchParams.get("from")).toBe("now-1h")
     expect(edgeUrl.searchParams.get("to")).toBe("now")
     expect(edgeUrl.searchParams.get("activity")).toBe("http_server")
+
+    const edgeRow = edgeLink.closest("tr")!
+    const nginxBadge = within(edgeRow).getByRole("img", { name: "nginx" })
+    expect(nginxBadge).toHaveTextContent("nginx")
+    expect(nginxBadge).toHaveAttribute("data-service-type", "nginx")
+    expect(nginxBadge).toHaveAttribute(
+      "title",
+      expect.stringContaining("Kubernetes metadata (high confidence)"),
+    )
+
+    const ordersRow = screen
+      .getByRole("link", { name: "orders-api" })
+      .closest("tr")!
+    const goBadge = within(ordersRow).getByRole("img", {
+      name: "Go service",
+    })
+    expect(goBadge).toHaveTextContent("Go")
+    expect(goBadge).toHaveAttribute("title", expect.stringContaining("OTel SDK"))
+
+    const staleRow = screen
+      .getByRole("link", { name: "stale-service" })
+      .closest("tr")!
+    const genericBadge = within(staleRow).getByRole("img", {
+      name: "Unknown service type",
+    })
+    expect(genericBadge).toHaveTextContent("Service")
+    expect(genericBadge).toHaveAttribute("data-service-type", "generic")
 
     for (const header of [
       "Service",

@@ -4,6 +4,7 @@ import { ArrowDown, ArrowUp, ArrowUpDown, Search } from "lucide-react"
 
 import { Badge } from "@/components/ui/badge"
 import { Input } from "@/components/ui/input"
+import { ServiceTypeBadge } from "@/components/services/service-type-icon"
 import {
   Table,
   TableBody,
@@ -325,13 +326,20 @@ export function ServicesOverviewTable({
                     onClick={() => router.visit(href)}
                   >
                     <TableCell>
-                      <Link
-                        href={href}
-                        onClick={(event) => event.stopPropagation()}
-                        className="font-mono text-sm font-medium hover:underline"
-                      >
-                        {service.name}
-                      </Link>
+                      <div className="flex flex-col items-start gap-1">
+                        <Link
+                          href={href}
+                          onClick={(event) => event.stopPropagation()}
+                          className="font-mono text-sm font-medium hover:underline"
+                        >
+                          {service.name}
+                        </Link>
+                        <ServiceTypeBadge
+                          type={service.type}
+                          typeSource={service.type_source}
+                          typeConfidence={service.type_confidence}
+                        />
+                      </div>
                     </TableCell>
                     <TableCell>
                       {activity ? (
