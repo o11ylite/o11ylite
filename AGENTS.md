@@ -73,6 +73,10 @@ On a fresh or rebuilt machine, run `./dev/setup` once before anything else.
 
 O11yLite ships an agent skill package in `skills/o11ylite/`. When you change a route, schema, or protocol that agents consume, update the matching file in that directory. `SKILL.md` is the entry point (keep it under 60 lines); `docs/*.md` files hold per-domain API reference.
 
+## Releases and upgrade docs
+
+The release process is in `skills/o11ylite-release/SKILL.md`. Record breaking changes and their migration steps in [`UPGRADING.md`](UPGRADING.md) under a new `## Unreleased` section; reference pages link there instead of keeping their own upgrade guides. After a release, rename `## Unreleased` to the release version in a follow-up PR.
+
 ## Contributor docs
 
 Read the matching file before touching that area:

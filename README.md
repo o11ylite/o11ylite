@@ -45,6 +45,7 @@ Then:
 ## Documentation
 
 - [Installation](docs/installation.md) — Docker and Helm chart setup
+- [Upgrading](UPGRADING.md) — Breaking changes and migration steps
 - [Kubernetes OpenTelemetry Setup](docs/kubernetes-otel-setup.md) — Collect logs, traces, and infrastructure metrics, with OBI for HTTP server RED metrics
 - [Authentication](docs/authentication.md) — OIDC setup, API keys, and scopes
 - [Agent Native](docs/agent-native.md) — First-class interface for LLM agents
