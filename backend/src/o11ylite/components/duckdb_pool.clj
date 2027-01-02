@@ -37,6 +37,7 @@
     [integrant.core :as ig]
     [com.brunobonacci.mulog :as mulog]
     [next.jdbc :as jdbc]
+    [o11ylite.store.ducklake-repair :as ducklake-repair]
     [o11ylite.store.jdbc-types :as jdbc-types])
   (:import
     [org.duckdb DuckDBConnection]
@@ -141,6 +142,9 @@
     (jdbc/execute! conn ["SET enable_external_file_cache = false"])
     (jdbc/execute! conn [install-sql])
     (jdbc/execute! conn ["LOAD ducklake"])
+    ;; Drop catalog entries for files a crash left missing, zero-byte, or
+    ;; truncated before DuckLake attaches and any query can hit them.
+    (ducklake-repair/repair-corrupt-data-files! ducklake-file)
     (jdbc/execute! conn [attach-sql])
     ;; Set zstd compression for Parquet files written by DuckLake.
     ;; Default is Snappy.

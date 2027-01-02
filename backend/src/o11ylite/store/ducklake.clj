@@ -296,6 +296,40 @@
                                  (-tier-merge-opts tier max-compacted-files newer-than))
           (-record-tier-run! sqlite tier-name))))))
 
+;; ---------------------------------------------------------
+;; Failure collection
+
+(defmacro ^:private -attempt-all!
+  "Evaluate each label/form pair in order. If any form throws, throw one
+   ex-info covering every failure, with the first exception as its cause and
+   the rest suppressed. Every form runs regardless of earlier failures."
+  [summary & clauses]
+  (when (odd? (count clauses))
+    (throw (IllegalArgumentException. "-attempt-all! expects label/form pairs")))
+  `(let [failures#
+         (vec
+           (remove nil?
+                   [~@(for [[label form] (partition 2 clauses)
+                            :let [error (gensym "error")]]
+                        `(try
+                           ~form
+                           nil
+                           (catch Exception ~error
+                             [~label ~error])))]))]
+     (when (seq failures#)
+       (let [[_# first-error#] (first failures#)
+             failure#
+             (ex-info (str ~summary ": "
+                           (str/join "; " (map (fn [[label# error#]]
+                                                 (str (name label#) ": "
+                                                      (.getMessage ^Throwable error#)))
+                                               failures#)))
+                      {}
+                      first-error#)]
+         (doseq [[_# error#] (rest failures#)]
+           (.addSuppressed ^Throwable failure# error#))
+         (throw failure#)))))
+
 (defn- -delete-table-older-than!
   "Delete rows from `table` whose `timestamp` column is older than
    retention-days. The threshold is cast to `ts-type` to match the
@@ -316,12 +350,19 @@
    Each table is deleted on its own writer pool. The events DELETE serializes
    with the event-batcher; the metrics DELETE serializes with the
    metric-batcher. Cross-table writes can run in parallel because DuckLake
-   conflict-checks per table."
+   conflict-checks per table.
+
+   Both tables are attempted even if one fails, so a corrupt events file
+   cannot stop metrics retention. Failures are combined and thrown so the
+   caller (the scheduler job wrapper) reports them."
   [writer-events writer-metrics retention-days]
   (span/with-span! [::delete-old-data {:o11ylite.ducklake.retention_days retention-days}]
     ;; NOW() is TIMESTAMP WITH TIME ZONE; cast to each column's type.
-    (-delete-table-older-than! writer-events  "events"  retention-days "TIMESTAMP_NS")
-    (-delete-table-older-than! writer-metrics "metrics" retention-days "TIMESTAMP")
+    (-attempt-all! "Retention DELETE failed"
+                   :events (-delete-table-older-than!
+                             writer-events "events" retention-days "TIMESTAMP_NS")
+                   :metrics (-delete-table-older-than!
+                              writer-metrics "metrics" retention-days "TIMESTAMP"))
     true))
 
 (defn run-checkpoint!
@@ -357,6 +398,15 @@
         (jdbc/execute! tx ["CALL ducklake_cleanup_old_files('o11ylite', older_than := NOW() - INTERVAL '1 day')"]))
       (jdbc/with-transaction [tx conn]
         (jdbc/execute! tx ["CALL ducklake_delete_orphaned_files('o11ylite')"])))))
+
+(defn run-daily-maintenance!
+  "Run retention DELETE and checkpoint maintenance, attempting both even if
+   one fails so a retention error cannot skip catalog cleanup. Failures are
+   combined in the thrown exception with both steps included."
+  [writer-events writer-metrics retention-days]
+  (-attempt-all! "Daily maintenance failed"
+                 :retention (delete-old-data! writer-events writer-metrics retention-days)
+                 :checkpoint (run-checkpoint! writer-events writer-metrics)))
 
 (defn run-snapshot-cleanup!
   "Expire old snapshots and remove superseded files on a shorter cadence

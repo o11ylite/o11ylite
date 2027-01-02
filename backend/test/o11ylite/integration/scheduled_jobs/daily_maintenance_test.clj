@@ -72,6 +72,26 @@
     ;; Should not error (even with nothing to checkpoint), returns JDBC result
     (is (ducklake/run-checkpoint! (writer-events) (writer-metrics)))))
 
+(deftest daily-maintenance-dual-failure-reports-both-test
+  (testing "retention and checkpoint failures are both included in the scheduler error"
+    (let [delete-error (ex-info "retention failed" {})
+          checkpoint-error (ex-info "checkpoint failed" {})
+          handler (get-in h/*system* [:scheduler/registry :daily-maintenance :handler])
+          thrown (try
+                   (with-redefs [ducklake/delete-old-data! (fn [& _]
+                                                             (throw delete-error))
+                                 ducklake/run-checkpoint! (fn [& _]
+                                                            (throw checkpoint-error))]
+                     (handler)
+                     nil)
+                   (catch Exception e e))]
+      (is (some? thrown))
+      (is (re-find #"retention failed" (.getMessage ^Throwable thrown)))
+      (is (re-find #"checkpoint failed" (.getMessage ^Throwable thrown)))
+      (is (identical? delete-error (.getCause ^Throwable thrown)))
+      (is (some #(identical? checkpoint-error %)
+                (.getSuppressed ^Throwable thrown))))))
+
 ;; ---------------------------------------------------------
 ;; Rich Comment
 (comment
