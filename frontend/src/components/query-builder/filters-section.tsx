@@ -35,9 +35,9 @@ export function FiltersSection({
           Where
         </span>
         {filters.map((filter, i) => (
-          <div key={i} className="flex items-center">
+          <div key={i} className="flex min-w-0 max-w-full items-start">
             {i > 0 && (
-              <span className="text-[10px] text-muted-foreground px-1.5">
+              <span className="flex h-7 shrink-0 items-center text-[10px] text-muted-foreground px-1.5">
                 and
               </span>
             )}
@@ -50,10 +50,10 @@ export function FiltersSection({
               />
             ) : (
               <div
-                className="flex items-center gap-1 rounded-md border px-2 py-1 text-xs"
+                className="flex min-w-0 max-w-full items-center gap-1 rounded-md border px-2 py-1 text-xs"
                 title={describeFilter(filter)}
               >
-                <span className="max-w-[420px] truncate font-mono text-[11px]">
+                <span className="min-w-0 max-w-[420px] truncate font-mono text-[11px]">
                   {describeFilter(filter)}
                 </span>
                 <Button
@@ -74,6 +74,7 @@ export function FiltersSection({
           size="icon-sm"
           onClick={addFilter}
           className="text-muted-foreground hover:text-foreground"
+          aria-label="Add filter"
         >
           <Plus />
         </Button>

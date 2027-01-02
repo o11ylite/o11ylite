@@ -52,7 +52,10 @@ export function CellQueryDrawer({
 
   return (
     <Sheet open={open} onOpenChange={onOpenChange}>
-      <SheetContent side="right" className="sm:max-w-2xl w-full overflow-y-auto">
+      <SheetContent
+        side="right"
+        className="data-[side=right]:w-full sm:data-[side=right]:w-3/4 sm:max-w-2xl overflow-y-auto"
+      >
         <SheetHeader>
           <SheetTitle>Edit Cell</SheetTitle>
           <SheetDescription>

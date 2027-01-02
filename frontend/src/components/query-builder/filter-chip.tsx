@@ -133,35 +133,50 @@ export function FilterChip({
   )
 
   return (
-    <div className="flex items-center gap-1">
-      <FieldPicker
-        fields={fields}
-        value={filter.field}
-        onSelect={handleFieldSelect}
-        placeholder="field..."
-      />
-      <Select value={filter.op} onValueChange={handleOpChange}>
-        <SelectTrigger size="sm" className="w-auto min-w-[60px]">
-          <SelectValue>
-            {(v) =>
-              filteredOperators.find((op) => op.value === v)?.label ?? ""
-            }
-          </SelectValue>
-        </SelectTrigger>
-        <SelectContent>
-          {filteredOperators.map((op) => (
-            <SelectItem key={op.value} value={op.value}>
-              {op.label}
-            </SelectItem>
-          ))}
-        </SelectContent>
-      </Select>
+    <div className="flex min-w-0 max-w-full flex-wrap items-center gap-1">
+      <div className="flex min-w-0 flex-1 items-center gap-1 sm:contents">
+        <FieldPicker
+          fields={fields}
+          value={filter.field}
+          onSelect={handleFieldSelect}
+          placeholder="field..."
+          triggerClassName="min-w-0 sm:min-w-[100px]"
+        />
+        <Select value={filter.op} onValueChange={handleOpChange}>
+          <SelectTrigger size="sm" className="w-auto shrink-0 min-w-[60px]">
+            <SelectValue>
+              {(v) =>
+                filteredOperators.find((op) => op.value === v)?.label ?? ""
+              }
+            </SelectValue>
+          </SelectTrigger>
+          <SelectContent>
+            {filteredOperators.map((op) => (
+              <SelectItem key={op.value} value={op.value}>
+                {op.label}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+        <Button
+          variant="ghost"
+          size="icon-sm"
+          onClick={onRemove}
+          className="order-3 ml-auto shrink-0 text-muted-foreground hover:text-foreground sm:order-4 sm:ml-0"
+          aria-label="Remove filter"
+        >
+          <X />
+        </Button>
+      </div>
       {!valueLess && isBoolean && (
         <Select
           value={String(filter.value ?? "")}
           onValueChange={(v) => onUpdate({ ...filter, value: v === "true" })}
         >
-          <SelectTrigger size="sm" className="w-auto min-w-[80px]">
+          <SelectTrigger
+            size="sm"
+            className="order-4 w-full min-w-[80px] sm:order-3 sm:w-auto"
+          >
             <SelectValue placeholder="value" />
           </SelectTrigger>
           <SelectContent>
@@ -179,17 +194,9 @@ export function FilterChip({
           onBlur={commitValue}
           onKeyDown={handleKeyDown}
           placeholder="value"
-          className="h-8 w-[250px] text-sm"
+          className="order-4 h-8 w-full min-w-0 text-sm sm:order-3 sm:w-[250px]"
         />
       )}
-      <Button
-        variant="ghost"
-        size="icon-sm"
-        onClick={onRemove}
-        className="text-muted-foreground hover:text-foreground"
-      >
-        <X />
-      </Button>
     </div>
   )
 }
