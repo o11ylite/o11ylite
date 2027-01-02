@@ -32,8 +32,8 @@ export function MetricsListTab({ metrics }: { metrics: ManagedMetric[] }) {
     useSelection(filtered)
 
   const selectedNames = useMemo(
-    () => filtered.filter((m) => selected.has(m.name)).map((m) => m.name),
-    [filtered, selected],
+    () => metrics.filter((m) => selected.has(m.name)).map((m) => m.name),
+    [metrics, selected],
   )
 
   const handleRemoveConfirm = () => {
@@ -51,10 +51,10 @@ export function MetricsListTab({ metrics }: { metrics: ManagedMetric[] }) {
     <div className="space-y-3">
       <SearchInput value={search} onChange={setSearch} placeholder="Filter metrics..." />
 
-      {selected.size > 0 && (
+      {selectedNames.length > 0 && (
         <div className="flex items-center gap-2 rounded-md border bg-muted/50 px-3 py-2">
           <span className="text-sm text-muted-foreground">
-            {selected.size} selected
+            {selectedNames.length} selected
           </span>
           <div className="ml-auto flex gap-2">
             <Button variant="destructive" size="sm" onClick={() => setRemoveMetrics(selectedNames)}>

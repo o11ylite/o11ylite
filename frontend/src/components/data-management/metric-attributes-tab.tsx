@@ -33,8 +33,8 @@ export function MetricAttributesTab({ attributes }: { attributes: ManagedMetricA
     useSelection(filtered)
 
   const selectedNames = useMemo(
-    () => filtered.filter((f) => selected.has(f.name)).map((f) => f.name),
-    [filtered, selected]
+    () => attributes.filter((f) => selected.has(f.name)).map((f) => f.name),
+    [attributes, selected]
   )
 
   const handleBlock = () => {
@@ -66,9 +66,9 @@ export function MetricAttributesTab({ attributes }: { attributes: ManagedMetricA
     <div className="space-y-3">
       <SearchInput value={search} onChange={setSearch} placeholder="Filter metric attributes..." />
 
-      {selected.size > 0 && (
+      {selectedNames.length > 0 && (
         <BulkActionBar
-          count={selected.size}
+          count={selectedNames.length}
           onBlock={handleBlock}
           onActivate={handleActivate}
           onDelete={() => setDeleteFields(selectedNames)}

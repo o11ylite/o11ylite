@@ -10,6 +10,7 @@
     [com.brunobonacci.mulog :as mulog]
     [next.jdbc :as jdbc]
     [o11ylite.kv :as kv]
+    [o11ylite.util.sql :as sql]
     [steffan-westcott.clj-otel.api.trace.span :as span])
   (:import
     [java.time Instant]))
@@ -363,6 +364,28 @@
                              writer-events "events" retention-days "TIMESTAMP_NS")
                    :metrics (-delete-table-older-than!
                               writer-metrics "metrics" retention-days "TIMESTAMP"))
+    true))
+
+(defn- -delete-services-from-table!
+  "Delete rows for `service-names` from `table` via its writer pool."
+  [writer-ds table service-names]
+  (let [stmt (str "DELETE FROM o11ylite." table " WHERE \"service\" IN ("
+                  (sql/in-placeholders (count service-names)) ")")]
+    (jdbc/with-transaction [tx writer-ds]
+      (jdbc/execute! tx (into [stmt] service-names)))))
+
+(defn delete-services-data!
+  "Delete all events and metrics rows belonging to `service-names`.
+
+   Each table DELETE runs on its own writer pool so it serializes with
+   concurrent INSERTs from the corresponding batcher."
+  [writer-events writer-metrics service-names]
+  (span/with-span!
+    [::delete-services-data {:o11ylite.ducklake.service_count (count service-names)
+                             :o11ylite.ducklake.service_names (vec service-names)}]
+    (when (seq service-names)
+      (-delete-services-from-table! writer-events "events" service-names)
+      (-delete-services-from-table! writer-metrics "metrics" service-names))
     true))
 
 (defn run-checkpoint!

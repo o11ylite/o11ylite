@@ -37,8 +37,8 @@ export function EventFieldsTab({ fields }: { fields: ManagedField[] }) {
     useSelection(filtered)
 
   const selectedNames = useMemo(
-    () => filtered.filter((f) => selected.has(f.name)).map((f) => f.name),
-    [filtered, selected]
+    () => fields.filter((f) => selected.has(f.name)).map((f) => f.name),
+    [fields, selected]
   )
 
   const serviceList = (services: string[]) => {
@@ -84,9 +84,9 @@ export function EventFieldsTab({ fields }: { fields: ManagedField[] }) {
     <div className="space-y-3">
       <SearchInput value={search} onChange={setSearch} placeholder="Filter event fields..." />
 
-      {selected.size > 0 && (
+      {selectedNames.length > 0 && (
         <BulkActionBar
-          count={selected.size}
+          count={selectedNames.length}
           onBlock={handleBlock}
           onActivate={handleActivate}
           onDelete={() => setDeleteFields(selectedNames)}

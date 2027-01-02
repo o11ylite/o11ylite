@@ -2,14 +2,15 @@
 ;; o11ylite.routes.data-management
 ;;
 ;; Data Management Inertia page routes.
-;; Lets users view and manage event fields, metrics, and
-;; metric attributes — including blocking and deleting.
+;; Lets users view and manage event fields, metrics, metric
+;; attributes, and services — including blocking and deleting.
 ;; ---------------------------------------------------------
 
 (ns o11ylite.routes.data-management
   (:require
     [o11ylite.auth.middleware :as auth-mw]
     [o11ylite.components.blocked-fields :as blocked-fields]
+    [o11ylite.store.ducklake :as ducklake]
     [o11ylite.store.metrics.metadata :as metrics-metadata]
     [o11ylite.store.schema :as schema]
     [o11ylite.store.services :as services]
@@ -214,6 +215,21 @@
           (metrics-metadata/delete-metrics! sqlite names)
           (-flash-message (str "Removed " (-pluralize n "metric"))))))))
 
+(defn- -make-services-delete-handler
+  "DELETE /system/data-management/services — delete telemetry rows, metadata,
+   and catalog rows. Incoming telemetry will re-create the services."
+  [{:keys [sqlite duckdb-writer-events duckdb-writer-metrics]}]
+  (fn [request]
+    (let [names (or (get-in request [:body :services])
+                    (get-in request [:body :names]))]
+      (if-not (-valid-names? names)
+        (-flash-error "No services selected.")
+        (let [n (count names)]
+          (ducklake/delete-services-data!
+            duckdb-writer-events duckdb-writer-metrics names)
+          (services/delete-services! sqlite names)
+          (-flash-message (str "Deleted " (-pluralize n "service"))))))))
+
 ;; ---------------------------------------------------------
 ;; Routes
 
@@ -228,4 +244,5 @@
      ["/event-fields" {:delete {:handler (-make-event-fields-delete-handler opts)}}]
      ["/metrics" {:delete {:handler (-make-metrics-remove-handler opts)}}]
      ["/metric-attributes/status" {:put {:handler (-make-metric-attrs-status-handler opts)}}]
-     ["/metric-attributes" {:delete {:handler (-make-metric-attrs-delete-handler opts)}}]]))
+     ["/metric-attributes" {:delete {:handler (-make-metric-attrs-delete-handler opts)}}]
+     ["/services" {:delete {:handler (-make-services-delete-handler opts)}}]]))
