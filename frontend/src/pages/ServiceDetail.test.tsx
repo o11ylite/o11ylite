@@ -1,4 +1,10 @@
-import { render, screen, waitFor, within } from "@testing-library/react"
+import {
+  cleanup,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
 import { http, HttpResponse } from "msw"
@@ -7,6 +13,12 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest
 import * as React from "react"
 
 import { urlSafeDecode } from "@/lib/url-codec"
+import {
+  advanceTimers,
+  flushPromises,
+  flushUntil,
+  settleQuery,
+} from "@/test/timers"
 import type {
   QueryBuilderState,
   ServiceActivityDetail,
@@ -673,6 +685,8 @@ const routerMock = vi.hoisted(() => ({
 
 beforeAll(() => server.listen())
 afterEach(() => {
+  cleanup()
+  vi.useRealTimers()
   server.resetHandlers()
   window.localStorage.clear()
   vi.clearAllMocks()
@@ -695,13 +709,16 @@ const { default: ServiceDetail } = await import("./ServiceDetail")
 
 function renderServiceDetail() {
   const queryClient = new QueryClient({
-    defaultOptions: { queries: { retry: false } },
+    defaultOptions: {
+      queries: { retry: false, staleTime: 0, refetchOnWindowFocus: false },
+    },
   })
-  return render(
+  const result = render(
     <QueryClientProvider client={queryClient}>
       <ServiceDetail />
     </QueryClientProvider>,
   )
+  return { ...result, queryClient }
 }
 
 function decodeExploreHref(href: string): QueryBuilderState {
@@ -1000,6 +1017,111 @@ describe("ServiceDetail page", () => {
     )
     expect(graphUrl.pathname).toBe("/services/api")
     expect(graphUrl.searchParams.get("live")).toBe("true")
+  })
+
+  it("preserves live opt-out in observed dependency target links", async () => {
+    const user = userEvent.setup()
+    inertiaState.url = `https://localhost/services/edge?from=${encodeURIComponent(FIXED_FROM)}&to=${encodeURIComponent(FIXED_TO)}&live=false`
+
+    renderServiceDetail()
+
+    const section = await screen.findByRole("region", {
+      name: "Observed dependencies",
+    })
+    const targetLink = within(section).getByRole("link", { name: "api" })
+    const targetUrl = new URL(targetLink.getAttribute("href")!, "https://localhost")
+    expect(targetUrl.pathname).toBe("/services/api")
+    expect(targetUrl.searchParams.get("from")).toBe(FIXED_FROM)
+    expect(targetUrl.searchParams.get("to")).toBe(FIXED_TO)
+    expect(targetUrl.searchParams.get("live")).toBe("false")
+
+    const graph = within(section).getByRole("group", {
+      name: "Observed dependency graph",
+    })
+    await user.click(
+      within(graph).getByRole("link", {
+        name: "Open api service details",
+      }),
+    )
+    expect(routerMock.visit).toHaveBeenCalledTimes(1)
+    const graphUrl = new URL(
+      routerMock.visit.mock.calls[0][0] as string,
+      "https://localhost",
+    )
+    expect(graphUrl.pathname).toBe("/services/api")
+    expect(graphUrl.searchParams.get("live")).toBe("false")
+  })
+
+  it("auto-refreshes To=now ranges at the adaptive interval", async () => {
+    const nowMs = Date.now()
+    vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] })
+    vi.setSystemTime(nowMs)
+    inertiaState.url = "https://localhost/services/edge?from=now-15m&to=now"
+    const requests: URL[] = []
+    server.use(
+      http.get("/api/services/:service/overview", ({ request }) => {
+        requests.push(new URL(request.url))
+        return HttpResponse.json(okOverview)
+      }),
+    )
+    const { queryClient } = renderServiceDetail()
+
+    await flushUntil(() => requests.length === 1)
+    await settleQuery(queryClient)
+    expect(await screen.findByText("1.45 requests/s")).toBeInTheDocument()
+    expect(
+      screen.getByRole("button", { name: "Last 15 minutes" }),
+    ).toHaveAttribute("title", "Live refresh every 5s")
+    expect(
+      screen.queryByRole("button", { name: /Live refresh/ }),
+    ).not.toBeInTheDocument()
+    expect(requests).toHaveLength(1)
+
+    advanceTimers(4_999)
+    await flushPromises()
+    expect(requests).toHaveLength(1)
+
+    advanceTimers(1)
+    await flushUntil(() => requests.length === 2)
+    await settleQuery(queryClient)
+    expect(requests).toHaveLength(2)
+    expect(
+      Number(requests[1].searchParams.get("start")) -
+        Number(requests[0].searchParams.get("start")),
+    ).toBe(5_000)
+    expect(
+      Number(requests[1].searchParams.get("end")) -
+        Number(requests[0].searchParams.get("end")),
+    ).toBe(5_000)
+  })
+
+  it("does not poll fixed ranges even when live=true is in the URL", async () => {
+    const nowMs = Date.now()
+    vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] })
+    vi.setSystemTime(nowMs)
+    inertiaState.url = `https://localhost/services/edge?from=${encodeURIComponent(FIXED_FROM)}&to=${encodeURIComponent(FIXED_TO)}&live=true`
+    const requests: URL[] = []
+    server.use(
+      http.get("/api/services/:service/overview", ({ request }) => {
+        requests.push(new URL(request.url))
+        return HttpResponse.json(okOverview)
+      }),
+    )
+    const { queryClient } = renderServiceDetail()
+
+    await flushUntil(() => requests.length === 1)
+    await settleQuery(queryClient)
+    expect(await screen.findByText("1.45 requests/s")).toBeInTheDocument()
+    expect(
+      screen.getByTitle("Set To to now to enable live refresh"),
+    ).toBeInTheDocument()
+    expect(
+      screen.queryByRole("button", { name: /Live refresh/ }),
+    ).not.toBeInTheDocument()
+
+    advanceTimers(60_000)
+    await flushPromises()
+    expect(requests).toHaveLength(1)
   })
 
   it("shows missing-traces dependency empty state with OBI docs hint", async () => {

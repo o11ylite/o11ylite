@@ -25,7 +25,7 @@ function activityKindFromUrl(url: string): string | null {
 export default function ServiceDetail() {
   const page = usePage<{ service_name: string }>()
   const { service_name } = page.props
-  const { from, to, live } = useTimeRange()
+  const { from, to, live, liveInterval, liveParam } = useTimeRange()
   const [selectedKind, setSelectedKind] = useState<string | null>(() =>
     activityKindFromUrl(page.url),
   )
@@ -34,6 +34,7 @@ export default function ServiceDetail() {
     from,
     to,
     live,
+    liveInterval,
   })
 
   const selectedActivity =
@@ -46,7 +47,7 @@ export default function ServiceDetail() {
   ]
 
   return (
-    <ApplicationLayout title={title} showTimeRange>
+    <ApplicationLayout title={title} showTimeRange liveRefresh>
       <div className="space-y-4">
         {error instanceof Error ? (
           <ResultsError message={error.message} />
@@ -80,7 +81,7 @@ export default function ServiceDetail() {
               observed={overview.observed_dependencies}
               from={from}
               to={to}
-              live={live}
+              liveParam={liveParam}
             />
             {overview.coverage.status === "ok" && selectedActivity && (
               <>

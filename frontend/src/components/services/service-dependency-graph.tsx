@@ -62,13 +62,13 @@ export function ServiceDependencyGraph({
   dependencies,
   from,
   to,
-  live = false,
+  liveParam,
 }: {
   sourceService: string
   dependencies: ServiceDependency[]
   from: string
   to: string
-  live?: boolean
+  liveParam?: boolean
 }) {
   const titleId = useId()
   const descriptionId = useId()
@@ -88,7 +88,12 @@ export function ServiceDependencyGraph({
       dependency.error_status === "complete" &&
       (dependency.error_count ?? 0) > 0
     const incompleteErrors = dependency.error_status !== "complete"
-    const href = buildServiceHref(dependency.target_service, from, to, live)
+    const href = buildServiceHref(
+      dependency.target_service,
+      from,
+      to,
+      liveParam,
+    )
     const path = [
       `M ${rootRight} ${rootCenterY}`,
       `C ${rootRight + 90} ${rootCenterY},`,

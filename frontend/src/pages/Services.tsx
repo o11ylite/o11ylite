@@ -10,12 +10,17 @@ import { useServicesSummary } from "@/hooks/use-services-summary"
 import { useTimeRange } from "@/hooks/use-time-range"
 
 export default function Services() {
-  const { from, to, live } = useTimeRange()
-  const { data, isLoading, error } = useServicesSummary({ from, to, live })
+  const { from, to, live, liveInterval, liveParam } = useTimeRange()
+  const { data, isLoading, error } = useServicesSummary({
+    from,
+    to,
+    live,
+    liveInterval,
+  })
   const services = data?.services ?? []
 
   return (
-    <ApplicationLayout title="Services" showTimeRange>
+    <ApplicationLayout title="Services" showTimeRange liveRefresh>
       <div className="space-y-4">
         <div>
           <h1 className="text-lg font-semibold">Services</h1>
@@ -45,7 +50,7 @@ export default function Services() {
               services={services}
               from={from}
               to={to}
-              live={live}
+              liveParam={liveParam}
             />
           </div>
         )}

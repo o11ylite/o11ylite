@@ -70,15 +70,21 @@ function clearDisplayedFields(state: QueryBuilderState): QueryBuilderState {
 // URL Helpers
 // ============================================================================
 
-function parseQueryStateFromUrl(url: string): QueryBuilderState | null {
+function getEncodedQueryFromUrl(url: string): string | null {
   try {
     const urlObj = new URL(url, window.location.origin)
-    const encoded = urlObj.searchParams.get(QUERY_PARAM)
+    return urlObj.searchParams.get(QUERY_PARAM)
+  } catch {
+    return null
+  }
+}
 
-    if (!encoded) {
-      return null
-    }
+function parseEncodedQuery(encoded: string | null): QueryBuilderState | null {
+  if (!encoded) {
+    return null
+  }
 
+  try {
     return urlSafeDecode<QueryBuilderState>(encoded)
   } catch {
     return null
@@ -127,14 +133,18 @@ function updateQueryStateInUrl(state: QueryBuilderState): void {
 export function useQueryState() {
   const { url } = usePage()
 
+  // Memoize on the encoded query value rather than the whole URL so
+  // unrelated URL updates (live toggle, time range) keep the same state
+  // reference and do not reset QueryBuilder drafts.
+  const encodedQuery = useMemo(() => getEncodedQueryFromUrl(url), [url])
+
   const state = useMemo(
-    () => parseQueryStateFromUrl(url) ?? DEFAULT_QUERY_STATE,
-    [url]
+    () => parseEncodedQuery(encodedQuery) ?? DEFAULT_QUERY_STATE,
+    [encodedQuery]
   )
 
   const hasQuery = useMemo(() => {
-    const urlObj = new URL(url, window.location.origin)
-    if (!urlObj.searchParams.has(QUERY_PARAM)) {
+    if (encodedQuery === null) {
       return false
     }
     // For metrics mode, require at least one metric with a name
@@ -143,7 +153,7 @@ export function useQueryState() {
     }
     // For events mode, having the param is enough
     return true
-  }, [url, state.mode, state.metrics])
+  }, [encodedQuery, state.mode, state.metrics])
 
   const setState = useCallback(
     (newState: QueryBuilderState) => {

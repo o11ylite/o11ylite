@@ -1,4 +1,5 @@
 import { render, screen, waitFor, within } from "@testing-library/react"
+import userEvent from "@testing-library/user-event"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import type * as React from "react"
 
@@ -36,7 +37,31 @@ describe("ApplicationLayout header", () => {
       "Explore"
     )
     expect(screen.getByRole("button", { name: "Last 15 minutes" })).toBeInTheDocument()
+    expect(
+      screen.getByRole("button", { name: "Last 15 minutes" }),
+    ).not.toHaveAttribute("title")
+    expect(screen.queryByTitle(/Live refresh/)).not.toBeInTheDocument()
     expect(screen.getByRole("button", { name: "Toggle Right Panel" })).toBeInTheDocument()
+  })
+
+  it("shows the live state only when the page opts into live refresh", async () => {
+    const user = userEvent.setup()
+    render(
+      <ApplicationLayout title="Services" showTimeRange liveRefresh>
+        <div>Page content</div>
+      </ApplicationLayout>
+    )
+
+    const trigger = screen.getByRole("button", { name: "Last 15 minutes" })
+    expect(trigger).toHaveAttribute("title", "Live refresh every 5s")
+    expect(
+      screen.queryByRole("button", { name: /Live refresh/ }),
+    ).not.toBeInTheDocument()
+
+    await user.click(trigger)
+    expect(
+      screen.getByRole("switch", { name: "Live refresh on, every 5s" }),
+    ).toBeChecked()
   })
 
   it("defaults the right panel to collapsed", async () => {

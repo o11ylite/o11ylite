@@ -29,12 +29,15 @@ export default function ApplicationLayout({
   children,
   title,
   showTimeRange = false,
+  liveRefresh = false,
   rightPanel,
   fillViewport = false,
 }: {
   children: ReactNode
   title?: string | BreadcrumbEntry[]
   showTimeRange?: boolean
+  /** Whether the page polls data in live mode (shows the Live toggle). */
+  liveRefresh?: boolean
   rightPanel?: ReactNode
   fillViewport?: boolean
 }) {
@@ -115,7 +118,9 @@ export default function ApplicationLayout({
             </BreadcrumbList>
           </Breadcrumb>
           <div className="ml-auto flex h-full shrink-0 items-center gap-2">
-            {showTimeRange && <TimeRangeSelector />}
+            {showTimeRange && (
+              <TimeRangeSelector showLiveToggle={liveRefresh} />
+            )}
             {rightPanelTrigger}
           </div>
         </header>

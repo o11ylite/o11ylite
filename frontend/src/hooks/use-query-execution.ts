@@ -131,9 +131,9 @@ interface UseQueryExecutionOptions {
   to: string
   /** Prefix for TanStack Query cache keys. */
   queryKeyPrefix: string | unknown[]
-  /** Enable live auto-refresh at LIVE_REFRESH_INTERVAL. */
+  /** Enable live auto-refresh at refetchInterval. */
   live?: boolean
-  /** Refetch interval in ms (only applies when live is true). */
+  /** Adaptive live refetch interval in ms (only applies when live is true). */
   refetchInterval?: number
   /** Cursor for events pagination. */
   cursor?: string | null

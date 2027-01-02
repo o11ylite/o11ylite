@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from "@testing-library/react"
+import { cleanup, render, screen, waitFor } from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
 import { http, HttpResponse } from "msw"
@@ -6,6 +6,12 @@ import { setupServer } from "msw/node"
 import { describe, it, expect, vi, beforeAll, afterAll, afterEach } from "vitest"
 import * as React from "react"
 
+import {
+  advanceTimers,
+  flushPromises,
+  flushUntil,
+  settleQuery,
+} from "@/test/timers"
 import type { QueryResponse, EventsQuery, MetricsQuery } from "@/types"
 
 // ============================================================================
@@ -119,6 +125,11 @@ const server = setupServer(
 
 beforeAll(() => server.listen())
 afterEach(() => server.resetHandlers())
+afterEach(() => {
+  cleanup()
+  vi.useRealTimers()
+  window.history.replaceState({}, "", "/")
+})
 afterAll(() => server.close())
 
 // ============================================================================
@@ -159,6 +170,7 @@ vi.mock("@inertiajs/react", () => ({
         newUrl.searchParams.set("to", existingUrl.searchParams.get("to")!)
       }
       mockState.url = newUrl.toString()
+      window.history.replaceState({}, "", `${newUrl.pathname}${newUrl.search}`)
       mockState.onUrlChange?.()
     },
     on: vi.fn(),
@@ -216,6 +228,12 @@ function ExploreWithUrlSync() {
 
 function renderExplore() {
   const queryClient = createTestQueryClient()
+  const currentUrl = new URL(mockState.url, window.location.origin)
+  window.history.replaceState(
+    {},
+    "",
+    `${currentUrl.pathname}${currentUrl.search}`,
+  )
   return {
     queryClient,
     ...render(
@@ -238,6 +256,195 @@ describe("Explore", () => {
   })
 
   describe("Events Mode", () => {
+    it("auto-refreshes queries and the timeline at the adaptive interval when To is now", async () => {
+      const nowMs = Date.now()
+      vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] })
+      vi.setSystemTime(nowMs)
+      mockState.url = "https://localhost/explore?from=now-15m&to=now"
+      const requests: EventsQuery[] = []
+      server.use(
+        http.post("/api/query/events", async ({ request }) => {
+          const body = (await request.json()) as EventsQuery
+          requests.push(body)
+          if (body.visualization?.type === "time_series") {
+            return HttpResponse.json(mockTimeSeriesEventsResponse)
+          }
+          return HttpResponse.json(mockQueryResponse)
+        }),
+      )
+
+      const { queryClient } = renderExplore()
+
+      await flushUntil(
+        () =>
+          requests.some((r) => r.visualization?.type === "table") &&
+          requests.some((r) => r.visualization?.type === "time_series"),
+      )
+      await settleQuery(queryClient)
+      const initial = requests.length
+      const previousByType = new Map(
+        requests.map((r) => [r.visualization?.type, r.time_range]),
+      )
+
+      expect(
+        screen.getByRole("button", { name: "Last 15 minutes" }),
+      ).toHaveAttribute("title", "Live refresh every 5s")
+      expect(
+        screen.queryByRole("button", { name: /Live refresh/ }),
+      ).not.toBeInTheDocument()
+
+      advanceTimers(4_999)
+      await flushPromises()
+      expect(requests).toHaveLength(initial)
+
+      advanceTimers(1)
+      await flushUntil(() => requests.length > initial)
+      await settleQuery(queryClient)
+      const refreshed = requests.slice(initial)
+      expect(new Set(refreshed.map((r) => r.visualization?.type))).toEqual(
+        new Set(["table", "time_series"]),
+      )
+      for (const request of refreshed) {
+        const previous = previousByType.get(request.visualization?.type)!
+        expect(request.time_range.start - previous.start).toBe(5_000)
+        expect(request.time_range.end - previous.end).toBe(5_000)
+      }
+    })
+
+    it("does not poll fixed ranges even when live=true is in the URL", async () => {
+      const nowMs = Date.now()
+      vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] })
+      vi.setSystemTime(nowMs)
+      mockState.url = `https://localhost/explore?from=${encodeURIComponent(FIXED_FROM)}&to=${encodeURIComponent(FIXED_TO)}&live=true`
+      const requests: EventsQuery[] = []
+      server.use(
+        http.post("/api/query/events", async ({ request }) => {
+          const body = (await request.json()) as EventsQuery
+          requests.push(body)
+          if (body.visualization?.type === "time_series") {
+            return HttpResponse.json(mockTimeSeriesEventsResponse)
+          }
+          return HttpResponse.json(mockQueryResponse)
+        }),
+      )
+
+      const { queryClient } = renderExplore()
+
+      await flushUntil(() => requests.length >= 2)
+      await settleQuery(queryClient)
+      const initial = requests.length
+      expect(
+        screen.getByTitle("Set To to now to enable live refresh"),
+      ).toBeInTheDocument()
+      expect(
+        screen.queryByRole("button", { name: /Live refresh/ }),
+      ).not.toBeInTheDocument()
+
+      advanceTimers(60_000)
+      await flushPromises()
+      expect(requests).toHaveLength(initial)
+    })
+
+    it("keeps pending QueryBuilder edits when toggling live", async () => {
+      const user = userEvent.setup()
+      mockState.url = "https://localhost/explore?from=now-15m&to=now"
+      renderExplore()
+
+      await user.click(screen.getByRole("button", { name: /run/i }))
+      await waitFor(() => {
+        expect(new URL(mockState.url).searchParams.has("q")).toBe(true)
+      })
+
+      await user.click(screen.getByRole("button", { name: "Add filter" }))
+      await user.type(screen.getByPlaceholderText("value"), "pending-value")
+      expect(screen.getByText("field...")).toBeInTheDocument()
+      expect(mockRouterPush).toHaveBeenCalledTimes(1)
+
+      await user.click(
+        screen.getByRole("button", { name: "Last 15 minutes" }),
+      )
+      await user.click(
+        screen.getByRole("switch", { name: "Live refresh on, every 5s" }),
+      )
+      await waitFor(() => {
+        expect(new URL(mockState.url).searchParams.get("live")).toBe("false")
+      })
+
+      expect(screen.getByText("field...")).toBeInTheDocument()
+      expect(screen.getByPlaceholderText("value")).toHaveValue("pending-value")
+      const url = new URL(mockState.url)
+      expect(url.searchParams.get("from")).toBe("now-15m")
+      expect(url.searchParams.get("to")).toBe("now")
+      expect(url.searchParams.has("q")).toBe(true)
+    })
+
+    it("resets pagination cursors when toggling live", async () => {
+      const user = userEvent.setup()
+      mockState.url =
+        "https://localhost/explore?from=now-15m&to=now&live=false"
+      const paginatedResponse: QueryResponse = {
+        ...mockQueryResponse,
+        data: {
+          rows: [{ service: "api-gateway", count: 42 }],
+          total_count: 200,
+          has_more: true,
+          next_cursor: "cursor-1",
+        },
+      }
+      const requests: (EventsQuery & { cursor?: string })[] = []
+      server.use(
+        http.post("/api/query/events", async ({ request }) => {
+          const body = (await request.json()) as EventsQuery & {
+            cursor?: string
+          }
+          if (body.visualization?.type === "time_series") {
+            return HttpResponse.json(mockTimeSeriesEventsResponse)
+          }
+          requests.push(body)
+          return HttpResponse.json(paginatedResponse)
+        }),
+      )
+
+      renderExplore()
+
+      await user.click(screen.getByRole("button", { name: /run/i }))
+      const nextButton = await screen.findByRole("button", { name: /Next/ })
+      await user.click(nextButton)
+      await waitFor(() => {
+        expect(requests.some((r) => r.cursor === "cursor-1")).toBe(true)
+      })
+
+      await user.click(
+        screen.getByRole("button", { name: "Last 15 minutes" }),
+      )
+      await user.click(
+        screen.getByRole("switch", { name: "Live refresh off" }),
+      )
+      await waitFor(() => {
+        expect(new URL(mockState.url).searchParams.get("live")).toBe("true")
+      })
+      await waitFor(() => {
+        expect(requests[requests.length - 1]?.cursor).toBeUndefined()
+      })
+      expect(
+        screen.queryByRole("button", { name: /Prev/ }),
+      ).not.toBeInTheDocument()
+
+      const afterLiveOn = requests.length
+      await user.click(
+        screen.getByRole("switch", { name: "Live refresh on, every 5s" }),
+      )
+      await waitFor(() => {
+        expect(new URL(mockState.url).searchParams.get("live")).toBe("false")
+      })
+      await waitFor(() => {
+        expect(screen.getByRole("button", { name: /Prev/ })).toBeDisabled()
+      })
+      for (const request of requests.slice(afterLiveOn)) {
+        expect(request.cursor).toBeUndefined()
+      }
+    })
+
     it("sends API request and renders results when Run is clicked", async () => {
       const user = userEvent.setup()
 
@@ -266,7 +473,9 @@ describe("Explore", () => {
       // Verify URL was updated with query state
       expect(mockRouterPush).toHaveBeenCalledTimes(1)
       const pushArg = mockRouterPush.mock.calls[0][0] as { url: string }
-      expect(pushArg.url).toContain("?q=")
+      expect(
+        new URL(pushArg.url, "https://localhost").searchParams.has("q"),
+      ).toBe(true)
 
       // Wait for API request and results
       await waitFor(() => {
