@@ -15,7 +15,9 @@ async function fetchServicesSummary(
     start: String(start),
     end: String(end),
   })
-  const response = await fetch(`/api/services/summary?${params.toString()}`)
+  const response = await fetch(`/api/services/summary?${params.toString()}`, {
+    cache: "no-store",
+  })
   if (!response.ok) {
     const errorData = (await response.json().catch(() => null)) as {
       error?: unknown
