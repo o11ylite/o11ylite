@@ -686,6 +686,7 @@ If your applications already emit the OpenTelemetry HTTP server metric `http.ser
    - `default_histogram_aggregation: explicit_bucket_histogram` keeps metric histograms compatible with the Services page latency calculation.
    - The metrics export `interval` is set to `10000` ms (10 seconds) instead of the chart default `60000` ms (60 seconds). O11yLite stores cumulative metrics as delta rows timestamped at each export, so the export interval sets the finest chart bucket and how quickly new errors or latency spikes become visible (in a 2-service validation, first 5xx visibility improved from ~50.6s to ~9.9s). The cost is more frequent metrics exports: ~6x metric data points and serialized metrics bytes for the same active series, while total OTLP traffic in that validation grew only ~3.6% because traces dominated and CPU/memory stayed close (OBI +~4%, O11yLite +~10%). To restore the previous 60s behavior, set `interval: 60000` and keep the rest of the `periodic` reader configuration (exporter, histogram aggregation, and headers). Only the metrics export cadence changes; metric temporality and Services calculations are unchanged, and existing deployments can keep their current interval.
    - For large clusters, consider setting `k8sCache.replicas: 1` to centralize Kubernetes metadata watches instead of having every OBI pod watch the API server.
+   - O11yLite accepts OTLP/gRPC messages up to 32 MiB by default. If OBI or another exporter sends larger batches, raise `O11YLITE_OTEL_GRPC_MAX_MESSAGE_SIZE_MIB` on O11yLite (or reduce the batch on the exporter side). On nodes with many services, see [Busy nodes](#busy-nodes) for a RED-only OBI configuration that exports less data per batch.
 
 3. Install OBI:
 
@@ -753,6 +754,23 @@ Use `tcp` or `all` only when you need TCP-level propagation and have verified ke
 To send OBI telemetry through an existing OpenTelemetry Collector instead of directly to O11yLite, replace both endpoints with the Collector's OTLP/gRPC endpoint, for example `http://otel-collector-daemonset-collector.opentelemetry.svc.cluster.local:4317`.
 
 Do not reuse the OTLP pipeline from the collector setup above unchanged: its `k8s_attributes` processor matches pods by sender IP, and OBI sends from its own pod (or the node IP with `hostNetwork`) rather than from each application pod. OBI already adds `k8s.*` resource attributes, so route its telemetry through a dedicated Collector pipeline without sender-IP Kubernetes enrichment.
+
+### Busy nodes
+
+The chart's `application` preset instruments all HTTP/gRPC traffic on a node. On a node running dozens of services, a single OBI metrics batch can exceed the gRPC 4 MiB inbound limit and fail with `RESOURCE_EXHAUSTED`, dropping the whole batch. O11yLite raises its default limit to 32 MiB, but you can also trim OBI's output when only the Services page RED metrics are needed:
+
+To derive a RED-only config from the example above, replace its
+`tracer_provider` block with `tracer_provider: null`, and change the
+existing `extensions.obi.capture.instrumentation.http.enabled` block to:
+
+```yaml
+enabled:
+  traces: false
+  metrics: true
+  body_size_metrics: false
+```
+
+This keeps `http.server.request.duration` and `http.client.request.duration` for the Services page while dropping trace batches and the extra request/response body-size histograms. Keep the rest of the `obi-values.yaml` config (exporter, rules, histogram aggregation) unchanged. If batches are still too large, increase `O11YLITE_OTEL_GRPC_MAX_MESSAGE_SIZE_MIB` on O11yLite. If you route OBI through an OpenTelemetry Collector, raising the receiver's `max_recv_msg_size_mib` only changes the Collector's inbound limit; it does not bound the outgoing export size. Configure the Collector's `batch` processor with `send_batch_max_size` to split outgoing batches, or raise the O11yLite limit as well, since `send_batch_size` alone is only a flush trigger.
 
 ### Route configuration
 

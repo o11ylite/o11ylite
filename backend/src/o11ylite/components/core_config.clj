@@ -50,6 +50,12 @@
     :parser      #(Long/parseLong %)
     :description "gRPC port for OpenTelemetry data ingestion."}
 
+   {:key         :otel-grpc-max-message-size-mib
+    :env-var     "O11YLITE_OTEL_GRPC_MAX_MESSAGE_SIZE_MIB"
+    :default     32
+    :parser      #(Long/parseLong %)
+    :description "Maximum inbound OTLP/gRPC message size in MiB. The gRPC default is 4 MiB, which busy nodes exporting OBI metrics can exceed."}
+
    {:key         :asset-base-url
     :env-var     "O11YLITE_ASSET_BASE_URL"
     :default     "/frontend"
