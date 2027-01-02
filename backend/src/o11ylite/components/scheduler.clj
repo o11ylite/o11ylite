@@ -176,8 +176,7 @@
        {:interval-ms (minutes->ms daily-maintenance-interval-minutes)
         :description "Daily data retention and DuckLake maintenance"
         :handler (fn []
-                   (ducklake/delete-old-data! duckdb-writer-events duckdb-writer-metrics data-retention-days)
-                   (ducklake/run-checkpoint! duckdb-writer-events duckdb-writer-metrics))}
+                   (ducklake/run-daily-maintenance! duckdb-writer-events duckdb-writer-metrics data-retention-days))}
 
        ;; Telemetry catalog GC: reclaim metrics_metadata rows, events
        ;; columns, and service_metadata rows whose last emitter has been
