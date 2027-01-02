@@ -149,6 +149,51 @@ kubectl create secret generic o11ylite-api-key \
 
 </details>
 
+## Service naming
+
+O11yLite groups telemetry into services by the OTLP `service.name` resource attribute. Use a stable workload name such as `checkout-api`, not a pod name, Job name, Helm release name, or daemon instance ID.
+
+The Collector and OBI derive `service.name` from Kubernetes metadata differently by default:
+
+- The Collector `transform/logs` processor below uses `app.kubernetes.io/name`, then `k8s.deployment.name`, `k8s.statefulset.name`, and `k8s.daemonset.name`.
+- OBI uses `OTEL_SERVICE_NAME` / `service.name` in `OTEL_RESOURCE_ATTRIBUTES` or the `resource.opentelemetry.io/service.name` pod annotation first, then its `resource_labels` mapping. OBI's default mapping prefers `app.kubernetes.io/instance` before `app.kubernetes.io/name`, then falls back to the pod owner name.
+
+That mismatch can split one workload into two services or expose unhelpful instance labels. For example, Rook Ceph pods set `app.kubernetes.io/instance` to the daemon ID (`a`, `e`, `0`) while `app.kubernetes.io/name` is `ceph-mon`, `ceph-mgr`, or `ceph-osd`. Helm charts also often set `app.kubernetes.io/instance` to the release name while the Collector uses the chart's `app.kubernetes.io/name`, so logs and OBI traces land under different service names.
+
+Align OBI with the Collector by overriding OBI's `service.name` label priority (this is included in the OBI values below):
+
+```yaml
+extensions:
+  obi:
+    enrich:
+      enrichers:
+        kubernetes:
+          resource_labels:
+            service.name:
+              - app.kubernetes.io/name
+```
+
+Give each workload a stable `app.kubernetes.io/name` label, or use the `resource.opentelemetry.io/service.name` pod annotation for OBI-only overrides. Keep `app.kubernetes.io/instance` for release/instance metadata rather than service identity, especially when its value is generated or a single character.
+
+### Ephemeral workloads
+
+CI Job pods, sandbox pods, and other per-instance workloads should not each become a separate service. Per-job and per-pod names such as `buildkite-<uuid>` or `sandbox-<random>` create high-cardinality, short-lived services. Choose one of these approaches:
+
+- **One stable name for the workload class:** add the same `app.kubernetes.io/name` label to the pod template (for example `buildkite-job` or `sandbox-runner`), or set the `resource.opentelemetry.io/service.name` annotation. The `app.kubernetes.io/name` label also aligns file-sourced pod logs (and any metric `transform` pipeline you add) with OBI. SDK-exported metrics keep their own `service.name`, so set the same stable name there as well.
+- **Exclude them from OBI capture:** if you do not need per-instance traces or RED metrics, add an exclude rule before the include rule in `extensions.obi.capture.rules` (`first_match_wins`):
+
+```yaml
+- action: exclude
+  name: exclude-ephemeral-workloads
+  match:
+    kubernetes:
+      metadata_glob:
+        k8s_job_name:
+          - 'buildkite-*'
+```
+
+Use `k8s_pod_name` instead of `k8s_job_name` to match pod names, `namespace_glob` to exclude a whole namespace, or `pod_labels` / `pod_annotations` to match a label or annotation you control. Keep this rule before `include-all-kubernetes-applications`.
+
 ## DaemonSet Collector
 
 Apply the following `OpenTelemetryCollector` resource. It runs a collector pod on every node that collects pod logs, node/volume metrics, and kubelet stats, then exports to O11yLite.
@@ -584,6 +629,15 @@ If your applications already emit the OpenTelemetry HTTP server metric `http.ser
        extensions:
          obi:
            version: "2.0"
+           # Align service.name with the Collector transform above: prefer
+           # app.kubernetes.io/name over Helm release/daemon IDs in
+           # app.kubernetes.io/instance. See "Service naming" above.
+           enrich:
+             enrichers:
+               kubernetes:
+                 resource_labels:
+                   service.name:
+                     - app.kubernetes.io/name
            capture:
              policy:
                default_action: exclude
@@ -683,6 +737,7 @@ If your applications already emit the OpenTelemetry HTTP server metric `http.ser
    - `capture.policy.min_process_age` defaults to `5s`. OBI ignores processes younger than this during discovery.
    - `extensions.obi.capture.rules` replaces the chart's `application` preset rules, so the built-in exclusions are repeated above. Keep them when editing the list. In particular, `exclude-otlp-exporters` is how Config v2 enables duplicate-telemetry suppression for SDK-instrumented services.
    - `exclude-o11ylite` matches the O11yLite chart's `app.kubernetes.io/name: o11ylite` pod label so OBI does not instrument O11yLite itself. Update the match if you changed the O11yLite labels.
+   - `enrich.enrichers.kubernetes.resource_labels.service.name` overrides OBI's default `app.kubernetes.io/instance` → `app.kubernetes.io/name` priority so OBI and the Collector transform agree. Keep `app.kubernetes.io/name` stable across workloads; use the `resource.opentelemetry.io/service.name` pod annotation for a per-workload override, and give ephemeral CI/sandbox pods one shared name or exclude them from OBI capture (see [Service naming](#service-naming)).
    - `default_histogram_aggregation: explicit_bucket_histogram` keeps metric histograms compatible with the Services page latency calculation.
    - The metrics export `interval` is set to `10000` ms (10 seconds) instead of the chart default `60000` ms (60 seconds). O11yLite stores cumulative metrics as delta rows timestamped at each export, so the export interval sets the finest chart bucket and how quickly new errors or latency spikes become visible (in a 2-service validation, first 5xx visibility improved from ~50.6s to ~9.9s). The cost is more frequent metrics exports: ~6x metric data points and serialized metrics bytes for the same active series, while total OTLP traffic in that validation grew only ~3.6% because traces dominated and CPU/memory stayed close (OBI +~4%, O11yLite +~10%). To restore the previous 60s behavior, set `interval: 60000` and keep the rest of the `periodic` reader configuration (exporter, histogram aggregation, and headers). Only the metrics export cadence changes; metric temporality and Services calculations are unchanged, and existing deployments can keep their current interval.
    - For large clusters, consider setting `k8sCache.replicas: 1` to centralize Kubernetes metadata watches instead of having every OBI pod watch the API server.
@@ -820,6 +875,7 @@ If an SDK-instrumented service already emits the required `http.server.request.d
 - **Route or status attributes are partial/missing.** Add explicit `routes.incoming.patterns` (and `ignored_patterns` for health checks) for frameworks or paths OBI cannot normalize. Without `http.route` or method, endpoints are grouped under “Unknown”; partial status coverage hides the 5xx ratio.
 - **Host header / dependency attribution looks wrong.** OBI uses the HTTP `Host` header (and Kubernetes metadata) when naming client-side destinations for `http.client.*` metrics and spans, and as a fallback when resolving a destination Kubernetes Service name. A reverse proxy that forwards the original `Host` header can make outbound calls appear to target the frontend Service name instead of the upstream Service. This affects client-side metrics, dependency views, and trace metadata, not the server-side `http.server.request.duration` data used by the Services page. Make sure proxies set the upstream `Host` header when dependency names matter.
 - **New pods take a few seconds to appear.** OBI ignores processes younger than `capture.policy.min_process_age` and rescans periodically. Very short-lived jobs may not be discovered at all. For steady services, wait for the next discovery and metric export interval.
+- **Weird service names, duplicate services, or per-Job/per-pod services.** If a service name is a single letter or number (for example Rook's `a`/`e`/`0`), OBI is using `app.kubernetes.io/instance`; override `resource_labels.service.name` as shown in [Service naming](#service-naming). If the same workload appears under two names, align the Collector `transform` priority with OBI. If service names look like `buildkite-<uuid>` or sandbox pod names, those ephemeral workloads have no shared `app.kubernetes.io/name` label: label their pod templates or exclude them from OBI capture.
 - **kind / bpffs warning.** On kind or minimal nodes, `/sys/fs/bpf` may not be a mounted bpffs. OBI logs `creating or accessing OTEL namespace in bpffs failed (is bpffs mounted and accessible?)` and falls back to process-internal maps. Application metrics like `http.server.request.duration` still work; external pinned-map features such as profile correlation are disabled. Mount bpffs on the node if you need those features.
 - **Rules or O11yLite exclusion stopped working after an edit.** `extensions.obi.capture.rules` replaces the chart preset. Keep the built-in exclusions (including `exclude-otlp-exporters`) and the include rule, and update `exclude-o11ylite` if your O11yLite pod labels differ.
 
