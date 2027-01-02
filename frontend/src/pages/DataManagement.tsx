@@ -51,6 +51,8 @@ export default function DataManagement() {
           View and manage event fields, metrics, metric attributes, and services.
           Block fields to hide them from the UI and skip them during ingestion.
           Deleting a field drops its column and auto-blocks re-creation.
+          Deleting a service removes its telemetry data and metadata; incoming
+          telemetry will re-create it.
         </p>
 
         <Tabs defaultValue="events">

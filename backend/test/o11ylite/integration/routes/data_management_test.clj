@@ -11,7 +11,9 @@
   (:require
     [clojure.string :as str]
     [clojure.test :refer [deftest is testing use-fixtures]]
+    [next.jdbc :as jdbc]
     [o11ylite.components.blocked-fields :as blocked-fields]
+    [o11ylite.components.telemetry-catalog-buffer :as catalog-buffer]
     [o11ylite.store.schema :as schema]
     [o11ylite.store.services :as services]
     [o11ylite.store.telemetry-catalog :as telemetry-catalog]
@@ -181,6 +183,85 @@
         (is (= 303 (h/status response))))
       (let [{:keys [metric_attributes]} (-dm-props)]
         (is (nil? (-find-field metric_attributes "attr.test.ma")))))))
+
+;; ---------------------------------------------------------
+;; Service delete
+
+(deftest services-delete-test
+  (let [sqlite (:db/sqlite h/*system*)
+        duckdb (:db/duckdb-reader h/*system*)
+        now (System/currentTimeMillis)
+        session (h/csrf-session "/system/data-management")
+        svc "svc-delete-test"
+        keep "svc-keep-test"
+        event-count (fn [service]
+                      (:count (jdbc/execute-one!
+                                duckdb
+                                ["SELECT COUNT(*) AS count FROM o11ylite.events WHERE \"service\" = ?"
+                                 service])))
+        metric-count (fn [service]
+                       (:count (jdbc/execute-one!
+                                 duckdb
+                                 ["SELECT COUNT(*) AS count FROM o11ylite.metrics WHERE \"service\" = ?"
+                                  service])))
+        summary-service-names (fn []
+                                (let [end (+ (System/currentTimeMillis) 60000)
+                                      start (- end (* 2 60 60 1000))
+                                      response (h/get-json
+                                                 (str "/api/services/summary?start="
+                                                      start "&end=" end))]
+                                  (set (map :name (get-in response [:body :services])))))]
+    (services/upsert-services! sqlite [svc keep] now)
+    (telemetry-catalog/upsert-service-metrics!
+      sqlite
+      [{:service svc :metric-name "delete.metric" :last-seen-at now}
+       {:service keep :metric-name "keep.metric" :last-seen-at now}])
+    (telemetry-catalog/upsert-service-event-fields!
+      sqlite
+      [{:service svc :field "attr.delete" :last-seen-at now}
+       {:service keep :field "attr.keep" :last-seen-at now}])
+    (h/ingest-sample-events! 2 {:service svc})
+    (h/ingest-sample-events! 1 {:service keep})
+    (h/ingest-sample-metrics! 2 {:service svc :name "delete.metric"})
+    (h/ingest-sample-metrics! 1 {:service keep :name "keep.metric"})
+
+    (testing "deletes telemetry, metadata, and catalog rows only for selected services"
+      (let [response (h/delete-mutation "/system/data-management/services"
+                                        session
+                                        {:services [svc]})]
+        (is (= 303 (h/status response)))
+        (is (= "/system/data-management" (h/header response "location"))))
+      (is (nil? (services/get-service sqlite svc)))
+      (is (empty? (telemetry-catalog/get-service-metrics sqlite svc)))
+      (is (empty? (telemetry-catalog/get-service-event-fields sqlite svc)))
+      (is (= 0 (event-count svc)))
+      (is (= 0 (metric-count svc)))
+      (is (nil? (-find-field (:services (-dm-props)) svc)))
+      (is (not (contains? (summary-service-names) svc)))
+      (is (contains? (summary-service-names) keep))
+      ;; Other services are untouched.
+      (is (some? (services/get-service sqlite keep)))
+      (is (= 1 (event-count keep)))
+      (is (= 1 (metric-count keep))))
+
+    (testing "incoming telemetry for a deleted service is still ingested"
+      (h/ingest-sample-events! 1 {:service svc})
+      (is (= 1 (event-count svc)))
+      (catalog-buffer/sweep!
+        (:discovery/telemetry-catalog-buffer h/*system*))
+      (h/wait-until
+        #(some? (services/get-service sqlite svc))
+        {:label "recreated service"})
+      (is (some #(= svc (:name %)) (:services (-dm-props))))
+      (is (contains? (summary-service-names) svc)))
+
+    (testing "invalid requests redirect without deleting services"
+      (doseq [body [{:services []} {} {:services "nope"}]]
+        (is (= 303 (h/status (h/delete-mutation
+                               "/system/data-management/services"
+                               session
+                               body)))))
+      (is (some? (services/get-service sqlite keep))))))
 
 ;; ---------------------------------------------------------
 ;; Rich Comment

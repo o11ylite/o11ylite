@@ -42,7 +42,7 @@ If a page route returns **409**, re-run with `--refresh` to get a fresh Inertia 
 | Query metrics                   | `docs/metrics-query.md` |
 | Manage alert rules              | `docs/alert-rules.md`   |
 | Manage notebooks                | `docs/notebooks.md`     |
-
+| Manage services                 | `docs/data-management.md` |
 ## Conventions
 
 **JSON API routes** (`/api/*`) — standard REST. Send/receive JSON.
