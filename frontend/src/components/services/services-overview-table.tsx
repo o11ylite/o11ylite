@@ -286,12 +286,14 @@ function SortableHeader({
   sort,
   onSort,
   align = "left",
+  className,
 }: {
   label: string
   sortKey: SortKey
   sort: SortState
   onSort: (key: SortKey) => void
   align?: "left" | "right"
+  className?: string
 }) {
   const active = sort.key === sortKey
   const Icon = active
@@ -302,7 +304,7 @@ function SortableHeader({
   return (
     <TableHead
       aria-sort={active ? (sort.direction === "asc" ? "ascending" : "descending") : "none"}
-      className={align === "right" ? "text-right" : undefined}
+      className={cn(align === "right" ? "text-right" : undefined, className)}
     >
       <div
         className={
@@ -395,7 +397,13 @@ export function ServicesOverviewTable({
         <Table>
           <TableHeader>
             <TableRow>
-              <SortableHeader label="Service" sortKey="name" sort={sort} onSort={handleSort} />
+              <SortableHeader
+                label="Service"
+                sortKey="name"
+                sort={sort}
+                onSort={handleSort}
+                className="max-w-72 min-w-48"
+              />
               <SortableHeader
                 label="Rate"
                 sortKey="rate"
@@ -477,13 +485,13 @@ export function ServicesOverviewTable({
                     className="cursor-pointer"
                     onClick={() => router.visit(href)}
                   >
-                    <TableCell>
+                    <TableCell className="max-w-72 min-w-48 whitespace-normal">
                       <div className="flex flex-col items-start gap-1">
                         <div className="flex flex-wrap items-center gap-1.5">
                           <Link
                             href={href}
                             onClick={(event) => event.stopPropagation()}
-                            className="font-mono text-sm font-medium hover:underline"
+                            className="wrap-anywhere font-mono text-sm font-medium hover:underline"
                           >
                             {service.name}
                           </Link>
