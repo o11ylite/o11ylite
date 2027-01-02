@@ -21,8 +21,10 @@ export default function Services() {
           <h1 className="text-lg font-semibold">Services</h1>
           <p className="text-sm text-muted-foreground">
             Per-activity RED signals — request rate, error rate, and latency
-            p99 across HTTP, RPC/gRPC, and messaging. Activity kinds are shown
-            separately and never summed.
+            p99 across HTTP, RPC/gRPC, and messaging. Each row is one service
+            activity (services with no activity appear once). A service with
+            multiple activities appears in multiple rows, and metrics are
+            never summed across activities.
           </p>
         </div>
 
