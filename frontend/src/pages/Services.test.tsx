@@ -1,4 +1,10 @@
-import { render, screen, waitFor, within } from "@testing-library/react"
+import {
+  cleanup,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react"
 import userEvent from "@testing-library/user-event"
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
 import { http, HttpResponse } from "msw"
@@ -6,6 +12,12 @@ import { setupServer } from "msw/node"
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest"
 import * as React from "react"
 
+import {
+  advanceTimers,
+  flushPromises,
+  flushUntil,
+  settleQuery,
+} from "@/test/timers"
 import type {
   ServiceActivity,
   ServiceOverviewSummary,
@@ -376,6 +388,8 @@ const server = setupServer(
 
 beforeAll(() => server.listen())
 afterEach(() => {
+  cleanup()
+  vi.useRealTimers()
   server.resetHandlers()
   window.localStorage.clear()
   mockRouterPush.mockClear()
@@ -412,13 +426,16 @@ const { default: Services } = await import("./Services")
 
 function renderServices() {
   const queryClient = new QueryClient({
-    defaultOptions: { queries: { retry: false } },
+    defaultOptions: {
+      queries: { retry: false, staleTime: 0, refetchOnWindowFocus: false },
+    },
   })
-  return render(
+  const result = render(
     <QueryClientProvider client={queryClient}>
       <Services />
     </QueryClientProvider>,
   )
+  return { ...result, queryClient }
 }
 
 function rowServiceNames(): string[] {
@@ -894,6 +911,119 @@ describe("Services page", () => {
     expect(mockRouterVisit).toHaveBeenCalledWith(
       "/services/edge?from=now-5m&to=now&live=true&activity=http_server",
     )
+  })
+
+  it("auto-refreshes default relative To=now ranges at the adaptive interval", async () => {
+    vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] })
+    vi.setSystemTime(NOW_MS)
+    inertiaState.url = "https://localhost/services?from=now-15m&to=now"
+    const requests: URL[] = []
+    server.use(
+      http.get("/api/services/summary", ({ request }) => {
+        requests.push(new URL(request.url))
+        return HttpResponse.json(mockSummaryResponse)
+      }),
+    )
+    const { queryClient } = renderServices()
+
+    await flushUntil(() => requests.length === 1)
+    await settleQuery(queryClient)
+    expect(screen.getByRole("link", { name: "edge" })).toBeInTheDocument()
+    expect(
+      screen.getByRole("button", { name: "Last 15 minutes" }),
+    ).toHaveAttribute("title", "Live refresh every 5s")
+    expect(
+      screen.queryByRole("button", { name: /Live refresh/ }),
+    ).not.toBeInTheDocument()
+    expect(requests).toHaveLength(1)
+
+    advanceTimers(4_999)
+    await flushPromises()
+    expect(requests).toHaveLength(1)
+
+    advanceTimers(1)
+    await flushUntil(() => requests.length === 2)
+    await settleQuery(queryClient)
+    expect(requests).toHaveLength(2)
+    expect(
+      Number(requests[1].searchParams.get("start")) -
+        Number(requests[0].searchParams.get("start")),
+    ).toBe(5_000)
+    expect(
+      Number(requests[1].searchParams.get("end")) -
+        Number(requests[0].searchParams.get("end")),
+    ).toBe(5_000)
+  })
+
+  it("does not poll fixed ranges even when live=true is in the URL", async () => {
+    vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] })
+    vi.setSystemTime(NOW_MS)
+    inertiaState.url =
+      "https://localhost/services?from=2026-01-01T00:00:00Z&to=2026-01-01T01:00:00Z&live=true"
+    const requests: URL[] = []
+    server.use(
+      http.get("/api/services/summary", ({ request }) => {
+        requests.push(new URL(request.url))
+        return HttpResponse.json(mockSummaryResponse)
+      }),
+    )
+    const { queryClient } = renderServices()
+
+    await flushUntil(() => requests.length === 1)
+    await settleQuery(queryClient)
+    expect(screen.getByRole("link", { name: "edge" })).toBeInTheDocument()
+    expect(
+      screen.getByTitle("Set To to now to enable live refresh"),
+    ).toBeInTheDocument()
+    expect(
+      screen.queryByRole("button", { name: /Live refresh/ }),
+    ).not.toBeInTheDocument()
+
+    const start = Number(requests[0].searchParams.get("start"))
+    const end = Number(requests[0].searchParams.get("end"))
+    expect(end - start).toBe(3_600_000)
+
+    advanceTimers(60_000)
+    await flushPromises()
+    expect(requests).toHaveLength(1)
+  })
+
+  it("does not poll when live is opted out with live=false", async () => {
+    vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] })
+    vi.setSystemTime(NOW_MS)
+    inertiaState.url =
+      "https://localhost/services?from=now-15m&to=now&live=false"
+    const requests: URL[] = []
+    server.use(
+      http.get("/api/services/summary", ({ request }) => {
+        requests.push(new URL(request.url))
+        return HttpResponse.json(mockSummaryResponse)
+      }),
+    )
+    const { queryClient } = renderServices()
+
+    await flushUntil(() => requests.length === 1)
+    await settleQuery(queryClient)
+    expect(screen.getByRole("link", { name: "edge" })).toBeInTheDocument()
+    expect(
+      screen.getByRole("button", { name: "Last 15 minutes" }),
+    ).toHaveAttribute("title", "Live refresh off")
+
+    advanceTimers(30_000)
+    await flushPromises()
+    expect(requests).toHaveLength(1)
+  })
+
+  it("preserves live opt-out when opening a service", async () => {
+    inertiaState.url =
+      "https://localhost/services?from=now-5m&to=now&live=false"
+    renderServices()
+
+    const edgeLink = await screen.findByRole("link", { name: "edge" })
+    const edgeUrl = new URL(edgeLink.getAttribute("href")!, "https://localhost")
+    expect(edgeUrl.searchParams.get("live")).toBe("false")
+    expect(edgeUrl.searchParams.get("from")).toBe("now-5m")
+    expect(edgeUrl.searchParams.get("to")).toBe("now")
   })
 
   it("shows loading, empty, and error states", async () => {

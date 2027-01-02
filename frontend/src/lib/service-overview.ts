@@ -915,12 +915,12 @@ export function buildServiceHref(
   serviceName: string,
   from: string,
   to: string,
-  live = false,
+  liveParam?: boolean,
   activityKind?: ServiceActivityKind,
 ): string {
   const params = new URLSearchParams({ from, to })
-  if (live) {
-    params.set("live", "true")
+  if (liveParam !== undefined) {
+    params.set("live", liveParam ? "true" : "false")
   }
   if (activityKind) {
     params.set("activity", activityKind)

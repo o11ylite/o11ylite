@@ -3,7 +3,10 @@ import { useQuery } from "@tanstack/react-query"
 import { TimeSeriesChart } from "./time-series/time-series-chart"
 import { flattenApiError } from "@/lib/api-error"
 import { withServiceFilter, buildFilterExpr } from "@/lib/query-helpers"
-import { resolveTimeRange, LIVE_REFRESH_INTERVAL } from "@/hooks/use-time-range"
+import {
+  getLiveRefreshInterval,
+  resolveTimeRange,
+} from "@/hooks/use-time-range"
 import type {
   EventsQuery,
   QueryBuilderState,
@@ -46,6 +49,7 @@ interface EventCountTimelineProps {
   from: string
   to: string
   live?: boolean
+  liveInterval?: number
   /** Bumped when the user clicks "Run" so the chart refetches in lockstep. */
   runId?: number
 }
@@ -55,6 +59,7 @@ export function EventCountTimeline({
   from,
   to,
   live = false,
+  liveInterval,
   runId,
 }: EventCountTimelineProps) {
   const filter = withServiceFilter(buildFilterExpr(state.filters), state.service)
@@ -81,7 +86,9 @@ export function EventCountTimeline({
       }
       return fetchEventsCount(payload)
     },
-    refetchInterval: live ? LIVE_REFRESH_INTERVAL : false,
+    refetchInterval: live
+      ? (liveInterval ?? getLiveRefreshInterval(from, to))
+      : false,
   })
 
   // Reserve the same vertical space whether loading, errored, or empty so

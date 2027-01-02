@@ -6,10 +6,7 @@ import { TelemetryResult, EventCountTimeline } from "@/components/results"
 import { EventsSidePanel } from "@/components/events-side-panel"
 import { MetricSidePanel } from "@/components/metric-side-panel"
 import { useQueryState } from "@/hooks/use-query-state"
-import {
-  useTimeRange,
-  LIVE_REFRESH_INTERVAL,
-} from "@/hooks/use-time-range"
+import { useTimeRange } from "@/hooks/use-time-range"
 import {
   useQueryExecution,
   buildEventsPayload,
@@ -22,7 +19,7 @@ import type { TableVisualization, Visualization } from "@/types"
 
 export default function Explore() {
   const { state, setState, hasQuery } = useQueryState()
-  const { from, to, live } = useTimeRange()
+  const { from, to, live, liveInterval } = useTimeRange()
   const [runId, setRunId] = useState(0)
 
   const mode = state.mode ?? "events"
@@ -34,11 +31,17 @@ export default function Explore() {
     ? (state.visualization as TableVisualization).sort
     : undefined
 
-  // Pagination state (in-memory only, resets on query change, sort change, or refresh)
+  // Pagination state (in-memory only, resets on query, sort, range, or live change)
   // Page index is derived from stack length: [null] = page 0, [null, c1] = page 1
-  // queryKey is stored to detect when query or sort changes and reset pagination
+  // queryKey is stored to detect changes and reset stale cursor stacks
   const eventsBase = buildEventsPayload(state)
-  const queryResetKey = JSON.stringify({ eventsBase, from, to, sort: currentSort })
+  const queryResetKey = JSON.stringify({
+    eventsBase,
+    from,
+    to,
+    sort: currentSort,
+    live,
+  })
   const [pagination, setPagination] = useState({
     queryKey: queryResetKey,
     cursorStack: [null] as (string | null)[],
@@ -66,7 +69,7 @@ export default function Explore() {
     to,
     queryKeyPrefix: "explore",
     live,
-    refetchInterval: LIVE_REFRESH_INTERVAL,
+    refetchInterval: liveInterval,
     cursor: paginationEnabled ? currentCursor : undefined,
     runId,
   })
@@ -123,6 +126,7 @@ export default function Explore() {
     <ApplicationLayout
       title="Explore"
       showTimeRange
+      liveRefresh
       rightPanel={rightPanel}
       fillViewport
     >
@@ -137,6 +141,7 @@ export default function Explore() {
             from={from}
             to={to}
             live={live}
+            liveInterval={liveInterval}
             runId={runId}
           />
         )}

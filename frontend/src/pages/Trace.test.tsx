@@ -163,6 +163,22 @@ function getPanelWidthStyle(): string | null {
 }
 
 describe("Trace page — span click opens side panel", () => {
+  it("shows the time range selector without a live toggle", async () => {
+    const user = userEvent.setup()
+    renderTrace()
+
+    expect(await screen.findByText("root")).toBeInTheDocument()
+    const trigger = screen.getByRole("button", { name: "Last 15 minutes" })
+    expect(trigger).not.toHaveAttribute("title")
+
+    await user.click(trigger)
+    expect(
+      await screen.findByRole("button", { name: "Last 5 minutes" }),
+    ).toBeInTheDocument()
+    expect(screen.queryByRole("switch")).not.toBeInTheDocument()
+    expect(screen.queryByText(/Live refresh/)).not.toBeInTheDocument()
+  })
+
   it("opens the collapsed right panel when a span is selected", async () => {
     const user = userEvent.setup()
     window.localStorage.setItem("right_panel_open", "false")

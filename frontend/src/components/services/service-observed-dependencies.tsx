@@ -116,12 +116,12 @@ export function ServiceObservedDependencies({
   observed,
   from,
   to,
-  live = false,
+  liveParam,
 }: {
   observed?: ServiceObservedDependencies | null
   from: string
   to: string
-  live?: boolean
+  liveParam?: boolean
 }) {
   if (!observed) return null
 
@@ -167,7 +167,7 @@ export function ServiceObservedDependencies({
               dependencies={dependencies}
               from={from}
               to={to}
-              live={live}
+              liveParam={liveParam}
             />
             <h3 className="text-xs font-medium uppercase tracking-wide text-muted-foreground">
               Dependency details
@@ -192,7 +192,7 @@ export function ServiceObservedDependencies({
                       dependency.target_service,
                       from,
                       to,
-                      live,
+                      liveParam,
                     )
                     return (
                       <TableRow

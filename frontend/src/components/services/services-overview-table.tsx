@@ -241,12 +241,12 @@ export function ServicesOverviewTable({
   services,
   from,
   to,
-  live,
+  liveParam,
 }: {
   services: ServiceSummaryEntry[]
   from: string
   to: string
-  live?: boolean
+  liveParam?: boolean
 }) {
   const [search, setSearch] = useState("")
   const [sort, setSort] = useState<ServiceActivitySort>(
@@ -375,7 +375,7 @@ export function ServicesOverviewTable({
                   service.name,
                   from,
                   to,
-                  live,
+                  liveParam,
                   activity?.kind,
                 )
                 const coverageDisplay = activity

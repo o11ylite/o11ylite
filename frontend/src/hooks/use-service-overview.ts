@@ -1,7 +1,10 @@
 import { useQuery } from "@tanstack/react-query"
 
 import { flattenApiError } from "@/lib/api-error"
-import { resolveTimeRange, LIVE_REFRESH_INTERVAL } from "@/hooks/use-time-range"
+import {
+  getLiveRefreshInterval,
+  resolveTimeRange,
+} from "@/hooks/use-time-range"
 import type { ServiceOverview } from "@/types"
 
 async function fetchServiceOverview(
@@ -35,11 +38,13 @@ export function useServiceOverview({
   from,
   to,
   live = false,
+  liveInterval,
 }: {
   service: string
   from: string
   to: string
   live?: boolean
+  liveInterval?: number
 }) {
   const query = useQuery({
     queryKey: ["service-overview", service, from, to],
@@ -51,7 +56,9 @@ export function useServiceOverview({
         Math.floor(resolved.to.getTime()),
       )
     },
-    refetchInterval: live ? LIVE_REFRESH_INTERVAL : false,
+    refetchInterval: live
+      ? (liveInterval ?? getLiveRefreshInterval(from, to))
+      : false,
   })
 
   return {

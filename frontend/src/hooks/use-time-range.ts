@@ -13,7 +13,6 @@ import { useMemo, useCallback } from "react"
 export interface TimeRange {
   from: string
   to: string
-  live?: boolean
 }
 
 export interface ResolvedTimeRange {
@@ -27,7 +26,12 @@ export interface ResolvedTimeRange {
 
 export const DEFAULT_TIME_RANGE: TimeRange = { from: "now-15m", to: "now" }
 
-export const LIVE_REFRESH_INTERVAL = 3000
+export const LIVE_MIN_REFRESH_INTERVAL = 3_000
+export const LIVE_MAX_REFRESH_INTERVAL = 15_000
+
+const FIVE_MINUTES_MS = 5 * 60_000
+const FIFTEEN_MINUTES_MS = 15 * 60_000
+const ONE_HOUR_MS = 60 * 60_000
 
 // ============================================================================
 // Time string parsing & resolution
@@ -90,45 +94,89 @@ export function resolveTimeRange(range: TimeRange): ResolvedTimeRange {
 }
 
 // ============================================================================
+// Live refresh
+// ============================================================================
+
+/**
+ * Whether live refresh can be active for a given "to" value. Live mode only
+ * makes sense while the upper bound follows the current time.
+ */
+export function isLiveAvailable(to: string): boolean {
+  return to === "now"
+}
+
+/**
+ * Refresh interval for live mode based on the selected range length.
+ * Shorter ranges refresh more often, bounded between 3s and 15s:
+ * - <= 5m: 3s
+ * - <= 15m: 5s
+ * - <= 1h: 10s
+ * - > 1h: 15s
+ */
+export function getLiveRefreshInterval(from: string, to: string): number {
+  const { from: fromDate, to: toDate } = resolveTimeRange({ from, to })
+  const durationMs = toDate.getTime() - fromDate.getTime()
+
+  if (durationMs <= FIVE_MINUTES_MS) return LIVE_MIN_REFRESH_INTERVAL
+  if (durationMs <= FIFTEEN_MINUTES_MS) return 5_000
+  if (durationMs <= ONE_HOUR_MS) return 10_000
+  return LIVE_MAX_REFRESH_INTERVAL
+}
+
+// ============================================================================
 // URL helpers
 // ============================================================================
+
+interface ParsedTimeRange extends TimeRange {
+  /** True unless the URL explicitly opts out with live=false. */
+  livePreference: boolean
+  /** Explicit live URL value, preserved when building links. */
+  liveParam?: boolean
+}
 
 /**
  * Parses time range from a URL string.
  */
-function parseTimeRangeFromUrl(url: string, defaultRange: TimeRange): TimeRange {
+function parseTimeRangeFromUrl(
+  url: string,
+  defaultRange: TimeRange,
+): ParsedTimeRange {
+  let urlObj: URL
   try {
-    const urlObj = new URL(url, window.location.origin)
-    const from = urlObj.searchParams.get("from")
-    const to = urlObj.searchParams.get("to")
-    const live = urlObj.searchParams.get("live") === "true"
-
-    if (!from || !to) {
-      return defaultRange
+    urlObj = new URL(url, window.location.origin)
+  } catch {
+    return {
+      ...defaultRange,
+      livePreference: true,
+      liveParam: undefined,
     }
+  }
 
-    // Validate
+  const liveValue = urlObj.searchParams.get("live")
+  const liveParam =
+    liveValue === "false" ? false : liveValue === "true" ? true : undefined
+  const livePreference = liveParam !== false
+  const from = urlObj.searchParams.get("from")
+  const to = urlObj.searchParams.get("to")
+
+  if (!from || !to) {
+    return { ...defaultRange, livePreference, liveParam }
+  }
+
+  try {
     resolveTimeString(from)
     resolveTimeString(to)
-    return { from, to, live }
   } catch {
-    return defaultRange
+    return { ...defaultRange, livePreference, liveParam }
   }
+
+  return { from, to, livePreference, liveParam }
 }
 
 /**
- * Updates URL params without triggering a full page reload.
+ * Navigates to a new URL without triggering a full page reload.
  */
-function updateUrlParams(range: TimeRange): void {
-  const params = new URLSearchParams(window.location.search)
-  params.set("from", range.from)
-  params.set("to", range.to)
-  if (range.live) {
-    params.set("live", "true")
-  } else {
-    params.delete("live")
-  }
-
+function navigateWithParams(params: URLSearchParams): void {
   const newUrl = `${window.location.pathname}?${params.toString()}`
 
   // router.visit(replace: true) behave differently to this, not sure if it's a bug
@@ -138,6 +186,25 @@ function updateUrlParams(range: TimeRange): void {
     preserveState: true,
     preserveScroll: true,
   })
+}
+
+/**
+ * Updates only the time range URL params, preserving live and all other params.
+ */
+function updateUrlRange(range: TimeRange): void {
+  const params = new URLSearchParams(window.location.search)
+  params.set("from", range.from)
+  params.set("to", range.to)
+  navigateWithParams(params)
+}
+
+/**
+ * Updates only the live URL param, preserving from/to and all other params.
+ */
+function updateUrlLive(enabled: boolean): void {
+  const params = new URLSearchParams(window.location.search)
+  params.set("live", enabled ? "true" : "false")
+  navigateWithParams(params)
 }
 
 // ============================================================================
@@ -156,10 +223,13 @@ interface UseTimeRangeOptions {
  *
  * @example
  * ```tsx
- * const { from, to, setRange, resolve } = useTimeRange()
+ * const { from, to, live, liveInterval, setRange, setLive, resolve } = useTimeRange()
  *
  * // Set a preset
  * setRange({ from: "now-1h", to: "now" })
+ *
+ * // Toggle live refresh (does not change from/to)
+ * setLive(false)
  *
  * // When making API calls, resolve to get current timestamps
  * const { from: fromDate, to: toDate } = resolve()
@@ -177,18 +247,34 @@ export function useTimeRange(options: UseTimeRangeOptions = {}) {
   )
 
   const setRange = useCallback((range: TimeRange) => {
-    updateUrlParams(range)
+    updateUrlRange(range)
+  }, [])
+
+  const setLive = useCallback((enabled: boolean) => {
+    updateUrlLive(enabled)
   }, [])
 
   const resolve = useCallback((): ResolvedTimeRange => {
     return resolveTimeRange(timeRange)
   }, [timeRange])
 
+  const liveAvailable = isLiveAvailable(timeRange.to)
+  const live = liveAvailable && timeRange.livePreference
+  const liveInterval = getLiveRefreshInterval(timeRange.from, timeRange.to)
+
   return {
     from: timeRange.from,
     to: timeRange.to,
-    live: timeRange.live ?? false,
+    /** Effective live state: preference enabled and To is "now". */
+    live,
+    /** Whether the selected range can use live refresh (To is "now"). */
+    liveAvailable,
+    /** Explicit live URL value for preserving opt-in/opt-out in links. */
+    liveParam: timeRange.liveParam,
+    /** Refresh interval in ms derived from the selected range length. */
+    liveInterval,
     setRange,
+    setLive,
     resolve,
   }
 }

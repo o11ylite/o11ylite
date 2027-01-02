@@ -4,20 +4,15 @@ import { Clock, ChevronDown, Radio } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Label } from "@/components/ui/label"
 import { Separator } from "@/components/ui/separator"
+import { Switch } from "@/components/ui/switch"
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
-import {
-  useTimeRange,
-  resolveTimeString,
-  LIVE_REFRESH_INTERVAL,
-} from "@/hooks/use-time-range"
+import { useTimeRange, resolveTimeString } from "@/hooks/use-time-range"
 import { TimeInput } from "./time-input"
 import {
   isValidTimeInput,
   normalizeTimeInput,
   toDisplayValue,
 } from "./utils"
-
-const LIVE_PRESET = { from: "now-5m", to: "now", live: true, label: "Live 5 mins" }
 
 const TIME_RANGE_PRESETS = [
   { from: "now-5m", to: "now", label: "Last 5 minutes" },
@@ -28,10 +23,7 @@ const TIME_RANGE_PRESETS = [
   { from: "now-7d", to: "now", label: "Last 7 days" },
 ]
 
-function getLabel(from: string, to: string, live: boolean): string {
-  if (live && from === LIVE_PRESET.from && to === LIVE_PRESET.to) {
-    return LIVE_PRESET.label
-  }
+function getLabel(from: string, to: string): string {
   const preset = TIME_RANGE_PRESETS.find(
     (p) => p.from === from && p.to === to
   )
@@ -41,9 +33,16 @@ function getLabel(from: string, to: string, live: boolean): string {
   return `${toDisplayValue(from)} - ${toDisplayValue(to)}`
 }
 
-export function TimeRangeSelector() {
-  const { from, to, live, setRange } = useTimeRange()
-  const label = getLabel(from, to, live)
+export function TimeRangeSelector({
+  showLiveToggle = true,
+}: {
+  showLiveToggle?: boolean
+}) {
+  const { from, to, live, liveAvailable, liveInterval, setRange, setLive } =
+    useTimeRange()
+  const liveSeconds = liveInterval / 1000
+  const liveActive = showLiveToggle && live
+  const label = getLabel(from, to)
   const [isOpen, setIsOpen] = useState(false)
   const [customFrom, setCustomFrom] = useState("")
   const [customTo, setCustomTo] = useState("")
@@ -57,12 +56,7 @@ export function TimeRangeSelector() {
   }
 
   const handlePresetClick = (preset: { from: string; to: string }) => {
-    setRange({ from: preset.from, to: preset.to, live: false })
-    setIsOpen(false)
-  }
-
-  const handleLiveClick = () => {
-    setRange({ from: LIVE_PRESET.from, to: LIVE_PRESET.to, live: true })
+    setRange({ from: preset.from, to: preset.to })
     setIsOpen(false)
   }
 
@@ -80,7 +74,7 @@ export function TimeRangeSelector() {
       return
     }
 
-    setRange({ from: normalizedFrom, to: normalizedTo, live: false })
+    setRange({ from: normalizedFrom, to: normalizedTo })
     setIsOpen(false)
   }
 
@@ -97,9 +91,21 @@ export function TimeRangeSelector() {
   })()
 
   const isPresetSelected = (preset: { from: string; to: string }) =>
-    !live && from === preset.from && to === preset.to
+    from === preset.from && to === preset.to
 
-  const isLiveSelected = live && from === LIVE_PRESET.from && to === LIVE_PRESET.to
+  const liveToggleLabel = !liveAvailable
+    ? "Live refresh off, set To to now"
+    : live
+      ? `Live refresh on, every ${liveSeconds}s`
+      : "Live refresh off"
+
+  const liveTriggerTitle = !showLiveToggle
+    ? undefined
+    : !liveAvailable
+      ? "Set To to now to enable live refresh"
+      : live
+        ? `Live refresh every ${liveSeconds}s`
+        : "Live refresh off"
 
   return (
     <Popover open={isOpen} onOpenChange={handleOpenChange}>
@@ -108,11 +114,12 @@ export function TimeRangeSelector() {
           <Button
             variant="outline"
             size="sm"
-            className="w-[150px] min-w-0 justify-between gap-2 sm:w-auto sm:min-w-[160px]"
+            className="w-[190px] min-w-0 justify-between gap-2 sm:w-auto sm:min-w-[160px]"
+            title={liveTriggerTitle}
           />
         }
       >
-        {live ? (
+        {liveActive ? (
           <Radio className="size-4 text-green-500" />
         ) : (
           <Clock className="size-4" />
@@ -120,24 +127,53 @@ export function TimeRangeSelector() {
         <span className="truncate">{label}</span>
         <ChevronDown className="size-4 opacity-50" />
       </PopoverTrigger>
-      <PopoverContent className="w-80" align="end">
+      <PopoverContent
+        className="w-80 max-w-[calc(100vw-2rem)]"
+        align="end"
+      >
         <div className="space-y-4">
-          <div>
-            <Button
-              variant={isLiveSelected ? "secondary" : "outline"}
-              size="sm"
-              className="w-full justify-start gap-2"
-              onClick={handleLiveClick}
-            >
-              <Radio className="size-4" />
-              {LIVE_PRESET.label}
-              <span className="ml-auto text-xs text-muted-foreground">
-                refreshes every {LIVE_REFRESH_INTERVAL / 1000}s
-              </span>
-            </Button>
-          </div>
+          {showLiveToggle && (
+            <>
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between gap-3">
+                  <div className="flex min-w-0 items-center gap-2">
+                    <Label
+                      htmlFor="live-refresh-toggle"
+                      className="text-sm font-medium"
+                    >
+                      Live refresh
+                    </Label>
+                    {liveAvailable && (
+                      <span className="text-xs tabular-nums text-muted-foreground">
+                        {live ? `every ${liveSeconds}s` : "off"}
+                      </span>
+                    )}
+                  </div>
+                  <Switch
+                    id="live-refresh-toggle"
+                    size="sm"
+                    checked={live}
+                    onCheckedChange={setLive}
+                    disabled={!liveAvailable}
+                    aria-label={liveToggleLabel}
+                    aria-describedby="live-refresh-help"
+                  />
+                </div>
+                <p
+                  id="live-refresh-help"
+                  className="text-xs text-muted-foreground"
+                >
+                  {!liveAvailable
+                    ? "Set To to now to enable live refresh. Your selected range is unchanged."
+                    : live
+                      ? "Refreshes automatically without changing the selected range."
+                      : "Turn on to refresh automatically without changing the selected range."}
+                </p>
+              </div>
 
-          <Separator />
+              <Separator />
+            </>
+          )}
 
           <div>
             <h4 className="mb-2 text-sm font-medium">Quick Select</h4>

@@ -1106,6 +1106,11 @@ describe("buildServiceHref", () => {
     ).toBe(
       "/services/mixed?from=now-1h&to=now&live=true&activity=messaging_consumer",
     )
+    expect(
+      buildServiceHref("mixed", "now-1h", "now", false, "messaging_consumer"),
+    ).toBe(
+      "/services/mixed?from=now-1h&to=now&live=false&activity=messaging_consumer",
+    )
   })
 })
 
