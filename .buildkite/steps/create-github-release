@@ -8,6 +8,7 @@ ensure_tools github:cli/cli
 
 VERSION="$(buildkite-agent meta-data get "release-version")"
 TAG="$VERSION"
+IMAGE="ghcr.io/o11ylite/o11ylite"
 
 echo "--- :git: Configuring HTTPS authentication"
 git config url."https://x-access-token:${GITHUB_TOKEN}@github.com/".insteadOf "git@github.com:"
@@ -16,14 +17,41 @@ echo "--- :git: Tagging $TAG"
 git tag "$TAG"
 git push origin "$TAG"
 
-echo "--- :github: Creating GitHub release"
-IMAGE="ghcr.io/o11ylite/o11ylite"
-gh release create "$TAG" --title "$TAG" --generate-notes --notes "## Docker image
+# The release skill prepends a short highlight to this note. Keep the template
+# factual and short: the upgrading guide and the image. GitHub's generated
+# change list goes above it, and the full-changelog link stays last.
+NOTES="$(cat <<'EOF'
+## ⬆️ Upgrading
 
-\`\`\`
-docker pull $IMAGE:$VERSION
-\`\`\`
-"
+Breaking changes and migration steps: [UPGRADING.md](https://github.com/o11ylite/o11ylite/blob/__TAG__/UPGRADING.md)
+
+## Docker image
+
+```sh
+docker pull __IMAGE__:__VERSION__
+```
+EOF
+)"
+
+NOTES="${NOTES//__IMAGE__/$IMAGE}"
+NOTES="${NOTES//__VERSION__/$VERSION}"
+NOTES="${NOTES//__TAG__/$TAG}"
+
+# Fetch the generated notes first so the change list sits above the upgrading
+# link and image sections, with the full-changelog link last.
+GENERATED="$(gh api --method POST "repos/o11ylite/o11ylite/releases/generate-notes" \
+  -f tag_name="$TAG" \
+  -f target_commitish="$(git rev-parse HEAD)" \
+  --jq .body)"
+CHANGES="$(printf '%s\n' "$GENERATED" | sed '/^\*\*Full Changelog\*\*:/,$d')"
+FULL_CHANGELOG="$(printf '%s\n' "$GENERATED" | sed -n '/^\*\*Full Changelog\*\*:/,$p')"
+
+echo "--- :github: Creating GitHub release"
+gh release create "$TAG" --title "$TAG" --notes "${CHANGES}
+
+${NOTES}
+
+${FULL_CHANGELOG}"
 
 RELEASE_URL="$(gh release view "$TAG" --json url --jq .url)"
 
