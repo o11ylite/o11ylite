@@ -22,6 +22,7 @@
     [integrant.core :as ig]
     [com.brunobonacci.mulog :as mulog]
     [o11ylite.components.app-config :as app-config]
+    [o11ylite.store.metrics.histogram :as histogram]
     [o11ylite.store.metrics.series :as series]
     [o11ylite.util.ticker :as ticker]
     [steffan-westcott.clj-otel.api.trace.span :as span])
@@ -71,18 +72,27 @@
 
 (defn- -compute-histogram-delta
   "Compute delta for histogram fields.
-   Returns map with delta values: {:hist.counts [...] :hist.count N :hist.sum X}.
+   Returns map with delta values: {:hist.counts [...] :hist.count N :hist.sum X
+   :reset? bool}. A negative original leading-zero bucket delta also signals a
+   reset even if canonical merged buckets increased.
    
    Note: Delta values may be negative if a reset occurred. Caller is responsible
    for reset detection and handling (see o11ylite.store.metrics.temporality)."
   [current-dp prev-entry]
   (let [prev-counts (:hist.counts prev-entry)
         curr-counts (:hist.counts current-dp)
-        delta-counts (mapv - curr-counts prev-counts)]
+        delta-counts (mapv - curr-counts prev-counts)
+        raw-current (get current-dp histogram/leading-zero-counts-key)
+        raw-previous (get prev-entry histogram/leading-zero-counts-key)
+        split-reset? (boolean
+                       (and raw-current raw-previous
+                            (= (count raw-current) (count raw-previous))
+                            (some neg? (mapv - raw-current raw-previous))))]
     {:hist.counts delta-counts
      :hist.count (- (:hist.count current-dp) (:hist.count prev-entry))
      :hist.sum (when (and (:hist.sum current-dp) (:hist.sum prev-entry))
-                 (- (:hist.sum current-dp) (:hist.sum prev-entry)))}))
+                 (- (:hist.sum current-dp) (:hist.sum prev-entry)))
+     :reset? split-reset?}))
 
 (defn compute-delta
   "Compute delta value for a cumulative data point (sum or histogram).
@@ -107,13 +117,17 @@
 
 (defn- -data-point->state-entry
   "Convert a data point to a state entry for storage.
-   Sums store :value, histograms store :hist.counts, :hist.count, :hist.sum."
+   Sums store :value, histograms store :hist.counts, :hist.count, :hist.sum
+   (and any leading-zero reset hint)."
   [data-point now]
   (if (-histogram-data-point? data-point)
-    {:hist.counts (:hist.counts data-point)
-     :hist.count (:hist.count data-point)
-     :hist.sum (:hist.sum data-point)
-     :last-seen now}
+    (cond-> {:hist.counts (:hist.counts data-point)
+             :hist.count (:hist.count data-point)
+             :hist.sum (:hist.sum data-point)
+             :last-seen now}
+      (contains? data-point histogram/leading-zero-counts-key)
+      (assoc histogram/leading-zero-counts-key
+             (get data-point histogram/leading-zero-counts-key)))
     {:value (:value data-point)
      :last-seen now}))
 

@@ -29,6 +29,24 @@ Derive fixture `:time-ns` and query `:time_range` from one `bucket-time`
 (see `backend/test/o11ylite/integration/api/metric_query_test.clj`).
 Hardcoded epochs silently return empty series.
 
+## Histogram boundaries with a leading zero
+
+OBI defaults explicit bucket boundaries to start at `0`, while the stable OTel
+HTTP semantic conventions and the Java agent omit it (OTLP allows either).
+For non-negative measurements a leading zero only splits off an empty or
+near-empty first bucket. `store/metrics/histogram.clj` canonicalizes
+boundaries by dropping a leading zero, and `normalize-counts` merges the
+first two buckets. Each point carries its own explicit bounds from parsing;
+ingest requires finite strictly increasing bounds and validates bounds/count
+structure and boundary compatibility, rejects incompatible points through
+partial success with bounded diagnostics, and normalizes accepted bucket
+counts to canonical layout before temporality so normalizer state and stored
+rows always share one layout. Metadata stores canonical boundaries; legacy
+stored leading-zero layouts are not supported. Cumulative histograms retain
+the original leading-zero counts as a reset-detection hint, because a restart
+can lower the split zero bucket while increasing the merged canonical bucket.
+Do not compare raw boundary vectors with `=`.
+
 ## API error conventions
 
 A missing or unknown field is a validation error — return 400 and let

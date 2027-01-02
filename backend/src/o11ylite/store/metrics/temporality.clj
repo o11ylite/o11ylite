@@ -72,9 +72,10 @@
    Computes element-wise delta for bucket counts, scalar delta for count/sum.
    hist.min and hist.max pass through unchanged (they're per-interval values).
    
-   Detects resets (any bucket count goes negative) and uses current values as delta.
-   Histograms are inherently monotonic (bucket counts can only increase within an
-   aggregation period), so reset detection always applies.
+   Detects resets (any canonical bucket delta is negative, or the original
+   leading-zero split signals a decrease) and uses current values as delta.
+   Histograms are inherently monotonic (bucket counts can only increase within
+   an aggregation period), so reset detection always applies.
    
    Arguments:
      norm       - The normalizer component
@@ -87,7 +88,8 @@
   (if-let [delta-result (normalizer/compute-delta norm data-point)]
     ;; Has previous state - convert to delta
     ;; Check for reset: any bucket count delta is negative indicates a counter reset
-    (let [reset? (some neg? (:hist.counts delta-result))]
+    (let [reset? (or (:reset? delta-result)
+                     (some neg? (:hist.counts delta-result)))]
       (if reset?
         ;; Reset detected - use current values as delta
         (do

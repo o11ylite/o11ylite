@@ -10,6 +10,56 @@
 (ns o11ylite.store.metrics.histogram)
 
 ;; ---------------------------------------------------------
+;; Boundary Normalization
+
+(def raw-boundaries-key
+  "Internal data-point key carrying the histogram's original explicit
+   boundaries from OTLP parsing until ingest normalizes its bucket counts."
+  ::raw-boundaries)
+
+(def leading-zero-counts-key
+  "Internal data-point key carrying original leading-zero bucket counts as a
+   reset-detection hint for cumulative histograms."
+  ::leading-zero-counts)
+
+(defn normalize-boundaries
+  "Normalize explicit histogram boundaries by dropping a leading zero edge.
+
+   OTel semantic-convention histograms often include 0 as their first explicit
+   boundary while SDKs such as the OTel Java agent omit it. Both describe the
+   same buckets for non-negative measurements. Boundaries are stored and
+   compared in this canonical form."
+  [boundaries]
+  (let [b (mapv double (or boundaries []))]
+    (if (and (> (count b) 1) (zero? (first b)))
+      (subvec b 1)
+      b)))
+
+(defn strictly-increasing?
+  "Whether explicit boundaries are strictly increasing numbers, as OTLP
+   requires."
+  [boundaries]
+  (let [b (mapv double (or boundaries []))]
+    (and (every? #(Double/isFinite (double %)) b)
+         (every? true? (map < b (rest b))))))
+
+(defn normalize-counts
+  "Return bucket counts in canonical (leading-zero-free) layout.
+
+   When source boundaries start with 0, the first two buckets are merged.
+   Identical canonical layouts preserve counts verbatim, and both-empty
+   count/sum-only histograms are preserved. Malformed counts are returned
+   unchanged."
+  [source-boundaries counts]
+  (let [source (mapv double (or source-boundaries []))
+        counts (vec counts)]
+    (if (and (> (count source) 1)
+             (zero? (first source))
+             (= (count counts) (inc (count source))))
+      (assoc (subvec counts 1) 0 (+ (nth counts 0) (nth counts 1)))
+      counts)))
+
+;; ---------------------------------------------------------
 ;; Bucket Merging
 
 (defn merge-bucket-counts
