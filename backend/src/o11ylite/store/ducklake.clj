@@ -6,12 +6,18 @@
 
 (ns o11ylite.store.ducklake
   (:require
+    [clojure.java.io :as io]
     [clojure.string :as str]
     [com.brunobonacci.mulog :as mulog]
     [next.jdbc :as jdbc]
+    [next.jdbc.result-set :as rs]
     [o11ylite.kv :as kv]
+    [o11ylite.util.telemetry :as telemetry]
     [steffan-westcott.clj-otel.api.trace.span :as span])
   (:import
+    [java.io File IOException]
+    [java.nio.file Files LinkOption NoSuchFileException]
+    [java.nio.file.attribute BasicFileAttributes]
     [java.time Instant]))
 
 ;; ---------------------------------------------------------
@@ -316,13 +322,386 @@
    Each table is deleted on its own writer pool. The events DELETE serializes
    with the event-batcher; the metrics DELETE serializes with the
    metric-batcher. Cross-table writes can run in parallel because DuckLake
-   conflict-checks per table."
+   conflict-checks per table.
+
+   Both tables are attempted even if one fails, so a corrupt events file
+   cannot stop metrics retention. Failures are reported as a log event and
+   span exception, then rethrown so the scheduler records `last_error` and
+   marks the job failed."
   [writer-events writer-metrics retention-days]
   (span/with-span! [::delete-old-data {:o11ylite.ducklake.retention_days retention-days}]
     ;; NOW() is TIMESTAMP WITH TIME ZONE; cast to each column's type.
-    (-delete-table-older-than! writer-events  "events"  retention-days "TIMESTAMP_NS")
-    (-delete-table-older-than! writer-metrics "metrics" retention-days "TIMESTAMP")
-    true))
+    (let [tables [["events" writer-events "TIMESTAMP_NS"]
+                  ["metrics" writer-metrics "TIMESTAMP"]]
+          failures
+          (reduce
+            (fn [acc [table writer ts-type]]
+              (try
+                (-delete-table-older-than! writer table retention-days ts-type)
+                acc
+                (catch Exception e
+                  (telemetry/report-error! ::delete-old-data-failed e
+                                           :o11ylite.ducklake.table table
+                                           :o11ylite.ducklake.retention_days retention-days)
+                  (conj acc {:table table :error e}))))
+            []
+            tables)]
+      (if-let [{:keys [error]} (first failures)]
+        (throw (ex-info (str "Retention DELETE failed for "
+                             (str/join ", " (map :table failures)))
+                        {:o11ylite.ducklake.failed_tables (mapv :table failures)
+                         :o11ylite.ducklake.retention_days retention-days}
+                        error))
+        true))))
+
+;; ---------------------------------------------------------
+;; Startup catalog integrity sweep
+;;
+;; A process kill during DuckLake compaction can leave a zero-byte (or
+;; truncated) Parquet file registered in the catalog. Any later scan of the
+;; table — including the daily retention DELETE — fails on that file forever.
+;; Before attaching DuckLake we inspect the metadata catalog directly and
+;; drop registrations for data files that are missing, zero-byte, or smaller
+;; than the size recorded by the catalog.
+;;
+;; The catalog is a DuckDB database file. DuckLake's bundled extension has no
+;; remove-file function yet (ducklake_remove_data_files arrived in a later
+;; release), so we perform the same metadata cleanup a whole-file drop does:
+;; remove the data-file row and its per-file stats, drop the table's global
+;; column stats (stale MIN/MAX would otherwise answer aggregates from the
+;; dropped file), and subtract the file from table stats. The unreadable file
+;; is renamed out of the way rather than deleted.
+
+(def ^:private catalog-live-data-files-sql
+  "SELECT f.data_file_id, f.table_id, f.path, f.path_is_relative,
+          f.file_size_bytes, f.record_count,
+          s.path AS schema_path, s.path_is_relative AS schema_path_is_relative,
+          t.path AS table_path, t.path_is_relative AS table_path_is_relative,
+          (SELECT value FROM ducklake_metadata
+           WHERE key = 'data_path' AND scope IS NULL) AS data_path
+   FROM ducklake_data_file AS f
+   JOIN ducklake_table AS t
+     ON t.table_id = f.table_id AND t.end_snapshot IS NULL
+   JOIN ducklake_schema AS s
+     ON s.schema_id = t.schema_id AND s.end_snapshot IS NULL
+   WHERE f.end_snapshot IS NULL")
+
+(defn- -join-path
+  [base child]
+  (let [base (or base "")
+        child (or child "")]
+    (cond
+      (str/blank? base) child
+      (str/ends-with? base "/") (str base child)
+      :else (str base "/" child))))
+
+(defn- -resolve-table-directory
+  "Resolve the local directory of a catalog table. Returns nil for remote data
+   paths, which this startup sweep does not inspect."
+  ^String [row]
+  (when-let [data-path (:data_path row)]
+    (when-not (re-find #"^[a-zA-Z][a-zA-Z0-9+.-]*://" data-path)
+      (let [schema-path (if (false? (:schema_path_is_relative row))
+                          (:schema_path row)
+                          (-join-path data-path (:schema_path row)))
+            table-path  (if (false? (:table_path_is_relative row))
+                          (:table_path row)
+                          (-join-path schema-path (:table_path row)))]
+        table-path))))
+
+(defn- -resolve-data-file-path
+  "Resolve a catalog data-file row to an absolute local path. Returns nil for
+   remote data paths, which this startup sweep does not inspect."
+  ^String [row]
+  (when-let [table-path (-resolve-table-directory row)]
+    (if (false? (:path_is_relative row))
+      (:path row)
+      (-join-path table-path (:path row)))))
+
+(defn- -data-directory-status
+  "Check that the data directory exists and can be listed. A missing or
+   inaccessible directory must skip the sweep rather than treat every file as
+   deleted."
+  [^String path]
+  (try
+    (let [p (.toPath (io/file path))]
+      (if-not (Files/isDirectory p (make-array LinkOption 0))
+        {:available? false :reason :missing}
+        (with-open [_ (Files/newDirectoryStream p)]
+          {:available? true})))
+    (catch IOException e
+      {:available? false :reason :inaccessible :error e})))
+
+(defn- -read-file-attributes
+  "Read basic attributes, distinguishing confirmed absence from I/O errors."
+  [^String path]
+  (try
+    (let [attrs (Files/readAttributes (.toPath (io/file path))
+                                      BasicFileAttributes
+                                      (make-array LinkOption 0))]
+      {:exists? true
+       :regular-file? (.isRegularFile attrs)
+       :size (.size attrs)})
+    (catch NoSuchFileException _
+      {:exists? false})
+    (catch IOException e
+      {:error e})))
+
+(defn- -data-file-problem
+  "Return {:problem ...} for a data file, or nil when it looks readable.
+
+   :inaccessible means the filesystem could not be inspected and must abort
+   the sweep; only a confirmed missing file or a readable zero-byte/truncated
+   file is repairable."
+  [row path]
+  (let [{:keys [exists? regular-file? size error]} (-read-file-attributes path)
+        stored-size (:file_size_bytes row)]
+    (cond
+      error {:problem :inaccessible :error error}
+      (not exists?) {:problem :missing}
+      (not regular-file?) {:problem :unreadable}
+      (zero? size) {:problem :empty}
+      (and (number? stored-size)
+           (pos? stored-size)
+           (< size stored-size)) {:problem :truncated}
+      :else nil)))
+
+(defn- -catalog-table-names
+  [conn]
+  (->> (jdbc/execute! conn ["SELECT table_name FROM duckdb_tables()"]
+                      {:builder-fn rs/as-unqualified-lower-maps})
+       (map :table_name)
+       set))
+
+(defn- -catalog-metadata-version
+  [conn]
+  (some-> (jdbc/execute-one!
+            conn
+            ["SELECT value FROM ducklake_metadata WHERE key = 'version' AND scope IS NULL"]
+            {:builder-fn rs/as-unqualified-lower-maps})
+          :value))
+
+(defn- -inlined-row-count
+  "Count stored inlined rows for a table across its inlined data tables."
+  [tx tables table-id]
+  (if (contains? tables "ducklake_inlined_data_tables")
+    (->> (jdbc/execute! tx
+                        ["SELECT table_name FROM ducklake_inlined_data_tables
+                          WHERE table_id = ?"
+                         table-id]
+                        {:builder-fn rs/as-unqualified-lower-maps})
+         (map :table_name)
+         (filter #(contains? tables %))
+         (map (fn [table-name]
+                (let [quoted (str "\""
+                                  (str/replace table-name "\"" "\"\"")
+                                  "\"")]
+                  (:c (jdbc/execute-one!
+                        tx
+                        [(str "SELECT COUNT(*) AS c FROM " quoted)]
+                        {:builder-fn rs/as-unqualified-lower-maps})))))
+         (reduce + 0))
+    0))
+
+(defn- -recompute-table-stats!
+  "Recompute table stats from remaining live files and stored inlined rows.
+
+   DuckLake's `ducklake_table_stats.record_count` is the gross
+   total-ever-inserted count for live files; delete-file counts are subtracted
+   at read time (see DuckLake's `ducklake_scan.cpp`), so active deletions on
+   healthy files must stay in their delete-file metadata."
+  [tx tables table-id]
+  (when (contains? tables "ducklake_table_stats")
+    (let [remaining (jdbc/execute-one!
+                      tx
+                      ["SELECT CAST(COALESCE(SUM(record_count), 0) AS BIGINT) AS record_count,
+                               CAST(COALESCE(SUM(file_size_bytes), 0) AS BIGINT) AS file_size_bytes
+                        FROM ducklake_data_file
+                        WHERE table_id = ? AND end_snapshot IS NULL"
+                       table-id]
+                      {:builder-fn rs/as-unqualified-lower-maps})
+          record-count (+ (or (:record_count remaining) 0)
+                          (-inlined-row-count tx tables table-id))
+          file-size (or (:file_size_bytes remaining) 0)]
+      (jdbc/execute! tx
+                     ["UPDATE ducklake_table_stats
+                       SET record_count = CASE
+                             WHEN record_count IS NULL THEN NULL
+                             ELSE ?
+                           END,
+                           file_size_bytes = ?
+                       WHERE table_id = ?"
+                      record-count file-size table-id]))))
+
+(defn- -drop-corrupt-file-registrations!
+  [conn tables corrupt]
+  (jdbc/with-transaction [tx conn]
+    (doseq [{:keys [data_file_id table_id]} corrupt]
+      (doseq [table ["ducklake_file_column_stats"
+                     "ducklake_file_partition_value"
+                     "ducklake_file_variant_stats"
+                     "ducklake_delete_file"
+                     "ducklake_files_scheduled_for_deletion"]]
+        (when (contains? tables table)
+          (jdbc/execute! tx [(str "DELETE FROM " table " WHERE data_file_id = ?")
+                             data_file_id])))
+      (when-let [inlined-delete-tables
+                 (seq (filter #(str/starts-with? % (str "ducklake_inlined_delete_" table_id))
+                              tables))]
+        (doseq [table inlined-delete-tables]
+          (jdbc/execute! tx [(str "DELETE FROM " table " WHERE file_id = ?")
+                             data_file_id])))
+      (jdbc/execute! tx ["DELETE FROM ducklake_data_file WHERE data_file_id = ?"
+                         data_file_id]))
+    (doseq [[table-id _] (group-by :table_id corrupt)]
+      (when (contains? tables "ducklake_table_column_stats")
+        (jdbc/execute! tx ["DELETE FROM ducklake_table_column_stats WHERE table_id = ?"
+                           table-id]))
+      (-recompute-table-stats! tx tables table-id)))
+  nil)
+
+(defn- -log-sweep-skipped!
+  [reason data-path path error]
+  (if error
+    (telemetry/report-error! ::corrupt-data-files-sweep-skipped error
+                             :o11ylite.ducklake.reason (name reason)
+                             :o11ylite.ducklake.data_path data-path
+                             :o11ylite.ducklake.file path)
+    (mulog/log ::corrupt-data-files-sweep-skipped
+               :o11ylite.ducklake.reason (name reason)
+               :o11ylite.ducklake.data_path data-path
+               :o11ylite.ducklake.file path)))
+
+(defn- -quarantine-file!
+  [path problem]
+  (if (= :missing problem)
+    nil
+    (let [quarantine-path (str path ".quarantined-" (System/currentTimeMillis))
+          ^File source (io/file path)
+          ^File target (io/file quarantine-path)]
+      (try
+        (if (.renameTo source target)
+          quarantine-path
+          (do
+            (mulog/log ::data-file-quarantine-failed
+                       :o11ylite.ducklake.file path
+                       :o11ylite.ducklake.quarantine_path quarantine-path)
+            nil))
+        (catch Exception e
+          (mulog/log ::data-file-quarantine-failed
+                     :o11ylite.ducklake.file path
+                     :o11ylite.ducklake.quarantine_path quarantine-path
+                     :exception.type (-> e class .getName)
+                     :exception.message (.getMessage e))
+          nil)))))
+
+(defn repair-corrupt-data-files!
+  "Drop catalog registrations for live data files that are missing, zero-byte,
+   or shorter than their recorded size, and quarantine unreadable files.
+
+   Meant to run once at startup before DuckLake is attached, while no writers
+   are active. Only DuckLake 1.x metadata is touched; newer/unknown catalog
+   formats are left alone. Any failure is logged and swallowed so a best-effort
+   repair cannot prevent the service from starting.
+
+   Returns a summary map {:scanned N :repaired M :files [...]}, or nil when
+   there was nothing to inspect."
+  [ducklake-file]
+  (try
+    (let [^File catalog-file (io/file ducklake-file)]
+      (when (.isFile catalog-file)
+        (with-open [conn (java.sql.DriverManager/getConnection
+                           (str "jdbc:duckdb:" ducklake-file))]
+          (let [tables  (-catalog-table-names conn)
+                version (-catalog-metadata-version conn)]
+            (when (and (contains? tables "ducklake_data_file")
+                       (string? version)
+                       (str/starts-with? version "1."))
+              (let [rows (jdbc/execute! conn [catalog-live-data-files-sql]
+                                        {:builder-fn rs/as-unqualified-lower-maps})
+                    resolved-rows (->> rows
+                                       (keep (fn [row]
+                                               (when-let [path (-resolve-data-file-path row)]
+                                                 (assoc row
+                                                        :resolved_path path
+                                                        :resolved_table_path (-resolve-table-directory row)))))
+                                       vec)
+                    data-paths (distinct
+                                 (concat
+                                   (keep #(some-> (:data_path %) not-empty) resolved-rows)
+                                   (keep #(some-> (:resolved_table_path %) not-empty) resolved-rows)))
+                    bad-dir (first (keep (fn [data-path]
+                                           (let [status (-data-directory-status data-path)]
+                                             (when-not (:available? status)
+                                               (assoc status :data_path data-path))))
+                                         data-paths))]
+                (cond
+                  bad-dir
+                  (do
+                    (-log-sweep-skipped! (:reason bad-dir)
+                                         (:data_path bad-dir)
+                                         nil
+                                         (:error bad-dir))
+                    nil)
+
+                  :else
+                  (let [problems (->> resolved-rows
+                                      (keep (fn [row]
+                                              (when-let [{:keys [problem error]}
+                                                         (-data-file-problem row (:resolved_path row))]
+                                                (assoc row
+                                                       :problem problem
+                                                       :error error))))
+                                      vec)
+                        inaccessible (first (filter #(= :inaccessible (:problem %))
+                                                    problems))
+                        bad-parent (or inaccessible
+                                       (first
+                                         (keep (fn [{:keys [resolved_path]}]
+                                                 (let [parent (.getParent (io/file resolved_path))
+                                                       status (-data-directory-status parent)]
+                                                   (when-not (:available? status)
+                                                     (assoc status
+                                                            :data_path parent
+                                                            :file resolved_path))))
+                                               problems)))]
+                    (cond
+                      bad-parent
+                      (do
+                        (if (= :inaccessible (:problem bad-parent))
+                          (-log-sweep-skipped! :inaccessible
+                                               (:data_path bad-parent)
+                                               (:resolved_path bad-parent)
+                                               (:error bad-parent))
+                          (-log-sweep-skipped! (:reason bad-parent)
+                                               (:data_path bad-parent)
+                                               (:file bad-parent)
+                                               (:error bad-parent)))
+                        nil)
+
+                      (seq problems)
+                      (do
+                        (-drop-corrupt-file-registrations! conn tables problems)
+                        (let [repaired (mapv (fn [{:keys [resolved_path problem
+                                                          data_file_id table_id]}]
+                                               {:path resolved_path
+                                                :reason (name problem)
+                                                :data_file_id data_file_id
+                                                :table_id table_id
+                                                :quarantined_path (-quarantine-file! resolved_path problem)})
+                                             problems)]
+                          (mulog/log ::corrupt-data-files-quarantined
+                                     :o11ylite.ducklake.corrupt_file_count (count repaired)
+                                     :o11ylite.ducklake.corrupt_files repaired)
+                          {:scanned (count rows)
+                           :repaired (count repaired)
+                           :files repaired}))
+
+                      :else nil)))))))))
+    (catch Exception e
+      (telemetry/report-error! ::repair-corrupt-data-files-failed e
+                               :o11ylite.ducklake.file ducklake-file)
+      nil)))
 
 (defn run-checkpoint!
   "Run DuckLake maintenance operations for comprehensive cleanup.

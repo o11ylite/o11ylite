@@ -29,6 +29,26 @@ Derive fixture `:time-ns` and query `:time_range` from one `bucket-time`
 (see `backend/test/o11ylite/integration/api/metric_query_test.clj`).
 Hardcoded epochs silently return empty series.
 
+## Histogram boundaries with a leading zero
+
+OTel semconv lists (and OBI) start explicit bucket boundaries at `0`, while
+the OTel Java agent omits it. `store/metrics/histogram.clj` canonicalizes
+new metadata by dropping a leading zero. Ingest keeps each point's source
+boundaries until it knows the stored metadata layout, then converts counts
+with `convert-counts`. Cumulative histogram state stores each series' source
+boundary layout; consecutive matching layouts compute deltas in that original
+layout, and only a layout change converts both sides to the common coarser
+canonical layout. Delta histograms align directly. Identical legacy
+leading-zero layouts therefore keep counts verbatim (never lose a non-zero
+first bucket). Removing a leading zero merges the first two buckets; adding
+one prepends an empty bucket. Each point carries its own explicit bounds from
+parsing, and points whose bounds conflict with the metric metadata are
+rejected through partial success (for existing metrics the stored boundaries
+are the validation target, even when the incompatible point arrives first).
+Repeated conflicts are deduplicated and response diagnostics are bounded.
+Do not normalize counts at parse time or compare raw boundary vectors with
+`=`.
+
 ## API error conventions
 
 A missing or unknown field is a validation error — return 400 and let

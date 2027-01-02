@@ -7,15 +7,28 @@
 (ns o11ylite.integration.otel-grpc-metric-test
   (:require
     [clojure.test :refer [deftest is testing use-fixtures]]
+    [com.brunobonacci.mulog.core :as mulog.core]
     [next.jdbc :as jdbc]
     [jsonista.core :as json]
     [o11ylite.components.blocked-fields :as blocked-fields]
-    [o11ylite.test-helpers :as h]))
+    [o11ylite.store.metrics.metadata :as metadata]
+    [o11ylite.test-helpers :as h])
+  (:import
+    [io.opentelemetry.proto.metrics.v1 ExponentialHistogram Metric]))
 
 ;; Use a partial system rooted at the gRPC server so the scheduler doesn't
 ;; race with ingestion. :server/otel-grpc pulls in all required ingestion
 ;; components transitively but not :scheduler/*.
 (use-fixtures :each (h/with-partial-system [:server/otel-grpc]))
+
+;; ---------------------------------------------------------
+;; Helpers
+
+(defn- array->vec
+  [value]
+  (if (instance? org.duckdb.DuckDBArray value)
+    (vec (.getArray ^org.duckdb.DuckDBArray value))
+    (vec value)))
 
 ;; ---------------------------------------------------------
 ;; Tests
@@ -596,13 +609,17 @@
                             :unit "ms"
                             :data-points [{:value 100}]})]})
           ;; Second export: try to change unit to "s" (should be rejected)
-          response (h/export-metrics!
-                     {:service-name service-name
-                      :meter-name "test-meter"
-                      :metrics [(h/build-gauge-metric
-                                  {:name metric-name
-                                   :unit "s"
-                                   :data-points [{:value 0.1}]})]})
+          events (atom [])
+          response (with-redefs [mulog.core/log*
+                                 (fn [_ event-name pairs]
+                                   (swap! events conj [event-name (apply hash-map pairs)]))]
+                     (h/export-metrics!
+                       {:service-name service-name
+                        :meter-name "test-meter"
+                        :metrics [(h/build-gauge-metric
+                                    {:name metric-name
+                                     :unit "s"
+                                     :data-points [{:value 0.1}]})]}))
           duckdb (:db/duckdb-reader h/*system*)
           rows (jdbc/execute! duckdb
                               ["SELECT value FROM o11ylite.metrics WHERE name = ?"
@@ -611,7 +628,800 @@
       (is (= 1 (-> response .getPartialSuccess .getRejectedDataPoints)))
       ;; Only first data point should be persisted
       (is (= 1 (count rows)))
-      (is (= 100.0 (:value (first rows)))))))
+      (is (= 100.0 (:value (first rows))))
+      (is (some (fn [[event-name data]]
+                  (and (= :o11ylite.store.metrics.ingest/data-points-rejected
+                          event-name)
+                       (= 1 (:o11ylite.ingest.rejected_count data))
+                       (= [metric-name] (:o11ylite.ingest.metric_names data))))
+                @events)
+          "ingest logs a wide event for partial-success rejections"))))
+
+(deftest large-metric-export-over-grpc-default-limit-test
+  (testing "requests larger than the gRPC 4 MiB default are accepted"
+    (let [huge-description (apply str (repeat (* 5 1024 1024) "x"))
+          metric (-> (Metric/newBuilder)
+                     (.setName "large.unsupported")
+                     (.setDescription huge-description)
+                     (.setExponentialHistogram
+                       ^ExponentialHistogram
+                       (.build (ExponentialHistogram/newBuilder)))
+                     (.build))
+          request-map {:service-name "large-message-service"
+                       :meter-name "large-meter"
+                       :metrics [metric]}
+          request (h/build-metrics-request request-map)
+          response (h/export-metrics! request-map)]
+      (is (> (.getSerializedSize request) (* 4 1024 1024)))
+      (is (= 0 (-> response .getPartialSuccess .getRejectedDataPoints))))))
+
+(deftest histogram-leading-zero-boundaries-compatible-test
+  (let [sqlite (:db/sqlite h/*system*)
+        duckdb (:db/duckdb-reader h/*system*)
+        sdk-boundaries [0.005 0.01]
+        obi-boundaries [0.0 0.005 0.01]]
+    (testing "OBI leading-zero boundaries are accepted after an SDK registers without it"
+      (let [metric-name "histogram.compat.sdk-first"
+            base-time 1000000000000000000
+            first-response
+            (h/export-metrics!
+              {:service-name "compat-service"
+               :meter-name "compat-meter"
+               :metrics [(h/build-histogram-metric
+                           {:name metric-name
+                            :unit "s"
+                            :temporality :cumulative
+                            :boundaries sdk-boundaries
+                            :data-points [{:bucket-counts [1 2 3]
+                                           :count 6
+                                           :sum 0.5
+                                           :time-ns base-time
+                                           :attributes {"http.route" "/sdk-first"}}]})]})
+            second-response
+            (h/export-metrics!
+              {:service-name "compat-service"
+               :meter-name "compat-meter"
+               :metrics [(h/build-histogram-metric
+                           {:name metric-name
+                            :unit "s"
+                            :temporality :cumulative
+                            :boundaries obi-boundaries
+                            :data-points [{:bucket-counts [0 4 5 6]
+                                           :count 15
+                                           :sum 1.2
+                                           :time-ns (+ base-time 10000000000)
+                                           :attributes {"http.route" "/sdk-first"}}]})]})
+            meta-row (jdbc/execute-one!
+                       sqlite
+                       ["SELECT hist_boundaries FROM metrics_metadata WHERE name = ?"
+                        metric-name])
+            row (jdbc/execute-one!
+                  duckdb
+                  ["SELECT len(\"hist.counts\") AS bucket_count,
+                           \"hist.count\" AS count,
+                           \"hist.sum\" AS sum
+                    FROM o11ylite.metrics WHERE name = ?"
+                   metric-name])]
+        (is (= 0 (-> first-response .getPartialSuccess .getRejectedDataPoints)))
+        (is (= 0 (-> second-response .getPartialSuccess .getRejectedDataPoints))
+            "OBI point is not rejected as an immutable-field conflict")
+        (is (= (mapv double sdk-boundaries)
+               (json/read-value (:metrics_metadata/hist_boundaries meta-row))))
+        (is (= 3 (:bucket_count row))
+            "stored counts match metadata boundaries after merging the leading zero bucket")
+        (is (= 9 (:count row)))
+        (is (< (Math/abs (- (:sum row) 0.7)) 1e-9))))
+
+    (testing "an SDK point is accepted after OBI registers first with a leading zero"
+      (let [metric-name "histogram.compat.obi-first"
+            base-time 1000000000000000000
+            first-response
+            (h/export-metrics!
+              {:service-name "compat-service"
+               :meter-name "compat-meter"
+               :metrics [(h/build-histogram-metric
+                           {:name metric-name
+                            :unit "s"
+                            :temporality :cumulative
+                            :boundaries obi-boundaries
+                            :data-points [{:bucket-counts [0 1 2 3]
+                                           :count 6
+                                           :sum 0.5
+                                           :time-ns base-time
+                                           :attributes {"http.route" "/obi-first"}}]})]})
+            second-response
+            (h/export-metrics!
+              {:service-name "compat-service"
+               :meter-name "compat-meter"
+               :metrics [(h/build-histogram-metric
+                           {:name metric-name
+                            :unit "s"
+                            :temporality :cumulative
+                            :boundaries sdk-boundaries
+                            :data-points [{:bucket-counts [4 5 6]
+                                           :count 15
+                                           :sum 1.2
+                                           :time-ns (+ base-time 10000000000)
+                                           :attributes {"http.route" "/obi-first"}}]})]})
+            meta-row (jdbc/execute-one!
+                       sqlite
+                       ["SELECT hist_boundaries FROM metrics_metadata WHERE name = ?"
+                        metric-name])
+            row (jdbc/execute-one!
+                  duckdb
+                  ["SELECT len(\"hist.counts\") AS bucket_count,
+                           \"hist.count\" AS count
+                    FROM o11ylite.metrics WHERE name = ?"
+                   metric-name])]
+        (is (= 0 (-> first-response .getPartialSuccess .getRejectedDataPoints)))
+        (is (= 0 (-> second-response .getPartialSuccess .getRejectedDataPoints)))
+        (is (= (mapv double sdk-boundaries)
+               (json/read-value (:metrics_metadata/hist_boundaries meta-row))))
+        (is (= 3 (:bucket_count row)))
+        (is (= 9 (:count row)))))
+
+    (testing "legacy leading-zero metadata accepts canonical points and keeps its layout"
+      (let [metric-name "histogram.compat.legacy-leading-zero"]
+        (metadata/upsert-metrics!
+          sqlite
+          {metric-name {:description "Legacy histogram"
+                        :unit "s"
+                        :metric_type :histogram
+                        :temporality :delta
+                        :attributes #{"attr.http.route"}
+                        :hist_boundaries obi-boundaries}})
+        (let [response
+              (h/export-metrics!
+                {:service-name "compat-service"
+                 :meter-name "compat-meter"
+                 :metrics [(h/build-histogram-metric
+                             {:name metric-name
+                              :unit "s"
+                              :temporality :delta
+                              :boundaries sdk-boundaries
+                              :data-points [{:bucket-counts [1 2 3]
+                                             :count 6
+                                             :sum 0.5
+                                             :attributes {"http.route" "/legacy"}}]})]})
+              meta-row (jdbc/execute-one!
+                         sqlite
+                         ["SELECT hist_boundaries FROM metrics_metadata WHERE name = ?"
+                          metric-name])
+              row (jdbc/execute-one!
+                    duckdb
+                    ["SELECT len(\"hist.counts\") AS bucket_count
+                      FROM o11ylite.metrics WHERE name = ?"
+                     metric-name])]
+          (is (= 0 (-> response .getPartialSuccess .getRejectedDataPoints)))
+          (is (= (mapv double obi-boundaries)
+                 (json/read-value (:metrics_metadata/hist_boundaries meta-row))))
+          (is (= 4 (:bucket_count row))
+              "counts are expanded to the legacy leading-zero layout"))))
+
+    (testing "legacy leading-zero metadata preserves counts sent in the same layout"
+      (let [metric-name "histogram.compat.legacy-same-layout"
+            legacy-boundaries [0.0 5.0 10.0]]
+        (metadata/upsert-metrics!
+          sqlite
+          {metric-name {:description "Legacy histogram same layout"
+                        :unit "s"
+                        :metric_type :histogram
+                        :temporality :delta
+                        :attributes #{"attr.http.route"}
+                        :hist_boundaries legacy-boundaries}})
+        (let [response
+              (h/export-metrics!
+                {:service-name "compat-service"
+                 :meter-name "compat-meter"
+                 :metrics [(h/build-histogram-metric
+                             {:name metric-name
+                              :unit "s"
+                              :temporality :delta
+                              :boundaries legacy-boundaries
+                              :data-points [{:bucket-counts [2 3 4 1]
+                                             :count 10
+                                             :sum 25.0
+                                             :attributes {"http.route" "/legacy-same"}}]})]})
+              row (jdbc/execute-one!
+                    duckdb
+                    ["SELECT \"hist.counts\" AS counts
+                      FROM o11ylite.metrics WHERE name = ?"
+                     metric-name])]
+          (is (= 0 (-> response .getPartialSuccess .getRejectedDataPoints)))
+          (is (= [2 3 4 1] (array->vec (:counts row)))
+              "first bucket observations are not lost when layouts match"))))))
+
+(deftest histogram-cumulative-layout-switch-test
+  (testing "a cumulative series switching to canonical boundaries computes delta in the common layout"
+    (let [sqlite (:db/sqlite h/*system*)
+          duckdb (:db/duckdb-reader h/*system*)
+          metric-name "histogram.compat.cumulative-switch"
+          legacy-boundaries [0.0 5.0 10.0]
+          canonical-boundaries [5.0 10.0]
+          base-time 1000000000000000000]
+      (metadata/upsert-metrics!
+        sqlite
+        {metric-name {:description "Cumulative layout switch"
+                      :unit "s"
+                      :metric_type :histogram
+                      :temporality :cumulative
+                      :attributes #{"attr.http.route"}
+                      :hist_boundaries legacy-boundaries}})
+      (let [first-response
+            (h/export-metrics!
+              {:service-name "compat-service"
+               :meter-name "compat-meter"
+               :metrics [(h/build-histogram-metric
+                           {:name metric-name
+                            :unit "s"
+                            :temporality :cumulative
+                            :boundaries legacy-boundaries
+                            :data-points [{:bucket-counts [2 3 4 1]
+                                           :count 10
+                                           :sum 20.0
+                                           :time-ns base-time
+                                           :attributes {"http.route" "/switch"}}]})]})
+            second-response
+            (h/export-metrics!
+              {:service-name "compat-service"
+               :meter-name "compat-meter"
+               :metrics [(h/build-histogram-metric
+                           {:name metric-name
+                            :unit "s"
+                            :temporality :cumulative
+                            :boundaries canonical-boundaries
+                            :data-points [{:bucket-counts [6 4 1]
+                                           :count 11
+                                           :sum 21.0
+                                           :time-ns (+ base-time 10000000000)
+                                           :attributes {"http.route" "/switch"}}]})]})
+            rows (jdbc/execute!
+                   duckdb
+                   ["SELECT \"hist.counts\" AS counts,
+                            \"hist.count\" AS count,
+                            \"hist.sum\" AS sum
+                     FROM o11ylite.metrics WHERE name = ?"
+                    metric-name])
+            row (first rows)
+            meta-row (jdbc/execute-one!
+                       sqlite
+                       ["SELECT hist_boundaries FROM metrics_metadata WHERE name = ?"
+                        metric-name])]
+        (is (= 0 (-> first-response .getPartialSuccess .getRejectedDataPoints)))
+        (is (= 0 (-> second-response .getPartialSuccess .getRejectedDataPoints)))
+        (is (= 1 (count rows)) "only the one new observation is persisted")
+        (is (= [0 1 0 0] (array->vec (:counts row)))
+            "delta computed in canonical layout, then expanded for legacy storage")
+        (is (= 1 (:count row)))
+        (is (< (Math/abs (- (:sum row) 1.0)) 1e-9))
+        (is (= legacy-boundaries
+               (json/read-value (:metrics_metadata/hist_boundaries meta-row))))))))
+
+(deftest histogram-cumulative-same-layout-test
+  (testing "consecutive cumulative samples in the same legacy layout preserve its first bucket"
+    (let [sqlite (:db/sqlite h/*system*)
+          duckdb (:db/duckdb-reader h/*system*)
+          metric-name "histogram.compat.cumulative-same-layout"
+          legacy-boundaries [0.0 5.0 10.0]
+          base-time 1000000000000000000]
+      (metadata/upsert-metrics!
+        sqlite
+        {metric-name {:description "Cumulative same layout"
+                      :unit "s"
+                      :metric_type :histogram
+                      :temporality :cumulative
+                      :attributes #{"attr.http.route"}
+                      :hist_boundaries legacy-boundaries}})
+      (let [first-response
+            (h/export-metrics!
+              {:service-name "compat-service"
+               :meter-name "compat-meter"
+               :metrics [(h/build-histogram-metric
+                           {:name metric-name
+                            :unit "s"
+                            :temporality :cumulative
+                            :boundaries legacy-boundaries
+                            :data-points [{:bucket-counts [2 3 4 1]
+                                           :count 10
+                                           :sum 20.0
+                                           :time-ns base-time
+                                           :attributes {"http.route" "/same"}}]})]})
+            second-response
+            (h/export-metrics!
+              {:service-name "compat-service"
+               :meter-name "compat-meter"
+               :metrics [(h/build-histogram-metric
+                           {:name metric-name
+                            :unit "s"
+                            :temporality :cumulative
+                            :boundaries legacy-boundaries
+                            :data-points [{:bucket-counts [3 3 4 1]
+                                           :count 11
+                                           :sum 20.5
+                                           :time-ns (+ base-time 10000000000)
+                                           :attributes {"http.route" "/same"}}]})]})
+            rows (jdbc/execute!
+                   duckdb
+                   ["SELECT \"hist.counts\" AS counts,
+                            \"hist.count\" AS count,
+                            \"hist.sum\" AS sum
+                     FROM o11ylite.metrics WHERE name = ?"
+                    metric-name])
+            row (first rows)]
+        (is (= 0 (-> first-response .getPartialSuccess .getRejectedDataPoints)))
+        (is (= 0 (-> second-response .getPartialSuccess .getRejectedDataPoints)))
+        (is (= 1 (count rows)))
+        (is (= [1 0 0 0] (array->vec (:counts row)))
+            "zero-bucket delta survives when layouts match")
+        (is (= 1 (:count row)))
+        (is (< (Math/abs (- (:sum row) 0.5)) 1e-9))))))
+
+(deftest histogram-per-point-boundaries-test
+  (testing "one histogram metric can contain data points with different boundary layouts"
+    (let [duckdb (:db/duckdb-reader h/*system*)
+          metric-name "histogram.compat.per-point-boundaries"
+          response
+          (h/export-metrics!
+            {:service-name "compat-service"
+             :meter-name "compat-meter"
+             :metrics [(h/build-histogram-metric
+                         {:name metric-name
+                          :unit "s"
+                          :temporality :delta
+                          :boundaries [5.0 10.0]
+                          :data-points
+                          [{:boundaries [0.0 5.0 10.0]
+                            :bucket-counts [2 3 4 1]
+                            :count 10
+                            :sum 25.0
+                            :attributes {"http.route" "/leading-zero"}}
+                           {:boundaries [5.0 10.0]
+                            :bucket-counts [2 4 1]
+                            :count 7
+                            :sum 15.0
+                            :attributes {"http.route" "/canonical"}}]})]})
+          rows (jdbc/execute!
+                 duckdb
+                 ["SELECT \"attr.http.route\" AS route,
+                          \"hist.counts\" AS counts,
+                          len(\"hist.counts\") AS bucket_count
+                   FROM o11ylite.metrics WHERE name = ?"
+                  metric-name])
+          by-route (into {} (map (juxt :route identity)) rows)
+          meta-row (jdbc/execute-one!
+                     (:db/sqlite h/*system*)
+                     ["SELECT hist_boundaries FROM metrics_metadata WHERE name = ?"
+                      metric-name])]
+      (is (= 0 (-> response .getPartialSuccess .getRejectedDataPoints)))
+      (is (= 2 (count rows)))
+      (is (= [5 4 1] (array->vec (:counts (get by-route "/leading-zero")))))
+      (is (= [2 4 1] (array->vec (:counts (get by-route "/canonical")))))
+      (is (= 3 (:bucket_count (get by-route "/leading-zero"))))
+      (is (= 3 (:bucket_count (get by-route "/canonical"))))
+      (is (= [5.0 10.0]
+             (json/read-value (:metrics_metadata/hist_boundaries meta-row)))))))
+
+(deftest histogram-incompatible-per-point-boundaries-test
+  (testing "only histogram points whose boundaries match metadata are persisted"
+    (let [sqlite (:db/sqlite h/*system*)
+          duckdb (:db/duckdb-reader h/*system*)
+          stored-boundaries [5.0 10.0]
+          compatible-point {:boundaries [0.0 5.0 10.0]
+                            :bucket-counts [2 3 4 1]
+                            :count 10
+                            :sum 25.0
+                            :attributes {"http.route" "/compatible"}}
+          incompatible-point {:boundaries [0.0 7.0 10.0]
+                              :bucket-counts [1 2 3 4]
+                              :count 10
+                              :sum 25.0
+                              :attributes {"http.route" "/incompatible"}}]
+      (doseq [[suffix data-points]
+              [["compatible-first" [compatible-point incompatible-point]]
+               ["incompatible-first" [incompatible-point compatible-point]]]]
+        (testing suffix
+          (let [metric-name (str "histogram.compat.incompatible-points." suffix)]
+            (metadata/upsert-metrics!
+              sqlite
+              {metric-name {:description "Incompatible point boundaries"
+                            :unit "s"
+                            :metric_type :histogram
+                            :temporality :delta
+                            :attributes #{"attr.http.route"}
+                            :hist_boundaries stored-boundaries}})
+            (let [response
+                  (h/export-metrics!
+                    {:service-name "compat-service"
+                     :meter-name "compat-meter"
+                     :metrics [(h/build-histogram-metric
+                                 {:name metric-name
+                                  :unit "s"
+                                  :temporality :delta
+                                  :boundaries stored-boundaries
+                                  :data-points data-points})]})
+                  rows (jdbc/execute!
+                         duckdb
+                         ["SELECT \"attr.http.route\" AS route,
+                                  \"hist.counts\" AS counts
+                           FROM o11ylite.metrics WHERE name = ?"
+                          metric-name])
+                  meta-row (jdbc/execute-one!
+                             sqlite
+                             ["SELECT hist_boundaries FROM metrics_metadata
+                               WHERE name = ?"
+                              metric-name])]
+              (is (= 1 (-> response .getPartialSuccess .getRejectedDataPoints)))
+              (is (re-find #"incompatible" (-> response .getPartialSuccess .getErrorMessage)))
+              (is (= 1 (count rows)))
+              (is (= "/compatible" (:route (first rows))))
+              (is (= [5 4 1] (array->vec (:counts (first rows)))))
+              (is (= stored-boundaries
+                     (json/read-value (:metrics_metadata/hist_boundaries meta-row)))))))))))
+
+(deftest histogram-rejection-diagnostics-bounded-test
+  (testing "repeated incompatible-boundary conflicts are deduplicated and bounded"
+    (let [sqlite (:db/sqlite h/*system*)
+          duckdb (:db/duckdb-reader h/*system*)
+          metric-name "histogram.compat.bounded-diagnostics"
+          stored-boundaries [5.0 10.0]
+          data-points (mapv (fn [i]
+                              {:boundaries [0.0 7.0 10.0]
+                               :bucket-counts [1 2 3 4]
+                               :count 10
+                               :sum 25.0
+                               :attributes {"http.route" (str "/bad-" i)}})
+                            (range 60))]
+      (metadata/upsert-metrics!
+        sqlite
+        {metric-name {:description "Bounded diagnostics"
+                      :unit "s"
+                      :metric_type :histogram
+                      :temporality :delta
+                      :attributes #{"attr.http.route"}
+                      :hist_boundaries stored-boundaries}})
+      (let [response
+            (h/export-metrics!
+              {:service-name "compat-service"
+               :meter-name "compat-meter"
+               :metrics [(h/build-histogram-metric
+                           {:name metric-name
+                            :unit "s"
+                            :temporality :delta
+                            :boundaries stored-boundaries
+                            :data-points data-points})]})
+            message (-> response .getPartialSuccess .getErrorMessage)]
+        (is (= 60 (-> response .getPartialSuccess .getRejectedDataPoints)))
+        (is (<= (count message) 2048))
+        (is (= 1 (count (re-seq #"data point boundaries" message)))
+            "identical metric/layout conflicts are reported once")
+        (is (zero? (count (jdbc/execute!
+                            duckdb
+                            ["SELECT name FROM o11ylite.metrics WHERE name = ?"
+                             metric-name]))))))))
+
+(deftest histogram-boundary-validation-before-dedupe-test
+  (testing "boundary validation runs before deduplication for both timestamp orders"
+    (let [sqlite (:db/sqlite h/*system*)
+          duckdb (:db/duckdb-reader h/*system*)
+          stored-boundaries [5.0 10.0]
+          base-time 1000000000000000000]
+      (doseq [[suffix old-point new-point]
+              [["compatible-older"
+                {:boundaries [5.0 10.0]
+                 :bucket-counts [2 4 1]
+                 :count 7
+                 :sum 15.0
+                 :time-ns base-time
+                 :attributes {"http.route" "/same"}}
+                {:boundaries [0.0 7.0 10.0]
+                 :bucket-counts [1 2 3 4]
+                 :count 10
+                 :sum 25.0
+                 :time-ns (+ base-time 10000000000)
+                 :attributes {"http.route" "/same"}}]
+               ["incompatible-older"
+                {:boundaries [0.0 7.0 10.0]
+                 :bucket-counts [1 2 3 4]
+                 :count 10
+                 :sum 25.0
+                 :time-ns base-time
+                 :attributes {"http.route" "/same"}}
+                {:boundaries [5.0 10.0]
+                 :bucket-counts [2 4 1]
+                 :count 7
+                 :sum 15.0
+                 :time-ns (+ base-time 10000000000)
+                 :attributes {"http.route" "/same"}}]]]
+        (testing suffix
+          (let [metric-name (str "histogram.compat.boundary-before-dedupe." suffix)]
+            (metadata/upsert-metrics!
+              sqlite
+              {metric-name {:description "Stored description"
+                            :unit "s"
+                            :metric_type :histogram
+                            :temporality :delta
+                            :attributes #{"attr.http.route"}
+                            :hist_boundaries stored-boundaries}})
+            (let [response
+                  (h/export-metrics!
+                    {:service-name "compat-service"
+                     :meter-name "compat-meter"
+                     :metrics [(h/build-histogram-metric
+                                 {:name metric-name
+                                  :unit "s"
+                                  :temporality :delta
+                                  :boundaries stored-boundaries
+                                  :data-points [old-point new-point]})]})
+                  rows (jdbc/execute!
+                         duckdb
+                         ["SELECT \"hist.counts\" AS counts
+                           FROM o11ylite.metrics WHERE name = ?"
+                          metric-name])]
+              (is (= 1 (-> response .getPartialSuccess .getRejectedDataPoints)))
+              (is (= 1 (count rows)))
+              (is (= [2 4 1] (array->vec (:counts (first rows))))))))))))
+
+(deftest rejected-histogram-metadata-does-not-mutate-test
+  (testing "a rejected histogram in a mixed export does not overwrite its metadata"
+    (let [sqlite (:db/sqlite h/*system*)
+          duckdb (:db/duckdb-reader h/*system*)
+          hist-name "histogram.compat.rejected-metadata"
+          gauge-name "gauge.compat.mixed-export"
+          stored-boundaries [5.0 10.0]]
+      (metadata/upsert-metrics!
+        sqlite
+        {hist-name {:description "Original description"
+                    :unit "s"
+                    :metric_type :histogram
+                    :temporality :delta
+                    :attributes #{"attr.http.route"}
+                    :hist_boundaries stored-boundaries}})
+      (let [response
+            (h/export-metrics!
+              {:service-name "compat-service"
+               :meter-name "compat-meter"
+               :metrics
+               [(h/build-gauge-metric
+                  {:name gauge-name
+                   :description "Valid gauge"
+                   :unit "1"
+                   :data-points [{:value 42.0}]})
+                (h/build-histogram-metric
+                  {:name hist-name
+                   :description "Attempted overwrite"
+                   :unit "s"
+                   :temporality :delta
+                   :boundaries stored-boundaries
+                   :data-points
+                   [{:boundaries [0.0 7.0 10.0]
+                     :bucket-counts [1 2 3 4]
+                     :count 10
+                     :sum 25.0
+                     :attributes {"http.route" "/bad"
+                                  "error.type" "timeout"}}]})]})
+            hist-meta (jdbc/execute-one!
+                        sqlite
+                        ["SELECT description, attributes, hist_boundaries
+                          FROM metrics_metadata WHERE name = ?"
+                         hist-name])
+            hist-rows (jdbc/execute!
+                        duckdb
+                        ["SELECT name FROM o11ylite.metrics WHERE name = ?"
+                         hist-name])
+            gauge-rows (jdbc/execute!
+                         duckdb
+                         ["SELECT name FROM o11ylite.metrics WHERE name = ?"
+                          gauge-name])]
+        (is (= 1 (-> response .getPartialSuccess .getRejectedDataPoints)))
+        (is (= "Original description" (:metrics_metadata/description hist-meta)))
+        (is (= #{"attr.http.route"}
+               (set (json/read-value (:metrics_metadata/attributes hist-meta)))))
+        (is (= stored-boundaries
+               (json/read-value (:metrics_metadata/hist_boundaries hist-meta))))
+        (is (zero? (count hist-rows)))
+        (is (= 1 (count gauge-rows))))))
+
+  (testing "a partially rejected histogram only adds attributes from accepted points"
+    (let [sqlite (:db/sqlite h/*system*)
+          duckdb (:db/duckdb-reader h/*system*)
+          hist-name "histogram.compat.partial-metadata"
+          stored-boundaries [5.0 10.0]]
+      (metadata/upsert-metrics!
+        sqlite
+        {hist-name {:description "Partial original"
+                    :unit "s"
+                    :metric_type :histogram
+                    :temporality :delta
+                    :attributes #{"attr.http.route"}
+                    :hist_boundaries stored-boundaries}})
+      (let [response
+            (h/export-metrics!
+              {:service-name "compat-service"
+               :meter-name "compat-meter"
+               :metrics
+               [(h/build-histogram-metric
+                  {:name hist-name
+                   :unit "s"
+                   :temporality :delta
+                   :boundaries stored-boundaries
+                   :data-points
+                   [{:boundaries [0.0 5.0 10.0]
+                     :bucket-counts [2 3 4 1]
+                     :count 10
+                     :sum 25.0
+                     :attributes {"http.route" "/good"
+                                  "http.method" "GET"}}
+                    {:boundaries [0.0 7.0 10.0]
+                     :bucket-counts [1 2 3 4]
+                     :count 10
+                     :sum 25.0
+                     :attributes {"http.route" "/bad"
+                                  "error.type" "timeout"}}]})]})
+            hist-meta (jdbc/execute-one!
+                        sqlite
+                        ["SELECT attributes FROM metrics_metadata WHERE name = ?"
+                         hist-name])
+            attrs (set (json/read-value (:metrics_metadata/attributes hist-meta)))
+            rows (jdbc/execute!
+                   duckdb
+                   ["SELECT \"attr.http.route\" AS route
+                     FROM o11ylite.metrics WHERE name = ?"
+                    hist-name])]
+        (is (= 1 (-> response .getPartialSuccess .getRejectedDataPoints)))
+        (is (contains? attrs "attr.http.method"))
+        (is (not (contains? attrs "attr.error.type")))
+        (is (= ["/good"] (mapv :route rows))))))
+
+  (testing "a rejected same-name metric entry does not supply the stored description"
+    (let [sqlite (:db/sqlite h/*system*)
+          duckdb (:db/duckdb-reader h/*system*)
+          hist-name "histogram.compat.same-name-descriptions"
+          stored-boundaries [5.0 10.0]]
+      (metadata/upsert-metrics!
+        sqlite
+        {hist-name {:description "Stored description"
+                    :unit "s"
+                    :metric_type :histogram
+                    :temporality :delta
+                    :attributes #{"attr.http.route"}
+                    :hist_boundaries stored-boundaries}})
+      (let [response
+            (h/export-metrics!
+              {:service-name "compat-service"
+               :meter-name "compat-meter"
+               :metrics
+               [(h/build-histogram-metric
+                  {:name hist-name
+                   :description "Accepted description"
+                   :unit "s"
+                   :temporality :delta
+                   :boundaries stored-boundaries
+                   :data-points
+                   [{:boundaries [5.0 10.0]
+                     :bucket-counts [2 4 1]
+                     :count 7
+                     :sum 15.0
+                     :attributes {"http.route" "/good"}}]})
+                (h/build-histogram-metric
+                  {:name hist-name
+                   :description "Rejected description"
+                   :unit "s"
+                   :temporality :delta
+                   :boundaries stored-boundaries
+                   :data-points
+                   [{:boundaries [0.0 7.0 10.0]
+                     :bucket-counts [1 2 3 4]
+                     :count 10
+                     :sum 25.0
+                     :attributes {"http.route" "/bad"}}]})]})
+            hist-meta (jdbc/execute-one!
+                        sqlite
+                        ["SELECT description FROM metrics_metadata WHERE name = ?"
+                         hist-name])
+            rows (jdbc/execute!
+                   duckdb
+                   ["SELECT \"attr.http.route\" AS route,
+                            \"hist.counts\" AS counts
+                     FROM o11ylite.metrics WHERE name = ?"
+                    hist-name])]
+        (is (= 1 (-> response .getPartialSuccess .getRejectedDataPoints)))
+        (is (= "Stored description" (:metrics_metadata/description hist-meta)))
+        (is (= 1 (count rows)))
+        (is (= "/good" (:route (first rows))))
+        (is (= [2 4 1] (array->vec (:counts (first rows)))))))))
+
+(deftest histogram-same-name-mixed-temporality-rejected-test
+  (testing "conflicting same-name entries with different temporalities are rejected before normalization"
+    (let [sqlite (:db/sqlite h/*system*)
+          duckdb (:db/duckdb-reader h/*system*)
+          metric-name "histogram.compat.mixed-temporality"
+          stored-boundaries [5.0 10.0]]
+      (metadata/upsert-metrics!
+        sqlite
+        {metric-name {:description "Stored delta"
+                      :unit "s"
+                      :metric_type :histogram
+                      :temporality :delta
+                      :attributes #{"attr.http.route"}
+                      :hist_boundaries stored-boundaries}})
+      (let [response
+            (h/export-metrics!
+              {:service-name "compat-service"
+               :meter-name "compat-meter"
+               :metrics
+               [(h/build-histogram-metric
+                  {:name metric-name
+                   :description "Cumulative entry"
+                   :unit "s"
+                   :temporality :cumulative
+                   :boundaries stored-boundaries
+                   :data-points
+                   [{:bucket-counts [1 2 3]
+                     :count 6
+                     :sum 0.5
+                     :attributes {"http.route" "/a"}}]})
+                (h/build-histogram-metric
+                  {:name metric-name
+                   :description "Delta entry"
+                   :unit "s"
+                   :temporality :delta
+                   :boundaries [7.0 10.0]
+                   :data-points
+                   [{:bucket-counts [1 2 3]
+                     :count 6
+                     :sum 0.5
+                     :attributes {"http.route" "/b"}}]})]})
+            rows (jdbc/execute!
+                   duckdb
+                   ["SELECT name FROM o11ylite.metrics WHERE name = ?"
+                    metric-name])
+            meta-row (jdbc/execute-one!
+                       sqlite
+                       ["SELECT description, hist_boundaries
+                         FROM metrics_metadata WHERE name = ?"
+                        metric-name])]
+        (is (= 2 (-> response .getPartialSuccess .getRejectedDataPoints)))
+        (is (re-find #"conflicting same-name"
+                     (-> response .getPartialSuccess .getErrorMessage)))
+        (is (zero? (count rows)))
+        (is (= "Stored delta" (:metrics_metadata/description meta-row)))
+        (is (= stored-boundaries
+               (json/read-value (:metrics_metadata/hist_boundaries meta-row))))))))
+
+(deftest same-name-conflict-rejection-count-test
+  (testing "metric-wide conflicts reject every original point before deduplication"
+    (let [sqlite (:db/sqlite h/*system*)
+          duckdb (:db/duckdb-reader h/*system*)
+          metric-name "gauge.compat.same-name-unit-conflict-count"
+          response
+          (h/export-metrics!
+            {:service-name "compat-service"
+             :meter-name "compat-meter"
+             :metrics
+             [(h/build-gauge-metric
+                {:name metric-name
+                 :unit "ms"
+                 :data-points [{:value 1.0
+                                :attributes {"host" "a"}}]})
+              (h/build-gauge-metric
+                {:name metric-name
+                 :unit "s"
+                 :data-points [{:value 2.0
+                                :attributes {"host" "a"}}]})]})
+          rows (jdbc/execute!
+                 duckdb
+                 ["SELECT name FROM o11ylite.metrics WHERE name = ?"
+                  metric-name])
+          meta-rows (jdbc/execute!
+                      sqlite
+                      ["SELECT name FROM metrics_metadata WHERE name = ?"
+                       metric-name])]
+      (is (= 2 (-> response .getPartialSuccess .getRejectedDataPoints))
+          "both same-series points are counted as rejected")
+      (is (re-find #"conflicting same-name"
+                   (-> response .getPartialSuccess .getErrorMessage)))
+      (is (zero? (count rows)))
+      (is (zero? (count meta-rows))))))
 
 ;; ---------------------------------------------------------
 ;; Blocked Field Tests

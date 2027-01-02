@@ -70,10 +70,16 @@
 
 (defmethod ig/init-key :server/otel-grpc
   [_ {:keys [core-config duckdb blocked-fields event-batcher id-generator metric-batcher metric-normalizer sqlite api-key-cache]}]
-  (let [port (:otel-grpc-port core-config)]
-    (mulog/log ::otel-grpc-server-starting :server.port port)
+  (let [port (:otel-grpc-port core-config)
+        max-message-mib (max 1 (long (:otel-grpc-max-message-size-mib core-config 32)))
+        max-message-bytes (int (min (* max-message-mib 1024 1024)
+                                    Integer/MAX_VALUE))]
+    (mulog/log ::otel-grpc-server-starting
+               :server.port port
+               :o11ylite.otel_grpc.max_inbound_message_bytes max-message-bytes)
     (let [executor (Executors/newVirtualThreadPerTaskExecutor)
           server (-> (ServerBuilder/forPort port)
+                     (.maxInboundMessageSize max-message-bytes)
                      (.executor executor)
                      (.intercept (-create-auth-interceptor api-key-cache))
                      (.addService (trace/create-service duckdb blocked-fields event-batcher id-generator))

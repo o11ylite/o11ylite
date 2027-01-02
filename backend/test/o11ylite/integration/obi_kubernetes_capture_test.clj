@@ -68,7 +68,7 @@
                                            FROM metrics_metadata ORDER BY name"])
             metrics-by-name (into {} (map (juxt :metrics_metadata/name identity)) metadata-rows)
             duration-meta (get metrics-by-name "http.server.request.duration")
-            expected-boundaries [0.0 0.005 0.01 0.025 0.05 0.075 0.1 0.25 0.5 0.75 1.0 2.5 5.0 7.5 10.0]]
+            expected-boundaries [0.005 0.01 0.025 0.05 0.075 0.1 0.25 0.5 0.75 1.0 2.5 5.0 7.5 10.0]]
         (is (= #{"http.server.request.duration"
                  "http.server.request.body.size"
                  "http.server.response.body.size"
@@ -92,7 +92,7 @@
           (is (= 5 (count rows)))
           (is (= #{"edge" "api"} services))
           (is (= 29 (:hist.count edge-items-row)))
-          (is (= 16 (count (array->vec (:hist.counts edge-items-row)))))
+          (is (= 15 (count (array->vec (:hist.counts edge-items-row)))))
           (is (= 29 (reduce + (array->vec (:hist.counts edge-items-row)))))
           (is (< (Math/abs (- (:hist.sum edge-items-row) 0.008686908000000002)) 1e-9))
           (is (= "GET" (:attr.http.request.method edge-items-row)))

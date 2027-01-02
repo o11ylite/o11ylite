@@ -13,6 +13,7 @@
 (ns o11ylite.otel-grpc.metric-proto
   (:require
     [clojure.string :as str]
+    [o11ylite.store.metrics.histogram :as histogram]
     [o11ylite.otel-grpc.proto :as proto])
   (:import
     [io.opentelemetry.proto.resource.v1 Resource]
@@ -191,7 +192,7 @@
 
 (defn- -histogram-data-point->map
   "Convert a HistogramDataPoint to a data point map."
-  [^HistogramDataPoint dp metric-name resource-attrs scope-name scope-version service-name observed-time]
+  [^HistogramDataPoint dp raw-boundaries metric-name resource-attrs scope-name scope-version service-name observed-time]
   (let [dp-attrs (-extract-string-attributes (.getAttributesList dp))
         prefixed-attrs (-prefix-string-attributes resource-attrs dp-attrs)]
     (merge
@@ -211,15 +212,24 @@
        :scope.name scope-name
        :scope.version scope-version
        :meta.observed_time observed-time}
+      {histogram/raw-boundaries-key raw-boundaries}
       prefixed-attrs)))
+
+(defn- -histogram-explicit-boundaries
+  "Extract raw explicit boundaries from the first data point of a histogram."
+  [^Histogram histogram]
+  (let [data-points (.getDataPointsList histogram)]
+    (when (seq data-points)
+      (vec (.getExplicitBoundsList ^HistogramDataPoint (first data-points))))))
 
 (defn- -histogram->data-points
   "Convert Histogram metric to sequence of data point maps."
   [^Metric metric resource-attrs scope-name scope-version service-name observed-time]
   (let [metric-name (.getName metric)
-        ^Histogram histogram (.getHistogram metric)]
-    (for [^HistogramDataPoint dp (.getDataPointsList histogram)]
-      (-histogram-data-point->map dp metric-name resource-attrs scope-name scope-version service-name observed-time))))
+        ^Histogram h (.getHistogram metric)]
+    (for [^HistogramDataPoint dp (.getDataPointsList h)]
+      (let [raw-boundaries (vec (.getExplicitBoundsList dp))]
+        (-histogram-data-point->map dp raw-boundaries metric-name resource-attrs scope-name scope-version service-name observed-time)))))
 
 (defn- -histogram->metadata
   "Extract metadata from a Histogram metric.
@@ -281,22 +291,54 @@
 ;; ---------------------------------------------------------
 ;; Metadata merging
 
+(defn- -entry-immutable-conflicts
+  "Return conflicting same-name entry field names for unit, metric_type, or
+   temporality. Histogram boundaries stay per-point validated."
+  [entries]
+  (let [fields [[:unit "unit"]
+                [:metric_type "metric_type"]
+                [:temporality "temporality"]]]
+    (->> fields
+         (keep (fn [[field label]]
+                 (let [first-val (get (first entries) field)]
+                   (when (some #(not= first-val (get % field))
+                               (rest entries))
+                     label))))
+         vec)))
+
+(defn- -merge-entry-attributes
+  [entries]
+  (reduce (fn [acc entry]
+            (into acc (:attributes entry)))
+          #{}
+          entries))
+
 (defn- -merge-metadata
   "Merge multiple metadata entries into a map keyed by metric name.
-   Attributes are unioned, other fields use last-write-wins.
+   Attributes are unioned, other fields use last-write-wins. Same-name entries
+   with conflicting immutable unit/metric_type/temporality produce a conflict
+   marker that ingest rejects rather than silently choosing one for
+   normalization.
 
    Returns: {metric-name {:description ... :unit ... :metric_type ... :attributes #{...}}}"
   [metadata-seq]
   (->> metadata-seq
        (group-by :name)
        (map (fn [[metric-name entries]]
-              [metric-name
-               (reduce (fn [acc entry]
-                         (-> acc
-                             (merge (dissoc entry :name :attributes))
-                             (update :attributes into (:attributes entry))))
-                       (dissoc (first entries) :name)
-                       (rest entries))]))
+              (let [conflicts (-entry-immutable-conflicts entries)]
+                [metric-name
+                 (if (seq conflicts)
+                   {:name metric-name
+                    :attributes (-merge-entry-attributes entries)
+                    :o11ylite.metric_metadata.conflict
+                    (str "conflicting same-name metric entries differ on "
+                         (str/join ", " conflicts))}
+                   (reduce (fn [acc entry]
+                             (-> acc
+                                 (merge (dissoc entry :name :attributes))
+                                 (update :attributes into (:attributes entry))))
+                           (dissoc (first entries) :name)
+                           (rest entries)))])))
        (into {})))
 
 ;; ---------------------------------------------------------

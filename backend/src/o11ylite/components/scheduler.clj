@@ -176,8 +176,25 @@
        {:interval-ms (minutes->ms daily-maintenance-interval-minutes)
         :description "Daily data retention and DuckLake maintenance"
         :handler (fn []
-                   (ducklake/delete-old-data! duckdb-writer-events duckdb-writer-metrics data-retention-days)
-                   (ducklake/run-checkpoint! duckdb-writer-events duckdb-writer-metrics))}
+                   ;; Run both steps even if one fails so a retention error does
+                   ;; not skip catalog cleanup, and surface both failures to the
+                   ;; scheduler's last_error/span reporting.
+                   (let [delete-error (try
+                                        (ducklake/delete-old-data! duckdb-writer-events duckdb-writer-metrics data-retention-days)
+                                        nil
+                                        (catch Exception e e))
+                         checkpoint-error (try
+                                            (ducklake/run-checkpoint! duckdb-writer-events duckdb-writer-metrics)
+                                            nil
+                                            (catch Exception e e))]
+                     (cond
+                       (and delete-error checkpoint-error)
+                       (do
+                         (.addSuppressed ^Throwable delete-error checkpoint-error)
+                         (throw delete-error))
+
+                       delete-error (throw delete-error)
+                       checkpoint-error (throw checkpoint-error))))}
 
        ;; Telemetry catalog GC: reclaim metrics_metadata rows, events
        ;; columns, and service_metadata rows whose last emitter has been

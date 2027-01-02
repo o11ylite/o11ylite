@@ -22,6 +22,7 @@
     [integrant.core :as ig]
     [com.brunobonacci.mulog :as mulog]
     [o11ylite.components.app-config :as app-config]
+    [o11ylite.store.metrics.histogram :as histogram]
     [o11ylite.store.metrics.series :as series]
     [o11ylite.util.ticker :as ticker]
     [steffan-westcott.clj-otel.api.trace.span :as span])
@@ -69,20 +70,60 @@
   [data-point]
   (contains? data-point :hist.counts))
 
-(defn- -compute-histogram-delta
-  "Compute delta for histogram fields.
-   Returns map with delta values: {:hist.counts [...] :hist.count N :hist.sum X}.
-   
-   Note: Delta values may be negative if a reset occurred. Caller is responsible
-   for reset detection and handling (see o11ylite.store.metrics.temporality)."
-  [current-dp prev-entry]
+(defn- -histogram-boundaries
+  [data-point]
+  (when-let [boundaries (get data-point histogram/raw-boundaries-key)]
+    (mapv double boundaries)))
+
+(defn- -elementwise-histogram-delta
+  [current-dp prev-entry boundaries]
   (let [prev-counts (:hist.counts prev-entry)
         curr-counts (:hist.counts current-dp)
         delta-counts (mapv - curr-counts prev-counts)]
     {:hist.counts delta-counts
      :hist.count (- (:hist.count current-dp) (:hist.count prev-entry))
      :hist.sum (when (and (:hist.sum current-dp) (:hist.sum prev-entry))
-                 (- (:hist.sum current-dp) (:hist.sum prev-entry)))}))
+                 (- (:hist.sum current-dp) (:hist.sum prev-entry)))
+     :boundaries boundaries}))
+
+(defn- -compute-histogram-delta
+  "Compute delta for histogram fields.
+   Returns map with delta values: {:hist.counts [...] :hist.count N
+   :hist.sum X :boundaries [...]}.
+
+   When the previous and current boundary layouts match, the delta is computed
+   in that original layout (preserving a legacy first bucket). When the
+   layouts differ (e.g. exporter switches between leading-zero and canonical),
+   both sides are converted to their common coarser canonical layout before
+   subtracting, and :boundaries reports that layout.
+
+   Note: Delta values may be negative if a reset occurred. Caller is responsible
+   for reset detection and handling (see o11ylite.store.metrics.temporality)."
+  [current-dp prev-entry]
+  (let [curr-boundaries (-histogram-boundaries current-dp)
+        prev-boundaries (:boundaries prev-entry)]
+    (if (or (nil? curr-boundaries)
+            (nil? prev-boundaries)
+            (= curr-boundaries prev-boundaries))
+      (-elementwise-histogram-delta current-dp prev-entry
+                                    (or curr-boundaries prev-boundaries))
+      (if (histogram/boundaries-equivalent? prev-boundaries curr-boundaries)
+        (let [canonical (histogram/normalize-boundaries curr-boundaries)
+              prev-canonical (histogram/convert-counts
+                               prev-boundaries
+                               (:hist.counts prev-entry)
+                               canonical)
+              curr-canonical (histogram/convert-counts
+                               curr-boundaries
+                               (:hist.counts current-dp)
+                               canonical)
+              delta-counts (mapv - curr-canonical prev-canonical)]
+          {:hist.counts delta-counts
+           :hist.count (- (:hist.count current-dp) (:hist.count prev-entry))
+           :hist.sum (when (and (:hist.sum current-dp) (:hist.sum prev-entry))
+                       (- (:hist.sum current-dp) (:hist.sum prev-entry)))
+           :boundaries canonical})
+        nil))))
 
 (defn compute-delta
   "Compute delta value for a cumulative data point (sum or histogram).
@@ -113,6 +154,7 @@
     {:hist.counts (:hist.counts data-point)
      :hist.count (:hist.count data-point)
      :hist.sum (:hist.sum data-point)
+     :boundaries (-histogram-boundaries data-point)
      :last-seen now}
     {:value (:value data-point)
      :last-seen now}))

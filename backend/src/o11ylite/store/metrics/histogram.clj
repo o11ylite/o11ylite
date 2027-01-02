@@ -10,6 +10,70 @@
 (ns o11ylite.store.metrics.histogram)
 
 ;; ---------------------------------------------------------
+;; Boundary Normalization
+
+(def raw-boundaries-key
+  "Internal data-point key carrying the histogram's original explicit
+   boundaries from OTLP parsing until ingest chooses the stored layout."
+  ::raw-boundaries)
+
+(defn normalize-boundaries
+  "Normalize explicit histogram boundaries by dropping a leading zero edge.
+
+   OTel semantic-convention histograms often include 0 as their first explicit
+   boundary while SDKs such as the OTel Java agent omit it. Both describe the
+   same buckets for non-negative measurements. Boundaries are stored and
+   compared in this canonical form."
+  [boundaries]
+  (let [b (mapv double (or boundaries []))]
+    (if (and (> (count b) 1) (zero? (first b)))
+      (subvec b 1)
+      b)))
+
+(defn boundaries-equivalent?
+  "Whether two explicit boundary vectors describe the same buckets modulo a
+   leading zero boundary and numeric representation."
+  [a b]
+  (and (some? a)
+       (some? b)
+       (= (normalize-boundaries a) (normalize-boundaries b))))
+
+(defn convert-counts
+  "Convert bucket counts from `source-boundaries` layout to
+   `target-boundaries` layout.
+
+   When the layouts are identical, counts are preserved exactly, including a
+   non-zero first bucket in a legacy leading-zero layout. When only a leading
+   zero differs, removing it merges the first two buckets, and adding it
+   prepends a zero-count first bucket (valid for non-negative measurements).
+   Incompatible layouts or malformed counts are returned unchanged."
+  [source-boundaries counts target-boundaries]
+  (let [source (mapv double (or source-boundaries []))
+        target (mapv double (or target-boundaries []))
+        counts (vec counts)
+        valid-counts? (= (count counts) (inc (count source)))]
+    (cond
+      (= source target) counts
+
+      (and valid-counts?
+           (> (count source) 1)
+           (zero? (first source))
+           (= (normalize-boundaries source) (normalize-boundaries target)))
+      (assoc (subvec counts 1) 0 (+ (nth counts 0) (nth counts 1)))
+
+      (and valid-counts?
+           (not= (normalize-boundaries source) (normalize-boundaries target)))
+      counts
+
+      (and valid-counts?
+           (> (count target) 1)
+           (zero? (first target))
+           (= (normalize-boundaries source) (normalize-boundaries target)))
+      (into [0] counts)
+
+      :else counts)))
+
+;; ---------------------------------------------------------
 ;; Bucket Merging
 
 (defn merge-bucket-counts

@@ -26,7 +26,8 @@
 (ns o11ylite.store.metrics.temporality
   (:require
     [com.brunobonacci.mulog :as mulog]
-    [o11ylite.components.metric-temporality-normalizer :as normalizer]))
+    [o11ylite.components.metric-temporality-normalizer :as normalizer]
+    [o11ylite.store.metrics.histogram :as histogram]))
 
 ;; ---------------------------------------------------------
 ;; Normalization
@@ -87,21 +88,27 @@
   (if-let [delta-result (normalizer/compute-delta norm data-point)]
     ;; Has previous state - convert to delta
     ;; Check for reset: any bucket count delta is negative indicates a counter reset
-    (let [reset? (some neg? (:hist.counts delta-result))]
-      (if reset?
-        ;; Reset detected - use current values as delta
-        (do
-          (mulog/log ::histogram-reset-detected
-                     :o11ylite.temporality.metric_name (:name data-point))
-          {:normalized data-point
-           :original data-point})
-        ;; Normal case - apply computed deltas
-        {:normalized (-> data-point
-                         (assoc :hist.counts (:hist.counts delta-result))
-                         (assoc :hist.count (:hist.count delta-result))
-                         (cond-> (:hist.sum delta-result)
-                           (assoc :hist.sum (:hist.sum delta-result))))
-         :original data-point}))
+    (if-let [delta-counts (:hist.counts delta-result)]
+      (let [reset? (some neg? delta-counts)]
+        (if reset?
+          ;; Reset detected - use current values as delta
+          (do
+            (mulog/log ::histogram-reset-detected
+                       :o11ylite.temporality.metric_name (:name data-point))
+            {:normalized data-point
+             :original data-point})
+          ;; Normal case - apply computed deltas in the reported layout
+          {:normalized (cond-> (-> data-point
+                                   (assoc :hist.counts delta-counts)
+                                   (assoc :hist.count (:hist.count delta-result))
+                                   (cond-> (:hist.sum delta-result)
+                                     (assoc :hist.sum (:hist.sum delta-result))))
+                         (:boundaries delta-result)
+                         (assoc histogram/raw-boundaries-key
+                                (:boundaries delta-result)))
+           :original data-point}))
+      ;; Incompatible boundaries should have been rejected before this point
+      {:normalized nil :original data-point})
     ;; First observation - drop but track for state initialization
     {:normalized nil
      :original data-point}))

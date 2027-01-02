@@ -25,7 +25,10 @@
 ;;       4. Update normalizer state (commit-batch!)
 ;;
 ;; Immutable metadata fields (rejected if changed):
-;;   - unit, metric_type, temporality, hist_boundaries
+;;   - unit, metric_type, temporality
+;; Histogram boundaries are validated per data point against the stored
+;; boundaries (or incoming metadata for a new metric); incompatible points
+;; are rejected individually.
 ;;
 ;; Mutable metadata fields (updated on change):
 ;;   - description, attributes
@@ -35,10 +38,12 @@
   (:require
     [clojure.set :as set]
     [clojure.string :as str]
+    [com.brunobonacci.mulog :as mulog]
     [o11ylite.components.blocked-fields :as blocked-fields]
     [o11ylite.components.metric-temporality-normalizer :as normalizer]
     [o11ylite.store.batcher :as batcher]
     [o11ylite.store.metrics.dedupe :as dedupe]
+    [o11ylite.store.metrics.histogram :as histogram]
     [o11ylite.store.ingest-util :as ingest-util]
     [o11ylite.store.metrics.metadata :as metadata]
     [o11ylite.store.metrics.temporality :as temporality]
@@ -95,7 +100,8 @@
 
 (defn- -immutable-fields-conflict?
   "Check if incoming metadata has immutable field conflicts with existing metric.
-   Immutable fields: unit, metric_type, temporality, hist_boundaries.
+   Immutable fields: unit, metric_type, temporality. Histogram boundaries are
+   validated per point against stored metadata instead.
    Returns error message string if conflict, nil if OK (new metric or no conflict)."
   [existing incoming]
   (when existing
@@ -110,22 +116,93 @@
 
                       (and (:temporality existing) (:temporality incoming)
                            (not= (:temporality existing) (:temporality incoming)))
-                      (conj (format "temporality: %s → %s" (name (:temporality existing)) (name (:temporality incoming))))
-
-                      (and (:hist_boundaries existing) (:hist_boundaries incoming)
-                           (not= (:hist_boundaries existing) (:hist_boundaries incoming)))
-                      (conj "hist_boundaries changed"))]
+                      (conj (format "temporality: %s → %s" (name (:temporality existing)) (name (:temporality incoming)))))]
       (when (seq conflicts)
         (str/join ", " conflicts)))))
 
+(defn- -normalize-histogram-metadata
+  "Canonicalize histogram boundaries in incoming metadata.
+   Also returns the original raw boundaries per metric so count vectors can be
+   normalized with the same leading-zero merge."
+  [metrics-metadata]
+  (reduce-kv
+    (fn [acc metric-name meta-entry]
+      (if-let [raw-boundaries (:hist_boundaries meta-entry)]
+        (-> acc
+            (assoc-in [:metrics-metadata metric-name]
+                      (assoc meta-entry :hist_boundaries
+                             (histogram/normalize-boundaries raw-boundaries)))
+            (assoc-in [:raw-boundaries metric-name] raw-boundaries))
+        (assoc-in acc [:metrics-metadata metric-name] meta-entry)))
+    {:metrics-metadata {} :raw-boundaries {}}
+    metrics-metadata))
+
+(defn- -prepare-histogram-counts
+  "Prepare histogram points for temporality and storage.
+
+   Cumulative histograms keep their source layout and bounds for temporality
+   so normalizer state can compute deltas in the original layout when
+   consecutive samples match, switching to the common coarser layout only
+   when layouts differ. Delta/other histograms bypass temporality, so they
+   align directly to the stored layout and preserve identical legacy layouts
+   verbatim."
+  [data-points incoming-metadata existing-metadata raw-boundaries-by-metric]
+  (mapv (fn [dp]
+          (let [metric-name (:name dp)
+                source-b (or (get dp histogram/raw-boundaries-key)
+                             (get raw-boundaries-by-metric metric-name))
+                incoming-b (get-in incoming-metadata [metric-name :hist_boundaries])
+                existing-b (get-in existing-metadata [metric-name :hist_boundaries])
+                cumulative? (= :cumulative
+                               (get-in incoming-metadata [metric-name :temporality]))
+                counts (:hist.counts dp)]
+            (if (and counts cumulative?)
+              (if source-b
+                (assoc dp histogram/raw-boundaries-key source-b)
+                (dissoc dp histogram/raw-boundaries-key))
+              (let [target-b (or existing-b incoming-b)
+                    dp (dissoc dp histogram/raw-boundaries-key)]
+                (if (and counts source-b target-b)
+                  (assoc dp :hist.counts
+                         (histogram/convert-counts source-b counts target-b))
+                  dp)))))
+        data-points))
+
+(defn- -align-normalized-histogram-counts
+  "Convert normalized cumulative histogram counts into the stored layout.
+
+   Delta/other points are already aligned and have no source-boundary marker.
+   Existing catalogs may still carry a leading zero boundary; normalize the
+   temporality output into that layout only for storage."
+  [data-points incoming-metadata existing-metadata]
+  (mapv (fn [dp]
+          (let [source-b (get dp histogram/raw-boundaries-key)
+                counts (:hist.counts dp)
+                dp (dissoc dp histogram/raw-boundaries-key)]
+            (if (and counts source-b)
+              (let [metric-name (:name dp)
+                    incoming-b (get-in incoming-metadata [metric-name :hist_boundaries])
+                    existing-b (get-in existing-metadata [metric-name :hist_boundaries])
+                    target-b (or existing-b incoming-b)]
+                (if target-b
+                  (assoc dp :hist.counts
+                         (histogram/convert-counts source-b counts target-b))
+                  dp))
+              dp)))
+        data-points))
+
 (defn- -categorize-metadata
   "Categorize metrics-metadata into changed (new or mutable updates) and invalid (immutable field conflicts).
-   Returns {:changed-metadata {...} :invalid-metrics #{...} :errors [...]}."
+   Returns {:changed-metadata {...} :invalid-metrics #{...} :errors [...]
+            :existing-metadata {...}}."
   [sqlite metrics-metadata]
   (reduce-kv
     (fn [acc metric-name meta-entry]
-      (let [existing (metadata/get-metric sqlite metric-name)]
-        (if-let [conflict (-immutable-fields-conflict? existing meta-entry)]
+      (let [existing (metadata/get-metric sqlite metric-name)
+            acc (assoc-in acc [:existing-metadata metric-name] existing)
+            conflict (or (:o11ylite.metric_metadata.conflict meta-entry)
+                         (-immutable-fields-conflict? existing meta-entry))]
+        (if-let [conflict conflict]
           ;; Immutable field conflict - mark metric as invalid
           (-> acc
               (update :invalid-metrics conj metric-name)
@@ -136,25 +213,135 @@
                   (not= (:attributes meta-entry) (:attributes existing)))
             (update acc :changed-metadata assoc metric-name meta-entry)
             acc))))
-    {:changed-metadata {} :invalid-metrics #{} :errors []}
+    {:changed-metadata {} :invalid-metrics #{} :errors [] :existing-metadata {}}
     metrics-metadata))
 
-(defn- -reject-invalid-data-points
-  "Remove data points belonging to metrics with immutable field conflicts.
-   Returns {:valid [...] :rejected-count N :error-message \"...\"}."
-  [data-points invalid-metrics errors]
-  (if (empty? invalid-metrics)
-    {:valid data-points :rejected-count 0 :error-message nil}
-    (let [{valid true rejected false} (group-by #(not (contains? invalid-metrics (:name %))) data-points)
-          rejected-count (count rejected)]
-      (span/add-span-data!
-        {:attributes {:o11ylite.ingest.rejected_count rejected-count
-                      :o11ylite.ingest.metric_names (vec invalid-metrics)
-                      :o11ylite.ingest.errors (vec errors)}})
-      {:valid (vec (or valid []))
-       :rejected-count rejected-count
-       :error-message (format "Rejected %d data points due to immutable field conflicts: %s"
-                              rejected-count (str/join "; " errors))})))
+(def ^:private max-error-details 20)
+
+(def ^:private max-error-message-chars 2048)
+
+(defn- -truncate-text
+  [text max-chars]
+  (if (<= (count text) max-chars)
+    text
+    (let [suffix " ... (truncated)"]
+      (str (subs text 0 (max 0 (- max-chars (count suffix)))) suffix))))
+
+(defn- -histogram-point-conflict
+  [dp metrics-metadata existing-metadata]
+  (when-let [_ (:hist.counts dp)]
+    (let [metric-name (:name dp)
+          point-b (get dp histogram/raw-boundaries-key)
+          target-b (or (get-in existing-metadata [metric-name :hist_boundaries])
+                       (get-in metrics-metadata [metric-name :hist_boundaries]))]
+      (when (and point-b target-b
+                 (not (histogram/boundaries-equivalent? point-b target-b)))
+        {:key [metric-name
+               (histogram/normalize-boundaries point-b)
+               (histogram/normalize-boundaries target-b)]
+         :message (format "'%s': data point boundaries %s incompatible with metric boundaries %s"
+                          metric-name (pr-str (mapv double point-b))
+                          (pr-str (mapv double target-b)))}))))
+
+(defn- -reject-invalid-metrics
+  "Reject points belonging to metrics with metric-wide immutable conflicts
+   before deduplication so every incoming point is counted."
+  [data-points invalid-metrics]
+  (reduce
+    (fn [acc dp]
+      (if (contains? invalid-metrics (:name dp))
+        (update acc :rejected conj dp)
+        (update acc :valid conj dp)))
+    {:valid [] :rejected []}
+    data-points))
+
+(defn- -reject-incompatible-points
+  "Reject histogram points whose own boundaries conflict with their metric's
+   stored/incoming boundaries. Returns {:valid [...] :rejected [...]
+   :errors [...]}."
+  [data-points metrics-metadata existing-metadata]
+  (let [{:keys [valid rejected errors]}
+        (reduce
+          (fn [acc dp]
+            (if-let [{:keys [key message]}
+                     (-histogram-point-conflict dp metrics-metadata existing-metadata)]
+              (cond-> (update acc :rejected conj dp)
+                (not (contains? (:conflict-keys acc) key))
+                (-> (update :conflict-keys conj key)
+                    (update :errors conj message)))
+              (update acc :valid conj dp)))
+          {:valid [] :rejected [] :errors [] :conflict-keys #{}}
+          data-points)
+        rejected (vec rejected)]
+    {:valid valid
+     :rejected rejected
+     :errors errors}))
+
+(defn- -rejection-feedback
+  "Build bounded partial-success diagnostics and emit the rejection log/span
+   event. Returns {:rejected-count N :error-message ...}."
+  [rejected-points invalid-metrics metadata-errors point-errors]
+  (let [rejected-count (count rejected-points)
+        invalid-metric-names (vec (distinct (concat (map :name rejected-points)
+                                                    invalid-metrics)))
+        unique-errors (vec (distinct (concat metadata-errors point-errors)))
+        shown-errors (vec (take max-error-details unique-errors))
+        omitted (- (count unique-errors) (count shown-errors))
+        reported-errors (cond-> shown-errors
+                          (pos? omitted)
+                          (conj (format "... and %d more conflict(s)" omitted)))
+        conflict? (or (seq invalid-metric-names) (seq unique-errors))]
+    (if conflict?
+      (do
+        (span/add-span-data!
+          {:attributes {:o11ylite.ingest.rejected_count rejected-count
+                        :o11ylite.ingest.metric_names invalid-metric-names
+                        :o11ylite.ingest.errors reported-errors}})
+        (mulog/log ::data-points-rejected
+                   :o11ylite.ingest.rejected_count rejected-count
+                   :o11ylite.ingest.metric_names invalid-metric-names
+                   :o11ylite.ingest.errors reported-errors)
+        {:rejected-count rejected-count
+         :error-message (-truncate-text
+                          (format "Rejected %d data points due to immutable field conflicts or incompatible histogram boundaries: %s"
+                                  rejected-count (str/join "; " reported-errors))
+                          max-error-message-chars)})
+      {:rejected-count 0 :error-message nil})))
+
+(defn- -attr-fields-of
+  [data-points]
+  (into #{}
+        (comp (mapcat keys)
+              (filter #(and (keyword? %)
+                            (.startsWith (name %) "attr."))))
+        data-points))
+
+(defn- -filter-changed-metadata
+  "Drop metadata for metrics whose points were all rejected, and derive
+   attribute names from accepted points when only part of a metric's points
+   were rejected.
+
+   For partial rejection the existing stored description is preserved because
+   the incoming description may have come from the rejected same-name metric
+   entry (metadata merge is last-write-wins)."
+  [changed-metadata all-data-points accepted-data-points existing-metadata]
+  (let [total-counts (frequencies (map :name all-data-points))
+        accepted-by-metric (group-by :name accepted-data-points)]
+    (reduce-kv
+      (fn [acc metric-name meta-entry]
+        (if-not (contains? total-counts metric-name)
+          (assoc acc metric-name meta-entry)
+          (if-let [accepted (seq (get accepted-by-metric metric-name))]
+            (if (< (count accepted) (get total-counts metric-name))
+              (let [existing (get existing-metadata metric-name)]
+                (assoc acc metric-name
+                       (cond-> (assoc meta-entry :attributes (-attr-fields-of accepted))
+                         (contains? existing :description)
+                         (assoc :description (:description existing)))))
+              (assoc acc metric-name meta-entry))
+            acc)))
+      {}
+      changed-metadata)))
 
 ;; ---------------------------------------------------------
 ;; Private Helpers - Value Coercion
@@ -217,14 +404,32 @@
   [metric-batcher blocked-fields sqlite norm data-points metrics-metadata]
   (let [;; Step 0: Read blocked metric fields as keywords (cached, no I/O, no conversion)
         blocked-set (blocked-fields/get-blocked-metric-fields-kw blocked-fields)
-        ;; Step 1: Deduplicate by series (sums/histograms dedupe, gauges pass through)
-        deduped (dedupe/dedupe-by-series data-points metrics-metadata)
-        ;; Step 2: Categorize metadata into changed vs immutable-field-conflicts
-        {:keys [changed-metadata invalid-metrics errors]} (-categorize-metadata sqlite metrics-metadata)
-        ;; Step 3: Reject data points for metrics with immutable field conflicts
-        {:keys [valid rejected-count error-message]} (-reject-invalid-data-points deduped invalid-metrics errors)
+        ;; Canonicalize histogram boundaries and counts (leading zero edge)
+        {:keys [metrics-metadata raw-boundaries]} (-normalize-histogram-metadata metrics-metadata)
+        ;; Step 1: Categorize metadata into changed vs immutable-field-conflicts
+        {:keys [changed-metadata invalid-metrics existing-metadata]
+         metadata-errors :errors}
+        (-categorize-metadata sqlite metrics-metadata)
+        ;; Step 2: Reject metric-wide conflicts before deduplicating remaining series
+        {:keys [valid rejected]} (-reject-invalid-metrics data-points invalid-metrics)
+        metric-rejected rejected
+        metric-valid valid
+        ;; Step 3: Validate per-point boundaries before series deduplication
+        {:keys [valid rejected errors]} (-reject-incompatible-points metric-valid metrics-metadata existing-metadata)
+        boundary-valid valid
+        all-rejected (into metric-rejected rejected)
+        {:keys [rejected-count error-message]}
+        (-rejection-feedback all-rejected invalid-metrics metadata-errors errors)
+        ;; Rejected points must not create or mutate metric metadata.
+        changed-metadata (-filter-changed-metadata changed-metadata metric-valid boundary-valid existing-metadata)
+        ;; Step 4: Deduplicate accepted series (sums/histograms keep latest timestamp)
+        deduped (dedupe/dedupe-by-series boundary-valid metrics-metadata)
+        ;; Cumulative histograms keep source layout for temporality; delta/other align to storage layout
+        valid (-prepare-histogram-counts deduped metrics-metadata existing-metadata raw-boundaries)
         ;; Step 4: Normalize temporality (cumulative → delta, with reset detection)
         {:keys [normalized cumulative-to-commit]} (temporality/normalize-temporality norm valid metrics-metadata)
+        ;; Align cumulative deltas with any legacy stored boundary layout for persistence
+        normalized (-align-normalized-histogram-counts normalized metrics-metadata existing-metadata)
         ;; Step 5: Strip blocked attr.* fields from data points.
         ;; Done before -extract-fields so blocked attrs are excluded from
         ;; the fields set too (no need to filter fields separately).

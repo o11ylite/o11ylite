@@ -11,6 +11,77 @@
     [o11ylite.store.metrics.histogram-query :as histogram-query]))
 
 ;; ---------------------------------------------------------
+;; Boundary Normalization
+
+(deftest normalize-boundaries-test
+  (testing "drops a leading zero boundary"
+    (is (= [0.005 0.01 0.1]
+           (histogram/normalize-boundaries [0.0 0.005 0.01 0.1])))
+    (is (= [0.005 0.01 0.1]
+           (histogram/normalize-boundaries [0 0.005 0.01 0.1]))))
+
+  (testing "leaves boundary lists without a leading zero unchanged"
+    (is (= [0.005 0.01 0.1]
+           (histogram/normalize-boundaries [0.005 0.01 0.1])))
+    (is (= [1.0 2.0] (histogram/normalize-boundaries [1 2]))))
+
+  (testing "keeps a single zero boundary because removing it leaves no bucket edge"
+    (is (= [0.0] (histogram/normalize-boundaries [0.0])))
+    (is (= [] (histogram/normalize-boundaries []))))
+
+  (testing "nil boundaries normalize to an empty vector"
+    (is (= [] (histogram/normalize-boundaries nil)))))
+
+(deftest convert-counts-test
+  (testing "identical leading-zero layouts preserve counts, including a non-zero first bucket"
+    (is (= [2 3 4 1]
+           (histogram/convert-counts [0 5 10] [2 3 4 1] [0 5 10]))))
+
+  (testing "removing a leading zero merges the first two buckets"
+    (is (= [5 4 1]
+           (histogram/convert-counts [0 5 10] [2 3 4 1] [5 10])))
+    (is (= [5 0 0 0]
+           (histogram/convert-counts [0 0.005 0.01 0.025] [2 3 0 0 0] [0.005 0.01 0.025]))
+        "counts are returned as a vector"))
+
+  (testing "adding a leading zero prepends an empty first bucket"
+    (is (= [0 5 4 1]
+           (histogram/convert-counts [5 10] [5 4 1] [0 5 10])))
+    (is (= [0 1 2 3]
+           (histogram/convert-counts [0.005 0.01] [1 2 3] [0 0.005 0.01]))))
+
+  (testing "identical canonical layouts preserve counts"
+    (is (= [246 0 0 0]
+           (histogram/convert-counts [0.005 0.01 0.025] [246 0 0 0] [0.005 0.01 0.025]))))
+
+  (testing "incompatible layouts and mismatched counts are left alone"
+    (is (= [1 2 3]
+           (histogram/convert-counts [0 0.005 0.01] [1 2 3] [0 0.01 0.02])))
+    (is (= [1 2 3]
+           (histogram/convert-counts [0 0.005 0.01] [1 2 3] [0.005 0.01])))))
+
+(deftest boundaries-equivalent-test
+  (testing "leading zero does not make boundaries conflict"
+    (is (histogram/boundaries-equivalent?
+          [0.0 0.005 0.01 2.5 5.0 10.0]
+          [0.005 0.01 2.5 5.0 10.0]))
+    (is (histogram/boundaries-equivalent?
+          [0.005 0.01 2.5 5.0 10.0]
+          [0 0.005 0.01 2.5 5.0 10.0])))
+
+  (testing "different bucket sets still conflict"
+    (is (not (histogram/boundaries-equivalent?
+               [0.005 0.01 0.1]
+               [0.005 0.02 0.1])))
+    (is (not (histogram/boundaries-equivalent?
+               [0.005 0.01]
+               [0.005 0.01 0.1]))))
+
+  (testing "nil boundaries are not equivalent"
+    (is (not (histogram/boundaries-equivalent? nil [0.005])))
+    (is (not (histogram/boundaries-equivalent? [0.005] nil)))))
+
+;; ---------------------------------------------------------
 ;; Merge Bucket Counts
 
 (deftest merge-bucket-counts-test

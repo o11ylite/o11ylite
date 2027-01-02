@@ -157,6 +157,27 @@
       (is (= "unknown_service" (:service (first data-points))))
       (is (contains? metrics-metadata "orphan.metric")))))
 
+(deftest parse-histogram-preserves-source-boundaries-test
+  (testing "Parsing keeps the source histogram layout for ingest to convert"
+    (let [request (otlp/build-metrics-request
+                    {:service-name "test-service"
+                     :meter-name "test-meter"
+                     :metrics [(otlp/build-histogram-metric
+                                 {:name "http.server.request.duration"
+                                  :unit "s"
+                                  :temporality :cumulative
+                                  :boundaries [0 0.005 0.01]
+                                  :data-points [{:bucket-counts [0 4 5 6]
+                                                 :count 15
+                                                 :sum 1.2}]})]})
+          {:keys [data-points metrics-metadata]}
+          (metric-proto/parse-metrics-request request)
+          dp (first data-points)
+          meta (get metrics-metadata "http.server.request.duration")]
+      (is (= [0.0 0.005 0.01] (:hist_boundaries meta)))
+      (is (= [0 4 5 6] (:hist.counts dp)))
+      (is (= 15 (:hist.count dp))))))
+
 ;; ---------------------------------------------------------
 ;; Rich Comment
 (comment
