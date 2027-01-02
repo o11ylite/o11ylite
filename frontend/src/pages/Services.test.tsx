@@ -656,6 +656,31 @@ describe("Services page", () => {
     expect(screen.getByText("No services match your search.")).toBeInTheDocument()
   })
 
+  it("wraps long service names without widening the service column", async () => {
+    const longName =
+      "bk-agent-k8s-stack-zhming0-default-queue-agent-stack-k8s"
+    server.use(
+      http.get("/api/services/summary", () =>
+        HttpResponse.json({
+          ...mockSummaryResponse,
+          services: [{ ...mockServices[0], name: longName }],
+        }),
+      ),
+    )
+    renderServices()
+
+    const link = await screen.findByRole("link", { name: longName })
+    expect(link).toHaveClass("wrap-anywhere")
+    expect(link.closest("td")).toHaveClass(
+      "max-w-72",
+      "min-w-48",
+      "whitespace-normal",
+    )
+    expect(
+      screen.getByRole("columnheader", { name: "Service" }),
+    ).toHaveClass("max-w-72", "min-w-48")
+  })
+
   it("sorts service activities by rate and toggles direction", async () => {
     const user = userEvent.setup()
     renderServices()
