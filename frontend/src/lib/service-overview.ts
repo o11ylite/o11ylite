@@ -11,6 +11,7 @@ import type {
   ServiceOverviewSummary,
   ServiceProvenance,
   ServiceRedDefinitions,
+  ServiceSummaryEntry,
   QueryFilter,
   SimpleFilter,
 } from "@/types"
@@ -741,6 +742,164 @@ const coverageStatusOrder: Record<ServiceCoverageStatus, number> = {
 
 export function coverageSortRank(status: ServiceCoverageStatus): number {
   return coverageStatusOrder[status]
+}
+
+// ============================================================================
+// Service Overview Sorting
+// ============================================================================
+
+export type ServiceActivitySortKey =
+  | "default"
+  | "name"
+  | "rate"
+  | "error_rate"
+  | "latency_p99"
+  | "coverage"
+  | "last_telemetry_at"
+
+export type ServiceActivityColumnSortKey = Exclude<
+  ServiceActivitySortKey,
+  "default"
+>
+
+export type ServiceSortDirection = "asc" | "desc"
+
+export interface ServiceActivitySort {
+  key: ServiceActivitySortKey
+  direction: ServiceSortDirection
+}
+
+export interface ServiceActivityRow {
+  key: string
+  service: ServiceSummaryEntry
+  activity: ServiceActivity | null
+}
+
+/**
+ * Default table order: highest observed activity count first, then most recent
+ * telemetry, then service name and activity kind. Rows with no activity (or a
+ * missing/non-positive count) have no volume and sort after active rows;
+ * missing timestamps sort after known ones.
+ */
+export const DEFAULT_SERVICE_ACTIVITY_SORT: ServiceActivitySort = {
+  key: "default",
+  direction: "desc",
+}
+
+export function buildServiceActivityRows(
+  services: ServiceSummaryEntry[],
+): ServiceActivityRow[] {
+  return services.flatMap((service): ServiceActivityRow[] =>
+    service.activities.length === 0
+      ? [{ key: `${service.name}:none`, service, activity: null }]
+      : service.activities.map((activity) => ({
+          key: `${service.name}:${activity.kind}`,
+          service,
+          activity,
+        })),
+  )
+}
+
+function coverageToneRank(tone: CoverageTone): number {
+  switch (tone) {
+    case "ok":
+      return 0
+    case "warning":
+      return 1
+    case "muted":
+      return 2
+  }
+}
+
+function serviceActivitySortValue(
+  row: ServiceActivityRow,
+  key: ServiceActivityColumnSortKey,
+): string | number | null {
+  const { service, activity } = row
+  switch (key) {
+    case "name":
+      return service.name.toLowerCase()
+    case "rate":
+      return activity?.summary.rate ?? null
+    case "error_rate":
+      return activity && canDisplayErrorMetrics(activity.coverage)
+        ? activity.summary.error_rate
+        : null
+    case "latency_p99":
+      return activity?.summary.latency_p99 ?? null
+    case "coverage":
+      return activity
+        ? coverageToneRank(describeActivityCoverage(activity, service.coverage).tone)
+        : coverageSortRank(service.coverage.status)
+    case "last_telemetry_at":
+      return service.last_telemetry_at
+  }
+}
+
+function compareServiceActivityNames(
+  a: ServiceActivityRow,
+  b: ServiceActivityRow,
+): number {
+  const nameCmp = a.service.name.localeCompare(b.service.name)
+  if (nameCmp !== 0) return nameCmp
+  return (a.activity?.kind ?? "").localeCompare(b.activity?.kind ?? "")
+}
+
+function compareDescNullsLast(
+  a: number | null,
+  b: number | null,
+): number {
+  if (a == null && b == null) return 0
+  if (a == null) return 1
+  if (b == null) return -1
+  return b - a
+}
+
+function activityVolume(row: ServiceActivityRow): number | null {
+  const count = row.activity?.summary.count
+  return count != null && count > 0 ? count : null
+}
+
+function compareDefaultRows(
+  a: ServiceActivityRow,
+  b: ServiceActivityRow,
+): number {
+  const volumeCmp = compareDescNullsLast(activityVolume(a), activityVolume(b))
+  if (volumeCmp !== 0) return volumeCmp
+  const lastSeenCmp = compareDescNullsLast(
+    a.service.last_telemetry_at,
+    b.service.last_telemetry_at,
+  )
+  if (lastSeenCmp !== 0) return lastSeenCmp
+  return compareServiceActivityNames(a, b)
+}
+
+export function compareServiceActivityRows(
+  a: ServiceActivityRow,
+  b: ServiceActivityRow,
+  sort: ServiceActivitySort,
+): number {
+  if (sort.key === "default") return compareDefaultRows(a, b)
+  const av = serviceActivitySortValue(a, sort.key)
+  const bv = serviceActivitySortValue(b, sort.key)
+  if (av == null && bv == null) {
+    return compareServiceActivityNames(a, b)
+  }
+  if (av == null) return 1
+  if (bv == null) return -1
+  const cmp =
+    typeof av === "number" && typeof bv === "number"
+      ? av - bv
+      : String(av).localeCompare(String(bv))
+  if (cmp === 0) return compareServiceActivityNames(a, b)
+  return sort.direction === "asc" ? cmp : -cmp
+}
+
+export function sortServiceActivityRows(
+  rows: ServiceActivityRow[],
+  sort: ServiceActivitySort,
+): ServiceActivityRow[] {
+  return [...rows].sort((a, b) => compareServiceActivityRows(a, b, sort))
 }
 
 /**

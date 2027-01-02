@@ -515,10 +515,10 @@ describe("Services page", () => {
     expect(mixedLinks).toHaveLength(2)
     expect(
       mixedLinks.map((link) => new URL(link.getAttribute("href")!, "https://localhost").searchParams.get("activity")),
-    ).toEqual(["http_server", "messaging_consumer"])
+    ).toEqual(["messaging_consumer", "http_server"])
     expect(screen.getByText("Messaging consumer")).toBeInTheDocument()
-    const mixedHttpRow = mixedLinks[0].closest("tr")!
-    const mixedMessagingRow = mixedLinks[1].closest("tr")!
+    const mixedMessagingRow = mixedLinks[0].closest("tr")!
+    const mixedHttpRow = mixedLinks[1].closest("tr")!
     expect(
       within(mixedHttpRow).getByTitle(
         "HTTP server activity · Request rate (requests)",
@@ -689,21 +689,32 @@ describe("Services page", () => {
     ).toHaveClass("max-w-72", "min-w-48")
   })
 
-  it("sorts service activities by rate and toggles direction", async () => {
+  it("defaults to volume then recency sorting and keeps explicit column sorts", async () => {
     const user = userEvent.setup()
     renderServices()
 
     await screen.findByRole("link", { name: "edge" })
     expect(rowServiceNames()).toEqual([
-      "catalog-only",
+      "orders-api",
       "edge",
       "mixed",
-      "mixed",
-      "orders-api",
       "span-only",
-      "stale-service",
+      "mixed",
       "traces-only",
+      "stale-service",
+      "catalog-only",
     ])
+
+    // The default sort is visible in the Rate header and resettable only after
+    // switching to an explicit column sort.
+    expect(
+      screen.getByRole("columnheader", { name: /Rate/ }),
+    ).toHaveAttribute("aria-sort", "descending")
+    expect(screen.getByText("Default")).toBeInTheDocument()
+    expect(screen.getByText("volume, then recent")).toBeInTheDocument()
+    expect(
+      screen.queryByRole("button", { name: "Default order" }),
+    ).not.toBeInTheDocument()
 
     await user.click(screen.getByRole("button", { name: "Rate" }))
     expect(rowServiceNames()).toEqual([
@@ -716,6 +727,13 @@ describe("Services page", () => {
       "stale-service",
       "traces-only",
     ])
+    expect(
+      screen.getByRole("columnheader", { name: /Rate/ }),
+    ).toHaveAttribute("aria-sort", "ascending")
+    expect(screen.queryByText("volume, then recent")).not.toBeInTheDocument()
+    expect(
+      screen.getByRole("button", { name: "Default order" }),
+    ).toBeInTheDocument()
 
     await user.click(screen.getByRole("button", { name: "Rate" }))
     expect(rowServiceNames()).toEqual([
@@ -727,6 +745,89 @@ describe("Services page", () => {
       "catalog-only",
       "stale-service",
       "traces-only",
+    ])
+    expect(
+      screen.getByRole("columnheader", { name: /Rate/ }),
+    ).toHaveAttribute("aria-sort", "descending")
+
+    await user.click(screen.getByRole("button", { name: "Default order" }))
+    expect(rowServiceNames()).toEqual([
+      "orders-api",
+      "edge",
+      "mixed",
+      "span-only",
+      "mixed",
+      "traces-only",
+      "stale-service",
+      "catalog-only",
+    ])
+    expect(
+      screen.getByRole("columnheader", { name: /Rate/ }),
+    ).toHaveAttribute("aria-sort", "descending")
+    expect(screen.getByText("volume, then recent")).toBeInTheDocument()
+    expect(
+      screen.queryByRole("button", { name: "Default order" }),
+    ).not.toBeInTheDocument()
+  })
+
+  it("keeps active rows ahead of newer inactive rows and breaks ties deterministically", async () => {
+    const tiedServices: ServiceSummaryEntry[] = [
+      {
+        ...mockServices[0],
+        name: "zeta",
+        activities: [
+          activity({ summary: { ...emptySummary, count: 10, rate: 0.2 } }),
+        ],
+        last_telemetry_at: 2000,
+      },
+      {
+        ...mockServices[0],
+        name: "alpha",
+        activities: [
+          activity({ summary: { ...emptySummary, count: 10, rate: 0.2 } }),
+        ],
+        last_telemetry_at: 2000,
+      },
+      {
+        ...mockServices[0],
+        name: "newer-inactive",
+        activities: [],
+        last_telemetry_at: 9999,
+      },
+      {
+        ...mockServices[0],
+        name: "recent",
+        activities: [
+          activity({ summary: { ...emptySummary, count: 10, rate: 0.2 } }),
+        ],
+        last_telemetry_at: 5000,
+      },
+      {
+        ...mockServices[0],
+        name: "biggest",
+        activities: [
+          activity({ summary: { ...emptySummary, count: 99, rate: 0.1 } }),
+        ],
+        last_telemetry_at: 1000,
+      },
+    ]
+    server.use(
+      http.get("/api/services/summary", () =>
+        HttpResponse.json({
+          ...mockSummaryResponse,
+          services: tiedServices,
+        }),
+      ),
+    )
+    renderServices()
+
+    await screen.findByRole("link", { name: "biggest" })
+    expect(rowServiceNames()).toEqual([
+      "biggest",
+      "recent",
+      "alpha",
+      "zeta",
+      "newer-inactive",
     ])
   })
 
