@@ -11,10 +11,12 @@ import {
   Globe,
   MessageSquare,
   Network,
+  RotateCcw,
   Search,
 } from "lucide-react"
 
 import { Badge } from "@/components/ui/badge"
+import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
 import { ServiceTypeBadge } from "@/components/services/service-type-icon"
@@ -29,18 +31,21 @@ import {
 import { formatDateTime, formatRelativeTime, useNow } from "@/lib/datetime"
 import {
   activityCoverageTooltip,
+  buildServiceActivityRows,
   buildServiceHref,
-  canDisplayErrorMetrics,
-  coverageSortRank,
+  DEFAULT_SERVICE_ACTIVITY_SORT,
   describeActivityCoverage,
   describeServiceCoverage,
   formatLatency,
   latencyUnit,
   serviceCoverageTooltip,
+  sortServiceActivityRows,
   summarizeActivityRate,
   summarizeError,
+  type ServiceActivityColumnSortKey,
+  type ServiceActivityRow,
+  type ServiceActivitySort,
   type ServiceCoverageDisplay,
-  type CoverageTone,
 } from "@/lib/service-overview"
 import { cn } from "@/lib/utils"
 import type {
@@ -48,88 +53,6 @@ import type {
   ServiceActivityKind,
   ServiceSummaryEntry,
 } from "@/types"
-
-type SortKey =
-  | "name"
-  | "rate"
-  | "error_rate"
-  | "latency_p99"
-  | "coverage"
-  | "last_telemetry_at"
-
-type SortDirection = "asc" | "desc"
-
-interface SortState {
-  key: SortKey
-  direction: SortDirection
-}
-
-interface ServiceActivityRow {
-  key: string
-  service: ServiceSummaryEntry
-  activity: ServiceActivity | null
-}
-
-const DEFAULT_SORT: SortState = { key: "name", direction: "asc" }
-
-function coverageToneRank(tone: CoverageTone): number {
-  switch (tone) {
-    case "ok":
-      return 0
-    case "warning":
-      return 1
-    case "muted":
-      return 2
-  }
-}
-
-function sortValue(row: ServiceActivityRow, key: SortKey): string | number | null {
-  const { service, activity } = row
-  switch (key) {
-    case "name":
-      return service.name.toLowerCase()
-    case "rate":
-      return activity?.summary.rate ?? null
-    case "error_rate":
-      return activity && canDisplayErrorMetrics(activity.coverage)
-        ? activity.summary.error_rate
-        : null
-    case "latency_p99":
-      return activity?.summary.latency_p99 ?? null
-    case "coverage":
-      return activity
-        ? coverageToneRank(describeActivityCoverage(activity, service.coverage).tone)
-        : coverageSortRank(service.coverage.status)
-    case "last_telemetry_at":
-      return service.last_telemetry_at
-  }
-}
-
-function compareRows(
-  a: ServiceActivityRow,
-  b: ServiceActivityRow,
-  sort: SortState,
-): number {
-  const av = sortValue(a, sort.key)
-  const bv = sortValue(b, sort.key)
-  if (av == null && bv == null) {
-    return compareNames(a, b)
-  }
-  if (av == null) return 1
-  if (bv == null) return -1
-  const cmp =
-    typeof av === "number" && typeof bv === "number"
-      ? av - bv
-      : String(av).localeCompare(String(bv))
-  if (cmp === 0) return compareNames(a, b)
-  return sort.direction === "asc" ? cmp : -cmp
-}
-
-function compareNames(a: ServiceActivityRow, b: ServiceActivityRow): number {
-  const nameCmp = a.service.name.localeCompare(b.service.name)
-  if (nameCmp !== 0) return nameCmp
-  return (a.activity?.kind ?? "").localeCompare(b.activity?.kind ?? "")
-}
 
 const ACTIVITY_CHIP: Record<
   ServiceActivityKind,
@@ -257,41 +180,58 @@ function SortableHeader({
   onSort,
   align = "left",
   className,
+  defaultSort = false,
+  defaultHint,
+  defaultTitle,
 }: {
   label: string
-  sortKey: SortKey
-  sort: SortState
-  onSort: (key: SortKey) => void
+  sortKey: ServiceActivityColumnSortKey
+  sort: ServiceActivitySort
+  onSort: (key: ServiceActivityColumnSortKey) => void
   align?: "left" | "right"
   className?: string
+  defaultSort?: boolean
+  defaultHint?: string
+  defaultTitle?: string
 }) {
-  const active = sort.key === sortKey
+  const activeDefault = defaultSort && sort.key === "default"
+  const active = sort.key === sortKey || activeDefault
+  const direction = activeDefault ? "desc" : sort.direction
   const Icon = active
-    ? sort.direction === "asc"
+    ? direction === "asc"
       ? ArrowUp
       : ArrowDown
     : ArrowUpDown
+  const justify = align === "right" ? "items-end" : "items-start"
   return (
     <TableHead
-      aria-sort={active ? (sort.direction === "asc" ? "ascending" : "descending") : "none"}
+      aria-sort={
+        active ? (direction === "asc" ? "ascending" : "descending") : "none"
+      }
       className={cn(align === "right" ? "text-right" : undefined, className)}
     >
-      <div
-        className={
-          align === "right"
-            ? "inline-flex items-center justify-end gap-1"
-            : "inline-flex items-center gap-1"
-        }
-      >
-        <button
-          type="button"
-          onClick={() => onSort(sortKey)}
-          title={`Sort by ${label}`}
-          className="inline-flex items-center gap-1 hover:text-foreground"
-        >
-          {label}
-          <Icon className="size-3.5 opacity-50" aria-hidden="true" />
-        </button>
+      <div className={`inline-flex flex-col gap-0.5 ${justify}`}>
+        <div className="inline-flex items-center gap-1">
+          <button
+            type="button"
+            onClick={() => onSort(sortKey)}
+            title={activeDefault && defaultTitle ? defaultTitle : `Sort by ${label}`}
+            className="inline-flex items-center gap-1 hover:text-foreground"
+          >
+            {label}
+            <Icon className="size-3.5 opacity-50" aria-hidden="true" />
+          </button>
+          {activeDefault && (
+            <span className="rounded-full border px-1.5 text-[10px] font-medium uppercase tracking-wide text-muted-foreground">
+              Default
+            </span>
+          )}
+        </div>
+        {activeDefault && defaultHint && (
+          <span className="text-[10px] font-normal leading-tight text-muted-foreground">
+            {defaultHint}
+          </span>
+        )}
       </div>
     </TableHead>
   )
@@ -309,20 +249,13 @@ export function ServicesOverviewTable({
   live?: boolean
 }) {
   const [search, setSearch] = useState("")
-  const [sort, setSort] = useState<SortState>(DEFAULT_SORT)
+  const [sort, setSort] = useState<ServiceActivitySort>(
+    DEFAULT_SERVICE_ACTIVITY_SORT,
+  )
   const now = useNow(30_000)
 
   const rows = useMemo<ServiceActivityRow[]>(
-    () =>
-      services.flatMap((service): ServiceActivityRow[] =>
-        service.activities.length === 0
-          ? [{ key: `${service.name}:none`, service, activity: null }]
-          : service.activities.map((activity) => ({
-              key: `${service.name}:${activity.kind}`,
-              service,
-              activity,
-            })),
-      ),
+    () => buildServiceActivityRows(services),
     [services],
   )
 
@@ -331,10 +264,10 @@ export function ServicesOverviewTable({
     const matching = query
       ? rows.filter((row) => row.service.name.toLowerCase().includes(query))
       : rows
-    return [...matching].sort((a, b) => compareRows(a, b, sort))
+    return sortServiceActivityRows(matching, sort)
   }, [rows, search, sort])
 
-  const handleSort = (key: SortKey) => {
+  const handleSort = (key: ServiceActivityColumnSortKey) => {
     setSort((current) =>
       current.key === key
         ? { key, direction: current.direction === "asc" ? "desc" : "asc" }
@@ -361,6 +294,18 @@ export function ServicesOverviewTable({
         <span className="text-xs text-muted-foreground">
           {filtered.length} of {rows.length} activity rows
         </span>
+        {sort.key !== "default" && (
+          <Button
+            type="button"
+            variant="ghost"
+            size="xs"
+            onClick={() => setSort(DEFAULT_SERVICE_ACTIVITY_SORT)}
+            title="Sort by activity volume (highest first), then last seen (most recent first)"
+          >
+            <RotateCcw aria-hidden="true" />
+            Default order
+          </Button>
+        )}
       </div>
 
       <div className="rounded-md border">
@@ -380,6 +325,9 @@ export function ServicesOverviewTable({
                 sort={sort}
                 onSort={handleSort}
                 align="right"
+                defaultSort
+                defaultHint="volume, then recent"
+                defaultTitle="Default order: highest activity volume first, then most recently seen. Click to sort by Rate."
               />
               <SortableHeader
                 label="Error rate"

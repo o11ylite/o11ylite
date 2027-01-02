@@ -2,7 +2,9 @@ import { describe, expect, it } from "vitest"
 
 import {
   activityCoverageTooltip,
+  buildServiceActivityRows,
   buildServiceHref,
+  DEFAULT_SERVICE_ACTIVITY_SORT,
   describeActivityCoverage,
   describeServiceCoverage,
   operationExploreFilters,
@@ -10,6 +12,7 @@ import {
   operationTraceFilters,
   serviceCoverageTooltip,
   signalInfo,
+  sortServiceActivityRows,
   summarizeActivityRate,
   summarizeError,
 } from "./service-overview"
@@ -22,6 +25,7 @@ import type {
   ServiceOverviewSummary,
   ServiceProvenance,
   ServiceRedDefinitions,
+  ServiceSummaryEntry,
 } from "@/types"
 
 function serviceCoverage(
@@ -1102,5 +1106,148 @@ describe("buildServiceHref", () => {
     ).toBe(
       "/services/mixed?from=now-1h&to=now&live=true&activity=messaging_consumer",
     )
+  })
+})
+
+function serviceEntry(
+  name: string,
+  overrides: Partial<ServiceSummaryEntry> = {},
+): ServiceSummaryEntry {
+  return {
+    name,
+    activities: [activity()],
+    coverage: serviceCoverage(),
+    last_telemetry_at: 1000,
+    type: "generic",
+    type_label: "Service",
+    type_source: "unknown",
+    type_confidence: "low",
+    ...overrides,
+  }
+}
+
+function sortedRowNames(
+  services: ServiceSummaryEntry[],
+  sort = DEFAULT_SERVICE_ACTIVITY_SORT,
+): string[] {
+  return sortServiceActivityRows(buildServiceActivityRows(services), sort).map(
+    (row) => `${row.service.name}:${row.activity?.kind ?? "none"}`,
+  )
+}
+
+describe("service activity default sorting", () => {
+  it("orders active rows by observed count, then recency, with no-activity rows last", () => {
+    const services = [
+      serviceEntry("new-inactive", {
+        activities: [],
+        last_telemetry_at: 100_000,
+      }),
+      serviceEntry("small-new", {
+        activities: [activity({ summary: summary({ count: 5 }) })],
+        last_telemetry_at: 9000,
+      }),
+      serviceEntry("big-old", {
+        activities: [activity({ summary: summary({ count: 50 }) })],
+        last_telemetry_at: 1000,
+      }),
+      serviceEntry("mid-old", {
+        activities: [activity({ summary: summary({ count: 10 }) })],
+        last_telemetry_at: 2000,
+      }),
+      serviceEntry("mid-new", {
+        activities: [activity({ summary: summary({ count: 10 }) })],
+        last_telemetry_at: 5000,
+      }),
+      serviceEntry("zero-count", {
+        activities: [activity({ summary: summary({ count: 0 }) })],
+        last_telemetry_at: 9999,
+      }),
+      serviceEntry("stale", {
+        activities: [],
+        last_telemetry_at: 500,
+      }),
+      serviceEntry("no-data", {
+        activities: [],
+        last_telemetry_at: null,
+      }),
+    ]
+
+    expect(sortedRowNames(services)).toEqual([
+      "big-old:http_server",
+      "mid-new:http_server",
+      "mid-old:http_server",
+      "small-new:http_server",
+      "new-inactive:none",
+      "zero-count:http_server",
+      "stale:none",
+      "no-data:none",
+    ])
+  })
+
+  it("breaks ties deterministically by service name and activity kind", () => {
+    const services = [
+      serviceEntry("zeta", {
+        activities: [activity({ summary: summary({ count: 20 }) })],
+        last_telemetry_at: 3000,
+      }),
+      serviceEntry("dup", {
+        activities: [
+          activity({
+            kind: "messaging_consumer",
+            summary: summary({ count: 20 }),
+          }),
+          activity({ summary: summary({ count: 20 }) }),
+        ],
+        last_telemetry_at: 3000,
+      }),
+      serviceEntry("alpha", {
+        activities: [activity({ summary: summary({ count: 20 }) })],
+        last_telemetry_at: 3000,
+      }),
+    ]
+
+    const expected = [
+      "alpha:http_server",
+      "dup:http_server",
+      "dup:messaging_consumer",
+      "zeta:http_server",
+    ]
+    expect(sortedRowNames(services)).toEqual(expected)
+    expect(sortedRowNames([...services].reverse())).toEqual(expected)
+  })
+
+  it("keeps nulls last for explicit column sorts", () => {
+    const services = [
+      serviceEntry("older", {
+        last_telemetry_at: 1000,
+        activities: [
+          activity({ summary: summary({ count: 10, rate: 1 }) }),
+        ],
+      }),
+      serviceEntry("missing", {
+        last_telemetry_at: null,
+        activities: [],
+      }),
+      serviceEntry("newer", {
+        last_telemetry_at: 2000,
+        activities: [
+          activity({ summary: summary({ count: 20, rate: 2 }) }),
+        ],
+      }),
+    ]
+
+    expect(
+      sortedRowNames(services, { key: "last_telemetry_at", direction: "asc" }),
+    ).toEqual(["older:http_server", "newer:http_server", "missing:none"])
+    expect(
+      sortedRowNames(services, { key: "last_telemetry_at", direction: "desc" }),
+    ).toEqual(["newer:http_server", "older:http_server", "missing:none"])
+    expect(
+      sortedRowNames(services, { key: "rate", direction: "desc" }),
+    ).toEqual([
+      "newer:http_server",
+      "older:http_server",
+      "missing:none",
+    ])
   })
 })
