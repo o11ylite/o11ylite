@@ -1,11 +1,15 @@
 import { useMemo, useState, type ReactNode } from "react"
 import { Link, router } from "@inertiajs/react"
 import {
+  Activity,
   AlertTriangle,
   ArrowDown,
   ArrowUp,
   ArrowUpDown,
   CheckCircle2,
+  Globe,
+  MessageSquare,
+  Network,
   Search,
 } from "lucide-react"
 
@@ -38,11 +42,14 @@ import {
   type CoverageTone,
 } from "@/lib/service-overview"
 import { cn } from "@/lib/utils"
-import type { ServiceActivity, ServiceSummaryEntry } from "@/types"
+import type {
+  ServiceActivity,
+  ServiceActivityKind,
+  ServiceSummaryEntry,
+} from "@/types"
 
 type SortKey =
   | "name"
-  | "activity"
   | "rate"
   | "error_rate"
   | "latency_p99"
@@ -80,8 +87,6 @@ function sortValue(row: ServiceActivityRow, key: SortKey): string | number | nul
   switch (key) {
     case "name":
       return service.name.toLowerCase()
-    case "activity":
-      return activity ? activity.label.toLowerCase() : ""
     case "rate":
       return activity?.summary.rate ?? null
     case "error_rate":
@@ -134,6 +139,47 @@ function coverageBadgeClass(tone: CoverageTone): string {
     default:
       return "text-muted-foreground"
   }
+}
+
+const ACTIVITY_CHIP: Record<
+  ServiceActivityKind,
+  { icon: ReactNode; className: string }
+> = {
+  http_server: {
+    icon: <Globe className="size-3" aria-hidden="true" />,
+    className:
+      "border-sky-500/30 bg-sky-500/10 text-sky-700 dark:text-sky-400",
+  },
+  rpc_server: {
+    icon: <Network className="size-3" aria-hidden="true" />,
+    className:
+      "border-violet-500/30 bg-violet-500/10 text-violet-700 dark:text-violet-400",
+  },
+  messaging_consumer: {
+    icon: <MessageSquare className="size-3" aria-hidden="true" />,
+    className:
+      "border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-400",
+  },
+  generic: {
+    icon: <Activity className="size-3" aria-hidden="true" />,
+    className:
+      "border-slate-500/30 bg-slate-500/10 text-slate-700 dark:text-slate-300",
+  },
+}
+
+function ActivityChip({ activity }: { activity: ServiceActivity }) {
+  const chip = ACTIVITY_CHIP[activity.kind] ?? ACTIVITY_CHIP.generic
+  return (
+    <Badge
+      variant="outline"
+      data-activity-kind={activity.kind}
+      title={`${activity.label} activity · ${activity.rate_label} (${activity.unit})`}
+      className={cn("gap-1", chip.className)}
+    >
+      {chip.icon}
+      <span>{activity.label}</span>
+    </Badge>
+  )
 }
 
 function CoverageStatusTrigger({
@@ -341,7 +387,7 @@ export function ServicesOverviewTable({
           />
         </div>
         <span className="text-xs text-muted-foreground">
-          {filtered.length} of {rows.length} service activities
+          {filtered.length} of {rows.length} activity rows
         </span>
       </div>
 
@@ -350,12 +396,6 @@ export function ServicesOverviewTable({
           <TableHeader>
             <TableRow>
               <SortableHeader label="Service" sortKey="name" sort={sort} onSort={handleSort} />
-              <SortableHeader
-                label="Activity"
-                sortKey="activity"
-                sort={sort}
-                onSort={handleSort}
-              />
               <SortableHeader
                 label="Rate"
                 sortKey="rate"
@@ -396,7 +436,7 @@ export function ServicesOverviewTable({
             {filtered.length === 0 ? (
               <TableRow>
                 <TableCell
-                  colSpan={7}
+                  colSpan={6}
                   className="py-8 text-center text-muted-foreground"
                 >
                   No services match your search.
@@ -439,28 +479,28 @@ export function ServicesOverviewTable({
                   >
                     <TableCell>
                       <div className="flex flex-col items-start gap-1">
-                        <Link
-                          href={href}
-                          onClick={(event) => event.stopPropagation()}
-                          className="font-mono text-sm font-medium hover:underline"
-                        >
-                          {service.name}
-                        </Link>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <Link
+                            href={href}
+                            onClick={(event) => event.stopPropagation()}
+                            className="font-mono text-sm font-medium hover:underline"
+                          >
+                            {service.name}
+                          </Link>
+                          {activity ? (
+                            <ActivityChip activity={activity} />
+                          ) : (
+                            <span className="text-xs text-muted-foreground">
+                              No activity
+                            </span>
+                          )}
+                        </div>
                         <ServiceTypeBadge
                           type={service.type}
                           typeSource={service.type_source}
                           typeConfidence={service.type_confidence}
                         />
                       </div>
-                    </TableCell>
-                    <TableCell>
-                      {activity ? (
-                        <Badge variant="outline">{activity.label}</Badge>
-                      ) : (
-                        <span className="text-xs text-muted-foreground">
-                          No activity
-                        </span>
-                      )}
                     </TableCell>
                     <TableCell className="text-right">
                       {rateDisplay ? (

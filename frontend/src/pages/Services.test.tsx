@@ -481,7 +481,6 @@ describe("Services page", () => {
 
     for (const header of [
       "Service",
-      "Activity",
       "Rate",
       "Error rate",
       "Latency p99",
@@ -490,9 +489,10 @@ describe("Services page", () => {
     ]) {
       expect(screen.getByRole("button", { name: header })).toBeInTheDocument()
     }
+    expect(screen.queryByRole("button", { name: "Activity" })).not.toBeInTheDocument()
     expect(screen.queryByRole("button", { name: "Request rate" })).not.toBeInTheDocument()
 
-    expect(screen.getByText("8 of 8 service activities")).toBeInTheDocument()
+    expect(screen.getByText("8 of 8 activity rows")).toBeInTheDocument()
     expect(screen.getAllByText("1.45 requests/s").length).toBeGreaterThan(0)
     expect(screen.getAllByText("87 requests").length).toBeGreaterThan(0)
     expect(screen.getAllByText("0 failed requests").length).toBeGreaterThan(0)
@@ -519,6 +519,16 @@ describe("Services page", () => {
     expect(screen.getByText("Messaging consumer")).toBeInTheDocument()
     const mixedHttpRow = mixedLinks[0].closest("tr")!
     const mixedMessagingRow = mixedLinks[1].closest("tr")!
+    expect(
+      within(mixedHttpRow).getByTitle(
+        "HTTP server activity · Request rate (requests)",
+      ),
+    ).toHaveAttribute("data-activity-kind", "http_server")
+    expect(
+      within(mixedMessagingRow).getByTitle(
+        "Messaging consumer activity · Message rate (messages)",
+      ),
+    ).toHaveAttribute("data-activity-kind", "messaging_consumer")
     expect(
       within(mixedHttpRow).getByTitle(
         "Request metrics · no traces/logs · Source: HTTP server metrics (http.server.request.duration) · Traces: Missing · Logs: Missing",
@@ -631,14 +641,14 @@ describe("Services page", () => {
     const search = screen.getByRole("textbox", { name: "Search services" })
     await user.type(search, "traces")
 
-    expect(screen.getByText("1 of 8 service activities")).toBeInTheDocument()
+    expect(screen.getByText("1 of 8 activity rows")).toBeInTheDocument()
     expect(screen.getByRole("link", { name: "traces-only" })).toBeInTheDocument()
     expect(screen.queryByRole("link", { name: "edge" })).not.toBeInTheDocument()
 
     await user.clear(search)
     await user.type(search, "mixed")
 
-    expect(screen.getByText("2 of 8 service activities")).toBeInTheDocument()
+    expect(screen.getByText("2 of 8 activity rows")).toBeInTheDocument()
     expect(screen.getAllByRole("link", { name: "mixed" })).toHaveLength(2)
 
     await user.clear(search)
