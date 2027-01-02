@@ -12,6 +12,7 @@
     [clojure.string :as str]
     [clojure.test :refer [deftest is testing use-fixtures]]
     [o11ylite.store.services :as services]
+    [o11ylite.store.metrics.ingest :as metrics-ingest]
     [o11ylite.test-helpers :as h]
     [o11ylite.test-helpers.http :as http]))
 
@@ -174,11 +175,34 @@
     [{:bucket-counts (-bucket-counts 5) :count 5 :sum 10
       :attributes {"http.request.method" "GET"
                    "http.route" "/valid"
-                   "http.response.status_code" "200"}}
-     {:bucket-counts [100 0 0 0] :count 100 :sum 1000
-      :attributes {"http.request.method" "GET"
-                   "http.route" "/malformed"
                    "http.response.status_code" "200"}}])
+
+  ;; New ingestion rejects malformed bucket-count vectors, but legacy rows may
+  ;; already exist. Seed one directly to cover query-side exclusion.
+  (metrics-ingest/persist-batch!
+    (:db/duckdb-writer-metrics h/*system*)
+    (:db/sqlite h/*system*)
+    nil
+    [{:name "http.server.request.duration"
+      :service "mixed-bucket-service"
+      :timestamp (java.time.Instant/ofEpochMilli (+ fixture-start 2000))
+      :value 0.0
+      :hist.counts [100 0 0 0]
+      :hist.count 100
+      :hist.sum 1000.0
+      :scope.name "test-meter"
+      :scope.version ""
+      :meta.observed_time (java.time.Instant/now)
+      :attr.service.name "mixed-bucket-service"
+      :attr.http.request.method "GET"
+      :attr.http.route "/malformed"
+      :attr.http.response.status_code "200"}]
+    (set [:name :service :timestamp :value :hist.counts :hist.count :hist.sum
+          :scope.name :scope.version :meta.observed_time
+          :attr.service.name :attr.http.request.method :attr.http.route
+          :attr.http.response.status_code])
+    {}
+    [])
 
   (h/export-traces!
     {:service-name "traces-only-service"

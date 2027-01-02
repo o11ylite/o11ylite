@@ -410,8 +410,9 @@
          unit ""
          temporality :delta
          data-points [{:bucket-counts [0] :count 0}]}}]
-  ;; Inject boundaries into each data point (boundaries are metric-level but stored per-point in proto)
-  (let [data-points-with-boundaries (map #(assoc % :boundaries boundaries) data-points)
+  ;; Default boundaries come from the metric, but individual points may carry
+  ;; their own explicit_bounds (OTLP stores them on each HistogramDataPoint).
+  (let [data-points-with-boundaries (map #(merge {:boundaries boundaries} %) data-points)
         histogram (-> (Histogram/newBuilder)
                       (.setAggregationTemporality (-aggregation-temporality temporality))
                       (.addAllDataPoints (map -build-histogram-data-point data-points-with-boundaries))

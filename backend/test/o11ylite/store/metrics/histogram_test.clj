@@ -11,6 +11,59 @@
     [o11ylite.store.metrics.histogram-query :as histogram-query]))
 
 ;; ---------------------------------------------------------
+;; Boundary Normalization
+
+(deftest normalize-boundaries-test
+  (testing "drops a leading zero boundary"
+    (is (= [0.005 0.01 0.1]
+           (histogram/normalize-boundaries [0.0 0.005 0.01 0.1])))
+    (is (= [0.005 0.01 0.1]
+           (histogram/normalize-boundaries [0 0.005 0.01 0.1]))))
+
+  (testing "leaves boundary lists without a leading zero unchanged"
+    (is (= [0.005 0.01 0.1]
+           (histogram/normalize-boundaries [0.005 0.01 0.1])))
+    (is (= [1.0 2.0] (histogram/normalize-boundaries [1 2]))))
+
+  (testing "keeps a single zero boundary because removing it leaves no bucket edge"
+    (is (= [0.0] (histogram/normalize-boundaries [0.0])))
+    (is (= [] (histogram/normalize-boundaries []))))
+
+  (testing "nil boundaries normalize to an empty vector"
+    (is (= [] (histogram/normalize-boundaries nil)))))
+
+(deftest normalize-counts-test
+  (testing "removing a leading zero merges the first two buckets"
+    (is (= [5 4 1]
+           (histogram/normalize-counts [0 5 10] [2 3 4 1])))
+    (is (= [5 0 0 0]
+           (histogram/normalize-counts [0 0.005 0.01 0.025] [2 3 0 0 0]))
+        "counts are returned as a vector"))
+
+  (testing "identical canonical layouts preserve counts"
+    (is (= [246 0 0 0]
+           (histogram/normalize-counts [0.005 0.01 0.025] [246 0 0 0]))))
+
+  (testing "count/sum-only and malformed counts are preserved"
+    (is (= [] (histogram/normalize-counts [] [])))
+    (is (= [1 2]
+           (histogram/normalize-counts [0 0.005 0.01] [1 2])))))
+
+(deftest strictly-increasing-test
+  (testing "accepts empty, single, and increasing boundaries"
+    (is (histogram/strictly-increasing? []))
+    (is (histogram/strictly-increasing? [0.005]))
+    (is (histogram/strictly-increasing? [0.0 0.005 0.01 10.0])))
+
+  (testing "rejects duplicate or decreasing boundaries"
+    (is (not (histogram/strictly-increasing? [0.0 0.0 5.0 10.0])))
+    (is (not (histogram/strictly-increasing? [0.01 0.005])))
+    (is (not (histogram/strictly-increasing? [Double/NaN])))
+    (is (not (histogram/strictly-increasing? [Double/POSITIVE_INFINITY])))
+    (is (not (histogram/strictly-increasing? [Double/NEGATIVE_INFINITY])))
+    (is (not (histogram/strictly-increasing? [0.0 Double/NaN 1.0])))))
+
+;; ---------------------------------------------------------
 ;; Merge Bucket Counts
 
 (deftest merge-bucket-counts-test
