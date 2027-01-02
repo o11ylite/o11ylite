@@ -7,6 +7,7 @@ import {
   ArrowUp,
   ArrowUpDown,
   CheckCircle2,
+  CircleDashed,
   Globe,
   MessageSquare,
   Network,
@@ -130,17 +131,6 @@ function compareNames(a: ServiceActivityRow, b: ServiceActivityRow): number {
   return (a.activity?.kind ?? "").localeCompare(b.activity?.kind ?? "")
 }
 
-function coverageBadgeClass(tone: CoverageTone): string {
-  switch (tone) {
-    case "ok":
-      return "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400"
-    case "warning":
-      return "border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-400"
-    default:
-      return "text-muted-foreground"
-  }
-}
-
 const ACTIVITY_CHIP: Record<
   ServiceActivityKind,
   { icon: ReactNode; className: string }
@@ -222,15 +212,13 @@ function CoverageStatusTrigger({
 }
 
 function CoverageStatusCell({
-  activity,
   display,
   tooltip,
 }: {
-  activity: ServiceActivity | null
   display: ServiceCoverageDisplay
   tooltip: string
 }) {
-  if (activity && display.tone === "ok") {
+  if (display.tone === "ok") {
     return (
       <CoverageStatusTrigger
         tooltip={tooltip}
@@ -241,41 +229,23 @@ function CoverageStatusCell({
     )
   }
 
-  if (activity && display.tone === "warning") {
-    const sampled =
-      activity.coverage.source === "spans" ||
-      activity.provenance.source === "spans"
-    const attrsIncomplete =
-      activity.coverage.operation_attrs !== "complete" ||
-      activity.coverage.error_status !== "complete"
-    const parts: string[] = []
-    if (sampled) parts.push("Sampled")
-    if (attrsIncomplete) parts.push("Partial")
+  if (display.tone === "warning") {
     return (
-      <CoverageStatusTrigger tooltip={tooltip} className="rounded-full">
-        <Badge
-          variant="outline"
-          className={cn("gap-1", coverageBadgeClass("warning"))}
-        >
-          <AlertTriangle aria-hidden="true" />
-          <span>{parts.join(" · ") || "Review"}</span>
-        </Badge>
+      <CoverageStatusTrigger
+        tooltip={tooltip}
+        className="size-6 justify-center text-amber-600 dark:text-amber-400"
+      >
+        <AlertTriangle className="size-4" aria-hidden="true" />
       </CoverageStatusTrigger>
     )
   }
 
   return (
-    <CoverageStatusTrigger tooltip={tooltip} className="rounded-full">
-      <Badge
-        variant="outline"
-        className={cn(
-          display.tone === "warning" && "gap-1",
-          coverageBadgeClass(display.tone),
-        )}
-      >
-        {display.tone === "warning" && <AlertTriangle aria-hidden="true" />}
-        <span>{display.label}</span>
-      </Badge>
+    <CoverageStatusTrigger
+      tooltip={tooltip}
+      className="size-6 justify-center text-muted-foreground"
+    >
+      <CircleDashed className="size-4" aria-hidden="true" />
     </CoverageStatusTrigger>
   )
 }
@@ -546,7 +516,6 @@ export function ServicesOverviewTable({
                     </TableCell>
                     <TableCell>
                       <CoverageStatusCell
-                        activity={activity}
                         display={coverageDisplay}
                         tooltip={coverageTooltip}
                       />

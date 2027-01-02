@@ -5,7 +5,7 @@
 ;; disjoint span predicate so HTTP/RPC server spans, messaging consumer spans,
 ;; and unclassified server spans are never summed together. Consumer spans are
 ;; split into process and receive variants; process is preferred. Counts are
-;; sampled and never extrapolated.
+;; observed and never extrapolated.
 ;; ---------------------------------------------------------
 
 (ns o11ylite.store.services.span-fallback

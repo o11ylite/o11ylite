@@ -329,7 +329,7 @@ describe("describeActivityCoverage", () => {
     ).toBe("Messaging metrics")
   })
 
-  it("labels sampled server and consumer spans and surfaces warnings", () => {
+  it("labels trace-based server and consumer activity and surfaces warnings", () => {
     const sampled = {
       source: "spans" as const,
       protocols: ["http"],
@@ -351,8 +351,8 @@ describe("describeActivityCoverage", () => {
         serviceCoverage(),
       ),
     ).toMatchObject({
-      label: "Server spans (sampled)",
-      detail: "sampled · approximate",
+      label: "Server traces",
+      detail: "approximate · not extrapolated",
       tone: "warning",
     })
     expect(
@@ -366,8 +366,8 @@ describe("describeActivityCoverage", () => {
         serviceCoverage(),
       ),
     ).toMatchObject({
-      label: "Consumer spans (sampled)",
-      detail: "sampled · approximate",
+      label: "Consumer traces",
+      detail: "approximate · not extrapolated",
       tone: "warning",
     })
   })
@@ -422,7 +422,7 @@ describe("coverage tooltips", () => {
         serviceCoverage({ logs: false }),
       ),
     ).toContain(
-      "Server spans (sampled) · sampled · approximate · no logs · Source: Server spans (sampled, approximate; counts are not extrapolated)",
+      "Server traces · approximate · not extrapolated · no logs · Source: Server traces (observed; approximate, counts are not extrapolated)",
     )
   })
 
@@ -508,7 +508,7 @@ describe("activity RED summaries", () => {
     })
   })
 
-  it("formats rates and counts with the activity unit and sampled marker", () => {
+  it("formats rates and counts with the activity unit and trace fallback marker", () => {
     expect(summarizeActivityRate(activity())).toEqual({
       value: "0.5 requests/s",
       detail: "10 requests",
@@ -542,7 +542,7 @@ describe("activity RED summaries", () => {
       ),
     ).toEqual({
       value: "0.05 requests/s",
-      detail: "3 requests (sampled)",
+      detail: "3 requests (from traces)",
     })
   })
 
@@ -575,7 +575,7 @@ describe("activity RED summaries", () => {
       "rate",
     )
     expect(spanInfo.details.join(" ")).toContain(
-      "Consumer spans (sampled, approximate",
+      "Consumer traces (observed; approximate",
     )
   })
 })

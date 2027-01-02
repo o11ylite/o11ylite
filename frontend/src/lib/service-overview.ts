@@ -129,8 +129,8 @@ export function activitySourceLabel(
   const source = activity.provenance.source ?? activity.coverage.source
   if (source === "spans") {
     return activity.kind === "messaging_consumer"
-      ? "Consumer spans (sampled)"
-      : "Server spans (sampled)"
+      ? "Consumer traces"
+      : "Server traces"
   }
   switch (activity.kind) {
     case "http_server":
@@ -149,8 +149,8 @@ export function describeSignalSource(
   kind?: ServiceActivityKind,
 ): string {
   if (provenance.source === "spans") {
-    const subject = kind === "messaging_consumer" ? "Consumer spans" : "Server spans"
-    return `${subject} (sampled, approximate; counts are not extrapolated)`
+    const subject = kind === "messaging_consumer" ? "Consumer traces" : "Server traces"
+    return `${subject} (observed; approximate, counts are not extrapolated)`
   }
   if (provenance.source === "metrics") {
     let base: string
@@ -225,7 +225,7 @@ export function signalInfo(
         `Source: ${describeSignalSource(provenance, activity.kind)}.`,
       ]
       if (provenance.source === "spans") {
-        details.push("Span counts are sampled observations, not extrapolated.")
+        details.push("Counts come from observed traces and are not extrapolated.")
       }
       return { ...info, details: [...details, ...info.details] }
     }
@@ -264,10 +264,10 @@ export function summarizeActivityRate(
     }
   }
   const count = summary.count ?? 0
-  const sampled = provenance.source === "spans" || coverage.source === "spans"
+  const traceBased = provenance.source === "spans" || coverage.source === "spans"
   return {
     value: formatRate(summary.rate, unit),
-    detail: `${formatUnitCount(count, unit)}${sampled ? " (sampled)" : ""}`,
+    detail: `${formatUnitCount(count, unit)}${traceBased ? " (from traces)" : ""}`,
   }
 }
 
@@ -631,11 +631,11 @@ export function describeActivityCoverage(
 ): ServiceCoverageDisplay {
   const label = activitySourceLabel(activity)
   const warnings: string[] = []
-  const isSampled =
+  const isTraceBased =
     activity.coverage.source === "spans" ||
     activity.provenance.source === "spans"
-  if (isSampled) {
-    warnings.push("sampled · approximate")
+  if (isTraceBased) {
+    warnings.push("approximate · not extrapolated")
   }
   if (activity.coverage.operation_attrs !== "complete") {
     warnings.push(`operation attrs ${activity.coverage.operation_attrs}`)
@@ -650,7 +650,7 @@ export function describeActivityCoverage(
   return {
     label,
     detail: warnings.join(" · "),
-    tone: hasAttributeWarning || isSampled ? "warning" : "ok",
+    tone: hasAttributeWarning || isTraceBased ? "warning" : "ok",
   }
 }
 

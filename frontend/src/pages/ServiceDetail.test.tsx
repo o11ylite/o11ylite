@@ -876,17 +876,17 @@ describe("ServiceDetail page", () => {
     ).not.toBeInTheDocument()
   })
 
-  it("renders observed dependencies with downstream link, direction, evidence, and sampled note", async () => {
+  it("renders observed dependencies with downstream link, direction, evidence, and observed note", async () => {
     const user = userEvent.setup()
     renderServiceDetail()
 
     const section = await screen.findByRole("region", {
       name: "Observed dependencies",
     })
-    expect(within(section).getByText("Sampled traces")).toBeInTheDocument()
+    expect(within(section).getByText("Observed traces")).toBeInTheDocument()
     expect(
       within(section).getByText(
-        /Downstream services observed from parent-child trace spans\. Sampled evidence, not full request traffic\./,
+        /Downstream services observed from parent-child trace spans\. Observed trace evidence, not full request traffic\./,
       ),
     ).toBeInTheDocument()
     expect(
@@ -964,7 +964,7 @@ describe("ServiceDetail page", () => {
 
     expect(
       within(section).getByText(
-        /Evidence: trace parent-child spans \(sampled, not extrapolated\)\. Client metrics and server\.address are not used because proxies can forward the Host header\./,
+        /Evidence: trace parent-child spans \(observed, not extrapolated\)\. Client metrics and server\.address are not used because proxies can forward the Host header\./,
       ),
     ).toBeInTheDocument()
   })
@@ -1159,7 +1159,7 @@ describe("ServiceDetail page", () => {
     ).toHaveTextContent("—")
     expect(
       within(section).getByTitle(
-        "Caller span duration p50 (sampled); latency available for 2 of 4 observed calls.",
+        "Caller span duration p50 (observed); latency available for 2 of 4 observed calls.",
       ),
     ).toHaveTextContent("20 ms")
     expect(
@@ -1312,11 +1312,11 @@ describe("ServiceDetail page", () => {
     expect(within(messagingRow).getByText("Logs unavailable")).toBeInTheDocument()
 
     await user.click(screen.getByRole("button", { name: "RPC/gRPC server" }))
-    expect(await screen.findByText("2 requests (sampled)")).toBeInTheDocument()
+    expect(await screen.findByText("2 requests (from traces)")).toBeInTheDocument()
     expect(
-      screen.getByRole("columnheader", { name: "Requests (sampled)" }),
+      screen.getByRole("columnheader", { name: "Requests (from traces)" }),
     ).toBeInTheDocument()
-    expect(screen.getByText("Showing sampled server spans")).toBeInTheDocument()
+    expect(screen.getByText("Showing traces only")).toBeInTheDocument()
     const rpcRow = screen.getByRole("row", { name: /orders\.OrderService\/GetOrder/ })
     expect(within(rpcRow).getByText("RPC/gRPC")).toBeInTheDocument()
     const rpcTraces = decodeExploreHref(
@@ -1338,7 +1338,7 @@ describe("ServiceDetail page", () => {
 
     await user.click(screen.getByRole("button", { name: "Other server spans" }))
     expect(
-      await screen.findByRole("columnheader", { name: "Operations (sampled)" }),
+      await screen.findByRole("columnheader", { name: "Operations (from traces)" }),
     ).toBeInTheDocument()
     expect(screen.getByRole("columnheader", { name: "Operation rate" })).toBeInTheDocument()
     const genericRow = screen.getByRole("row", { name: /background-job/ })
@@ -1761,7 +1761,7 @@ describe("ServiceDetail page", () => {
     ).toBeInTheDocument()
   })
 
-  it("explains sampled span fallback and links to OBI for HTTP without server metrics", async () => {
+  it("explains trace fallback and links to OBI for HTTP without server metrics", async () => {
     const user = userEvent.setup()
     const spanOnlyOverview: ServiceOverview = {
       ...okOverview,
@@ -1820,11 +1820,11 @@ describe("ServiceDetail page", () => {
     renderServiceDetail()
 
     expect(
-      await screen.findByText("Showing sampled server spans"),
+      await screen.findByText("Showing traces only"),
     ).toBeInTheDocument()
-    expect(screen.queryByText("Server spans (sampled)")).not.toBeInTheDocument()
+    expect(screen.queryByText("Server traces")).not.toBeInTheDocument()
     expect(screen.queryByText("Request metrics: Available")).not.toBeInTheDocument()
-    expect(screen.getByText("6 requests (sampled)")).toBeInTheDocument()
+    expect(screen.getByText("6 requests (from traces)")).toBeInTheDocument()
 
     const notice = screen.getByRole("status")
     expect(notice).toHaveTextContent(
@@ -1847,16 +1847,16 @@ describe("ServiceDetail page", () => {
       name: "Telemetry coverage details",
     })
     expect(
-      within(coverageDetails).getByText("Server spans (sampled)"),
+      within(coverageDetails).getByText("Server traces"),
     ).toBeInTheDocument()
 
     const guidance = screen.getByRole("region", {
       name: "Service setup guidance",
     })
     expect(guidance).toHaveTextContent("Add server-side HTTP server metrics")
-    expect(guidance).toHaveTextContent(/Showing HTTP server from Server spans \(sampled\)/i)
+    expect(guidance).toHaveTextContent(/Showing HTTP server from Server traces/i)
     expect(guidance).toHaveTextContent(/no http\.server\.request\.duration metric was found/i)
-    expect(guidance).toHaveTextContent(/Counts from spans are sampled and approximate/i)
+    expect(guidance).toHaveTextContent(/Counts from traces are approximate and not extrapolated/i)
     expect(guidance).toHaveTextContent(/use OBI for zero-code HTTP\/gRPC on Kubernetes/i)
     expect(
       within(guidance).getByRole("link", { name: "OBI setup guide" }),
@@ -1908,9 +1908,9 @@ describe("ServiceDetail page", () => {
     renderServiceDetail()
 
     expect(
-      await screen.findByText("Showing sampled consumer spans"),
+      await screen.findByText("Showing traces only"),
     ).toBeInTheDocument()
-    expect(screen.queryByText("Consumer spans (sampled)")).not.toBeInTheDocument()
+    expect(screen.queryByText("Consumer traces")).not.toBeInTheDocument()
     const notice = screen.getByRole("status")
     expect(notice).toHaveTextContent(/no messaging metrics were found/i)
     expect(
@@ -1930,7 +1930,7 @@ describe("ServiceDetail page", () => {
       name: "Telemetry coverage details",
     })
     expect(
-      within(coverageDetails).getByText("Consumer spans (sampled)"),
+      within(coverageDetails).getByText("Consumer traces"),
     ).toBeInTheDocument()
 
     const guidance = screen.getByRole("region", {

@@ -123,7 +123,7 @@ export function ServiceDependencyGraph({
           <desc id={descriptionId}>
             {`${sourceService} has ${dependencies.length} observed downstream ${
               dependencies.length === 1 ? "dependency" : "dependencies"
-            } from sampled traces.`}
+            } from observed traces.`}
           </desc>
 
           {edges.map(

@@ -553,7 +553,11 @@ describe("Services page", () => {
 
     // Partial error-status coverage hides potentially undercounted error figures.
     expect(screen.getByText("Error status incomplete")).toBeInTheDocument()
-    expect(within(ordersRow).getByText("Partial")).toBeInTheDocument()
+    expect(
+      within(ordersRow).getByRole("button", {
+        name: /Coverage details: .*error status partial/,
+      }),
+    ).toBeInTheDocument()
     expect(
       within(ordersRow).getByTitle(
         /Request metrics · error status partial · no traces/,
@@ -561,17 +565,21 @@ describe("Services page", () => {
     ).toBeInTheDocument()
     expect(screen.queryByText("2.00%")).not.toBeInTheDocument()
 
-    // Server-span fallback is labelled as sampled/approximate, and misses stay explicit.
+    // Trace fallback is labelled as approximate, and misses stay explicit.
     const spanOnlyRow = screen
       .getByRole("link", { name: "span-only" })
       .closest("tr")!
-    expect(within(spanOnlyRow).getByText("Sampled")).toBeInTheDocument()
+    const spanOnlyCoverage = within(spanOnlyRow).getByRole("button", {
+      name: /Coverage details: Server traces · approximate · not extrapolated/,
+    })
+    expect(spanOnlyCoverage).toHaveTextContent("")
+    expect(within(spanOnlyRow).queryByText("From traces")).not.toBeInTheDocument()
     expect(
       within(spanOnlyRow).getByTitle(
-        /Server spans \(sampled\) · sampled · approximate · no logs/,
+        /Server traces · approximate · not extrapolated · no logs/,
       ),
     ).toBeInTheDocument()
-    expect(screen.getByText("6 requests (sampled)")).toBeInTheDocument()
+    expect(screen.getByText("6 requests (from traces)")).toBeInTheDocument()
     expect(screen.getByText("50.00%")).toBeInTheDocument()
     expect(
       screen.getByTitle(
@@ -889,7 +897,7 @@ describe("Services page", () => {
       screen.getByText(/Other services have no telemetry in this range/i),
     ).toBeInTheDocument()
     expect(
-      screen.getByText(/Some services are showing sampled spans without server-side metrics/i),
+      screen.getByText(/Some services are showing data from traces without server-side metrics/i),
     ).toBeInTheDocument()
     expect(
       screen.getByRole("link", { name: "OBI setup guide" }),
@@ -902,7 +910,7 @@ describe("Services page", () => {
     ).toBeInTheDocument()
   })
 
-  it("shows guidance when only sampled spans are available", async () => {
+  it("shows guidance when only traces are available", async () => {
     const spanOnly = mockServices.filter((service) => service.name === "span-only")
     server.use(
       http.get("/api/services/summary", () =>
@@ -916,7 +924,7 @@ describe("Services page", () => {
       screen.getByText("Some services lack server-side metrics"),
     ).toBeInTheDocument()
     expect(
-      screen.getByText(/showing sampled spans because no server-side HTTP, RPC\/gRPC, or messaging metrics/i),
+      screen.getByText(/showing data from traces because no server-side HTTP, RPC\/gRPC, or messaging metrics/i),
     ).toBeInTheDocument()
     expect(screen.getByRole("link", { name: "OBI setup guide" })).toBeInTheDocument()
   })

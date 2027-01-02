@@ -9,7 +9,7 @@
 ;; server.address are never used as a dependency source because reverse
 ;; proxies can rewrite or forward the Host header.
 ;;
-;; Trace evidence is sampled: counts, rates, latency, and errors describe
+;; Trace evidence is observed: counts, rates, latency, and errors describe
 ;; observed spans only and are never extrapolated. Incomplete trace pairs
 ;; are not guessed; missing trace context yields an explicit empty reason.
 ;; ---------------------------------------------------------
@@ -244,7 +244,7 @@
    Returns a map with :provenance, :coverage, :empty_reason, and
    :dependencies. Each dependency is a caller span -> callee span pair between
    different services (direction outbound/source->target), with sampled call
-   count/rate, last observation, error fields when status coverage is complete,
+   observed count/rate, last observation, error fields when status coverage is complete,
    and latency quantiles from caller span durations. Internal spans and
    same-service pairs are excluded. When no edges are observed, :dependencies
    is empty and :empty_reason is \"missing_traces\" or

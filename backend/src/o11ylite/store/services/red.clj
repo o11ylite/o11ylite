@@ -135,16 +135,16 @@
         latency-definition
         (case kind
           :http_server
-          "Server-side HTTP request latency from the same source as Request rate. Client latency is excluded. Metric histograms use explicit bucket boundaries; server-span fallback uses sampled span durations."
+          "Server-side HTTP request latency from the same source as Request rate. Client latency is excluded. Metric histograms use explicit bucket boundaries; trace fallback uses observed span durations."
 
           :rpc_server
-          "Server-side RPC/gRPC request latency from the same source as Request rate. Client latency is excluded. Metric histograms use explicit bucket boundaries; server-span fallback uses sampled span durations."
+          "Server-side RPC/gRPC request latency from the same source as Request rate. Client latency is excluded. Metric histograms use explicit bucket boundaries; trace fallback uses observed span durations."
 
           :messaging_consumer
-          "Consumer-side message processing latency from the same source as Message rate. Producer/send latency is excluded. Metric histograms use explicit bucket boundaries; consumer-span fallback uses sampled span durations."
+          "Consumer-side message processing latency from the same source as Message rate. Producer/send latency is excluded. Metric histograms use explicit bucket boundaries; trace fallback uses observed span durations."
 
           :generic
-          "Server span duration from the same source as Operation rate. Sampled server spans are used.")]
+          "Server span duration from the same source as Operation rate. Observed server spans are used.")]
     {:rate {:name rate_label
             :unit unit
             :definition rate-definition
@@ -413,8 +413,8 @@
        :latency-source (str/join ", " metric-names)})))
 
 (defn span-provenance
-  "Build provenance for span-backed activities. Span counts are sampled and
-   not extrapolated."
+  "Build provenance for span-backed activities. Span counts are observed,
+   approximate, and not extrapolated."
   [kind]
   (let [protocol (kind-protocol kind)
         base-source (if (= :messaging_consumer kind)
