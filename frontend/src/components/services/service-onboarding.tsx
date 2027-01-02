@@ -75,8 +75,7 @@ export function ServicesEmptyState() {
           Services appear after O11yLite receives OTLP telemetry with a{" "}
           <code className="font-mono text-xs">service.name</code> resource
           attribute. The Services view needs server-side RED metrics for HTTP,
-          RPC/gRPC, or messaging activity (or sampled spans as a
-          fallback).
+          RPC/gRPC, or messaging activity (or traces as a fallback).
         </p>
         <ul className="list-disc space-y-1 pl-5 text-muted-foreground">
           <li>
@@ -170,8 +169,8 @@ export function ServicesCoverageNotice({
   if (noActivitySource.length > 0) {
     details.push(
       noActivitySource.length === services.length
-        ? "Telemetry is present, but no service has server-side HTTP, RPC/gRPC, or messaging metrics (or sampled spans) in this range."
-        : "Some services have telemetry in range but no server-side HTTP, RPC/gRPC, or messaging metrics (or sampled spans).",
+        ? "Telemetry is present, but no service has server-side HTTP, RPC/gRPC, or messaging metrics (or traces as a fallback) in this range."
+        : "Some services have telemetry in range but no server-side HTTP, RPC/gRPC, or messaging metrics (or traces as a fallback).",
     )
   }
   if (noTelemetry.length > 0) {
@@ -190,8 +189,8 @@ export function ServicesCoverageNotice({
   if (spansOnly.length > 0) {
     details.push(
       noActivitySource.length > 0 || noTelemetry.length > 0
-        ? "Some services are showing sampled spans without server-side metrics."
-        : "Some services are showing sampled spans because no server-side HTTP, RPC/gRPC, or messaging metrics were found in this range.",
+        ? "Some services are showing data from traces without server-side metrics."
+        : "Some services are showing data from traces because no server-side HTTP, RPC/gRPC, or messaging metrics were found in this range.",
     )
   }
 
@@ -283,7 +282,7 @@ function coverageGuidance(
           <code className="font-mono text-xs">
             messaging.process.duration
           </code>{" "}
-          metrics, or falls back to sampled spans. Existing SDK or
+          metrics, or falls back to observed traces. Existing SDK or
           Collector instrumentation works if it emits those server-side metrics
           with the required request attributes; for zero-code HTTP/gRPC on
           Kubernetes, use OBI.
@@ -300,7 +299,7 @@ function coverageGuidance(
           that it exports telemetry with a{" "}
           <code className="font-mono text-xs">service.name</code> resource
           attribute and sends server-side HTTP, RPC/gRPC, or messaging metrics
-          (or sampled spans). Existing SDK or Collector instrumentation works if
+          (or traces as a fallback). Existing SDK or Collector instrumentation works if
           it emits the required server metrics; for zero-code HTTP/gRPC on
           Kubernetes, use OBI.
         </>
@@ -314,7 +313,7 @@ function coverageGuidance(
         <>
           Widen the time range if the service still exports telemetry;
           otherwise check its OTLP export. The Services view needs server-side
-          HTTP, RPC/gRPC, or messaging metrics (or sampled spans). Existing SDK
+          HTTP, RPC/gRPC, or messaging metrics (or traces as a fallback). Existing SDK
           or Collector instrumentation works if it emits the required server
           metrics; for zero-code HTTP/gRPC on Kubernetes, use OBI.
         </>
@@ -349,8 +348,8 @@ function coverageGuidance(
             <>
               Showing {activity.label} from {activitySourceLabel(activity)}{" "}
               because no <code className="font-mono text-xs">{metric}</code>{" "}
-              metric was found in this range. Counts from spans are sampled and
-              approximate. Emit{" "}
+              metric was found in this range. Counts from traces are approximate
+              and not extrapolated. Emit{" "}
               <code className="font-mono text-xs">{metric}</code> from your
               existing SDK or Collector to get complete metrics
               {showObi

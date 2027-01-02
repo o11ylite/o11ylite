@@ -82,7 +82,7 @@ export function ServiceOperationsTable({
     activity.unit.charAt(0).toUpperCase() + activity.unit.slice(1)
   const countHeader =
     activity.coverage.source === "spans"
-      ? `${countHeaderBase} (sampled)`
+      ? `${countHeaderBase} (from traces)`
       : countHeaderBase
 
   return (

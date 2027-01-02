@@ -40,7 +40,7 @@ function friendlyStatusLabel(status: ServiceCoverageStatus): string {
   }
 }
 
-function isSampledActivity(activity: ServiceActivityDetail | null | undefined) {
+function isTraceBasedActivity(activity: ServiceActivityDetail | null | undefined) {
   return (
     activity != null &&
     (activity.coverage.source === "spans" ||
@@ -84,24 +84,24 @@ function coverageNotice(
 
   if (!activity) return null
 
-  if (isSampledActivity(activity)) {
+  if (isTraceBasedActivity(activity)) {
     const showObi = activity.kind !== "messaging_consumer"
     if (activity.kind === "generic") {
       return {
-        title: "Showing sampled server spans",
-        body: "Counts and latency are approximate and not extrapolated. These server spans are not classified as HTTP, RPC/gRPC, or messaging. Emit server-side metrics from your SDK/Collector, or use OBI for zero-code HTTP/gRPC on Kubernetes.",
+        title: "Showing traces only",
+        body: "Counts and latency are approximate and not extrapolated. These traces are not classified as HTTP, RPC/gRPC, or messaging. Emit server-side metrics from your SDK/Collector, or use OBI for zero-code HTTP/gRPC on Kubernetes.",
         showObi: true,
       }
     }
     if (activity.kind === "messaging_consumer") {
       return {
-        title: "Showing sampled consumer spans",
+        title: "Showing traces only",
         body: "Counts and processing latency are approximate and not extrapolated because no messaging metrics were found. Emit server-side messaging metrics from your SDK/Collector for complete data.",
         showObi: false,
       }
     }
     return {
-      title: "Showing sampled server spans",
+      title: "Showing traces only",
       body: "Counts and latency are approximate and not extrapolated because no server-side request metrics were found for this activity. Emit server-side metrics from your SDK/Collector, or use OBI for zero-code HTTP/gRPC on Kubernetes.",
       showObi,
     }
@@ -130,7 +130,7 @@ export function ServiceCoveragePanel({
   const traceFrom = new Date(overview.window.start_ms).toISOString()
   const traceTo = new Date(overview.window.end_ms).toISOString()
   const notice = coverageNotice(overview, activity)
-  const sampled = isSampledActivity(activity)
+  const traceBased = isTraceBasedActivity(activity)
   const operationAttrsIncomplete =
     activity != null && activity.coverage.operation_attrs !== "complete"
   const errorStatusIncomplete =
@@ -140,7 +140,7 @@ export function ServiceCoveragePanel({
     coverage.status !== "ok" ||
     !coverage.traces ||
     !coverage.logs ||
-    sampled ||
+    traceBased ||
     operationAttrsIncomplete ||
     errorStatusIncomplete
   const provenanceSummary = activity ? (

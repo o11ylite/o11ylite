@@ -62,7 +62,7 @@ function latencyTitle(
   dependency: ServiceDependency,
   quantile: "p50" | "p90" | "p99",
 ): string {
-  const base = `Caller span duration ${quantile} (sampled)`
+  const base = `Caller span duration ${quantile} (observed)`
   if (dependency.latency_status === "complete") return base
   return `${base}; latency available for ${formatCount(dependency.latency_observed_count)} of ${formatCount(dependency.call_count)} observed calls.`
 }
@@ -143,12 +143,12 @@ export function ServiceObservedDependencies({
             Observed dependencies
           </CardTitle>
           {dependencies.length > 0 && (
-            <Badge variant="outline">Sampled traces</Badge>
+            <Badge variant="outline">Observed traces</Badge>
           )}
         </div>
         <CardDescription>
-          Downstream services observed from parent-child trace spans. Sampled
-          evidence, not full request traffic.
+          Downstream services observed from parent-child trace spans. Observed
+          trace evidence, not full request traffic.
         </CardDescription>
       </CardHeader>
       <CardContent className="space-y-4">
@@ -288,7 +288,7 @@ export function ServiceObservedDependencies({
           </>
         )}
         <p className="text-xs text-muted-foreground">
-          Evidence: trace parent-child spans ({provenance.sampling}
+          Evidence: trace parent-child spans (observed
           {provenance.approximate ? ", not extrapolated" : ""}). Client metrics
           and server.address are not used because proxies can forward the Host
           header.

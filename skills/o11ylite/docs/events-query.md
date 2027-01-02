@@ -70,7 +70,7 @@ Each activity under `activities` contains:
   (`span.kind = server`, operation = span name).
 
 Metrics for one activity kind are never combined with spans of the same kind
-when the metric source exists. Span-fallback counts are sampled observations;
+when the metric source exists. Span-fallback counts are observed from traces;
 `provenance.sampling` is `sampled`, `provenance.approximate` is `true`, and
 counts are not extrapolated.
 
@@ -92,7 +92,7 @@ counts are not extrapolated.
   classification does not apply. When `error_status` coverage is `partial` or
   `missing`, or there are no observations, error fields are `null`.
 - Latency comes from the same selected source as count/rate (metric histogram
-  buckets or sampled span durations). Application errors from logs/exceptions
+  buckets or observed span durations). Application errors from logs/exceptions
   are never mixed into Error rate.
 
 **Service-level `coverage`** contains `status` (`ok`, `no_data`,
@@ -181,7 +181,7 @@ cannot create a false edge.
 
 - Dependencies are service-level, outbound only (`source_service` ->
   `target_service`), sorted by `call_count` descending then target name.
-- Trace evidence is sampled: counts and rates are observed span pairs, not
+- Trace evidence is observed: counts and rates are observed span pairs, not
   extrapolated request totals, and `provenance.sampling` is `sampled` /
   `approximate` is `true`. `call_rate` is observed calls per second over the
   requested window. Incomplete trace pairs (missing parent or child span) are
