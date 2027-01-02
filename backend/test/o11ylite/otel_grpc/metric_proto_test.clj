@@ -67,6 +67,7 @@
       (is (= {:name "cpu.utilization"
               :service "test-service"
               :timestamp test-timestamp
+              :start_timestamp nil
               :value 42.5
               :scope.name "test-meter"
               :scope.version "1.0.0"
@@ -79,6 +80,7 @@
       (is (= {:name "cpu.utilization"
               :service "test-service"
               :timestamp test-timestamp
+              :start_timestamp nil
               :value 38.2
               :scope.name "test-meter"
               :scope.version "1.0.0"
@@ -91,6 +93,7 @@
       (is (= {:name "memory.used"
               :service "test-service"
               :timestamp test-timestamp
+              :start_timestamp nil
               :value 1024000.0
               :scope.name "test-meter"
               :scope.version "1.0.0"
@@ -100,6 +103,135 @@
 
       ;; meta.observed_time should be present
       (is (every? #(instance? Instant (:meta.observed_time %)) data-points)))))
+
+(deftest parse-metrics-request-timestamps-test
+  (testing "start_timestamp follows metric type and temporality rules"
+    (let [end-ns 1000000000000000000
+          start-ns 999999999000000000
+          end (Instant/ofEpochSecond 1000000000)
+          start (Instant/ofEpochSecond 999999999)
+          request (otlp/build-metrics-request
+                    {:service-name "test-service"
+                     :meter-name "test-meter"
+                     :metrics
+                     [(otlp/build-sum-metric
+                        {:name "delta.sum"
+                         :temporality :delta
+                         :data-points [{:value 80
+                                        :start-time-ns start-ns
+                                        :time-ns end-ns
+                                        :attributes {"case" "delta-sum-valid"}}
+                                       {:value 1
+                                        :time-ns end-ns
+                                        :attributes {"case" "delta-sum-no-start"}}
+                                       {:value 1
+                                        :start-time-ns (+ end-ns 1000000000)
+                                        :time-ns end-ns
+                                        :attributes {"case" "delta-sum-reversed"}}
+                                       {:value 1
+                                        :start-time-ns start-ns
+                                        :time-ns 0
+                                        :attributes {"case" "delta-sum-no-end"}}]})
+                      (otlp/build-histogram-metric
+                        {:name "delta.histogram"
+                         :temporality :delta
+                         :boundaries [0.1 0.5]
+                         :data-points [{:bucket-counts [1 2 3]
+                                        :count 6
+                                        :sum 1.5
+                                        :start-time-ns start-ns
+                                        :time-ns end-ns
+                                        :attributes {"case" "delta-hist-valid"}}
+                                       {:bucket-counts [1 2 3]
+                                        :count 6
+                                        :sum 1.5
+                                        :time-ns end-ns
+                                        :attributes {"case" "delta-hist-no-start"}}
+                                       {:bucket-counts [1 2 3]
+                                        :count 6
+                                        :sum 1.5
+                                        :start-time-ns (+ end-ns 1000000000)
+                                        :time-ns end-ns
+                                        :attributes {"case" "delta-hist-reversed"}}]})
+                      (otlp/build-gauge-metric
+                        {:name "gauge.value"
+                         :data-points [{:value 42
+                                        :start-time-ns start-ns
+                                        :time-ns end-ns
+                                        :attributes {"case" "gauge-with-start"}}
+                                       {:value 43
+                                        :start-time-ns start-ns
+                                        :time-ns 0
+                                        :attributes {"case" "gauge-no-end"}}]})
+                      (otlp/build-sum-metric
+                        {:name "cumulative.sum"
+                         :temporality :cumulative
+                         :data-points [{:value 250
+                                        :start-time-ns 900000000000000000
+                                        :time-ns end-ns
+                                        :attributes {"case" "cumulative-sum"}}
+                                       {:value 1
+                                        :start-time-ns start-ns
+                                        :time-ns 0
+                                        :attributes {"case" "cumulative-sum-no-end"}}]})
+                      (otlp/build-histogram-metric
+                        {:name "cumulative.histogram"
+                         :temporality :cumulative
+                         :boundaries [0.1 0.5]
+                         :data-points [{:bucket-counts [1 2 3]
+                                        :count 6
+                                        :sum 1.5
+                                        :start-time-ns 900000000000000000
+                                        :time-ns end-ns
+                                        :attributes {"case" "cumulative-hist"}}]})]})
+          data-points (:data-points (metric-proto/parse-metrics-request request))
+          by-case (into {} (map (juxt #(get % :attr.case) identity)) data-points)]
+      (is (= 12 (count data-points)))
+
+      (testing "delta sum/histogram keep a valid OTLP start/end interval"
+        (let [dp (get by-case "delta-sum-valid")]
+          (is (= end (:timestamp dp)))
+          (is (= start (:start_timestamp dp)))
+          (is (not (contains? dp :o11ylite.metrics/source-end))))
+        (let [dp (get by-case "delta-hist-valid")]
+          (is (= end (:timestamp dp)))
+          (is (= start (:start_timestamp dp)))
+          (is (= [1 2 3] (:hist.counts dp)))))
+
+      (testing "delta timestamps are nullable when missing, invalid, or out of order"
+        (doseq [case-name ["delta-sum-no-start" "delta-sum-reversed"
+                           "delta-hist-no-start" "delta-hist-reversed"]]
+          (is (nil? (:start_timestamp (get by-case case-name))) case-name))
+        (let [dp (get by-case "delta-sum-no-end")]
+          (is (= (:meta.observed_time dp) (:timestamp dp)))
+          (is (nil? (:start_timestamp dp)))))
+
+      (testing "gauges keep timestamp but never infer an interval"
+        (let [dp (get by-case "gauge-with-start")]
+          (is (= end (:timestamp dp)))
+          (is (nil? (:start_timestamp dp))))
+        (let [dp (get by-case "gauge-no-end")]
+          (is (= (:meta.observed_time dp) (:timestamp dp)))
+          (is (nil? (:start_timestamp dp)))))
+
+      (testing "cumulative points carry validated source end time for the normalizer"
+        (let [dp (get by-case "cumulative-sum")]
+          (is (= end (:timestamp dp)))
+          (is (nil? (:start_timestamp dp)))
+          (is (= end (:o11ylite.metrics/source-end dp)))
+          (is (= (Instant/ofEpochSecond 900000000)
+                 (:o11ylite.metrics/source-start dp))))
+        (let [dp (get by-case "cumulative-hist")]
+          (is (= end (:timestamp dp)))
+          (is (nil? (:start_timestamp dp)))
+          (is (= end (:o11ylite.metrics/source-end dp)))
+          (is (= (Instant/ofEpochSecond 900000000)
+                 (:o11ylite.metrics/source-start dp))))
+        (let [dp (get by-case "cumulative-sum-no-end")]
+          (is (= (:meta.observed_time dp) (:timestamp dp)))
+          (is (contains? dp :o11ylite.metrics/source-end))
+          (is (nil? (:o11ylite.metrics/source-end dp)))
+          (is (= start (:o11ylite.metrics/source-start dp))))))))
 
 (deftest parse-metrics-request-metadata-test
   (testing "Extracts metrics metadata keyed by name"

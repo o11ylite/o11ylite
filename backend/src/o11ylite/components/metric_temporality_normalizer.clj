@@ -5,10 +5,14 @@
 ;; Converts cumulative sum metrics to delta by tracking previous values.
 ;;
 ;; State structure:
-;;   For sums:       {series-key -> {:value <number> :last-seen <instant>}}
-;;   For histograms: {series-key -> {:hist.counts [...] :hist.count N :hist.sum X :last-seen <instant>}}
+;;   For sums:       {series-key -> {:value <number> :source-timestamp <instant-or-nil> :last-seen <instant>}}
+;;   For histograms: {series-key -> {:hist.counts [...] :hist.count N :hist.sum X
+;;                                    :source-timestamp <instant-or-nil> :last-seen <instant>}}
 ;;
 ;; Series key is derived from (metric-name, sorted-attributes).
+;; :source-timestamp is the last successfully persisted source point's OTLP
+;; end time, kept separate from :last-seen (the in-memory processing time used
+;; for TTL eviction).
 ;;
 ;; Design notes:
 ;; - State is updated AFTER persist-batch! to ensure we don't "commit"
@@ -69,6 +73,31 @@
   [data-point]
   (contains? data-point :hist.counts))
 
+(def ^:private source-end-key
+  "Transient parser key carrying a cumulative point's validated OTLP end time
+   (nil when missing or invalid). Direct callers without the key fall back to
+   :timestamp."
+  :o11ylite.metrics/source-end)
+
+(def ^:private source-start-key :o11ylite.metrics/source-start)
+
+(defn source-end-timestamp
+  "Return the source end timestamp for a cumulative data point.
+   Parser-produced cumulative points carry the transient source-end key (which
+   may be nil when the OTLP end time was missing or invalid). Direct callers
+   without the key fall back to :timestamp."
+  [data-point]
+  (if (contains? data-point source-end-key)
+    (get data-point source-end-key)
+    (:timestamp data-point)))
+
+(defn source-start-timestamp
+  "Return the cumulative aggregation start timestamp, or nil when absent or
+   invalid. Used only to detect source restarts/gaps, never as the delta
+   interval start."
+  [data-point]
+  (get data-point source-start-key))
+
 (defn- -compute-histogram-delta
   "Compute delta for histogram fields.
    Returns map with delta values: {:hist.counts [...] :hist.count N :hist.sum X}.
@@ -88,10 +117,12 @@
   "Compute delta value for a cumulative data point (sum or histogram).
    
    For sums:
-     Returns {:delta <number>} if previous value exists
+     Returns {:delta <number> :previous-source-timestamp <instant-or-nil>}
+     if previous value exists
    
    For histograms:
-     Returns {:hist.counts [...] :hist.count N :hist.sum X} if previous state exists
+     Returns {:hist.counts [...] :hist.count N :hist.sum X
+              :previous-source-timestamp <instant-or-nil>} if previous state exists
      Note: Values may be negative if a reset occurred - caller handles reset detection
    
    Returns nil if this is the first observation (caller should drop the data point)
@@ -101,21 +132,26 @@
   (let [state-atom (:state normalizer)
         key (series/series-key data-point)]
     (when-let [entry (get @state-atom key)]
-      (if (-histogram-data-point? data-point)
-        (-compute-histogram-delta data-point entry)
-        {:delta (- (:value data-point) (:value entry))}))))
+      (let [delta (if (-histogram-data-point? data-point)
+                    (-compute-histogram-delta data-point entry)
+                    {:delta (- (:value data-point) (:value entry))})]
+        (assoc delta :previous-source-timestamp (:source-timestamp entry))))))
 
 (defn- -data-point->state-entry
   "Convert a data point to a state entry for storage.
-   Sums store :value, histograms store :hist.counts, :hist.count, :hist.sum."
+   Sums store :value, histograms store :hist.counts, :hist.count, :hist.sum.
+   Both store :source-timestamp (source end time, may be nil) and :last-seen."
   [data-point now]
-  (if (-histogram-data-point? data-point)
-    {:hist.counts (:hist.counts data-point)
-     :hist.count (:hist.count data-point)
-     :hist.sum (:hist.sum data-point)
-     :last-seen now}
-    {:value (:value data-point)
-     :last-seen now}))
+  (let [source-timestamp (source-end-timestamp data-point)]
+    (if (-histogram-data-point? data-point)
+      {:hist.counts (:hist.counts data-point)
+       :hist.count (:hist.count data-point)
+       :hist.sum (:hist.sum data-point)
+       :source-timestamp source-timestamp
+       :last-seen now}
+      {:value (:value data-point)
+       :source-timestamp source-timestamp
+       :last-seen now})))
 
 (defn commit-batch!
   "Update normalizer state with values from a persisted batch.
@@ -123,7 +159,8 @@
    Should be called AFTER persist-batch! succeeds to ensure we only
    track values that were durably written.
    
-   For each series in the batch, stores the last value seen.
+   For each series in the batch, stores the last value seen plus the source
+   data point end timestamp (separate from processing-time :last-seen).
    Works for both sum metrics (:value) and histograms (:hist.* fields)."
   [normalizer data-points]
   (let [state-atom (:state normalizer)
@@ -201,7 +238,7 @@
   ;; Second observation with new value
   (def dp2 (assoc dp :value 150))
   (compute-delta normalizer dp2)
-  ;; => {:delta 50}
+  ;; => {:delta 50 :previous-source-timestamp <instant-or-nil>}
 
   ;; Cleanup
   (ig/halt-key! :ingest/metric-normalizer normalizer)

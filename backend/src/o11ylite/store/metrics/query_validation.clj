@@ -76,6 +76,11 @@
           (mapcat #(-collect-filter-fields (:filter %)) metrics)
           group_by))
 
+(def ^:private internal-metric-fields
+  "Metrics table columns that are storage-internal and not part of the public
+   query protocol."
+  #{"start_timestamp"})
+
 (defn- -validate-fields-exist
   "Reject queries that reference attribute fields not present in the
    metrics table. Returns nil if all referenced fields exist, or
@@ -85,7 +90,8 @@
     (when (seq referenced)
       (let [known (schema/fetch-metrics-field-names duckdb)]
         (when-let [unknown (->> referenced
-                                (remove #(contains? known (keyword %)))
+                                (remove #(and (contains? known (keyword %))
+                                              (not (contains? internal-metric-fields %))))
                                 first)]
           {:error (format "Field '%s' does not exist" unknown)})))))
 
