@@ -33,7 +33,17 @@ export default function Services() {
           </p>
         </div>
 
-        {error instanceof Error ? (
+        {error instanceof Error && data ? (
+          <div
+            role="alert"
+            className="rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-sm text-destructive"
+          >
+            Couldn’t refresh services: {error.message}. Showing the last
+            successful result.
+          </div>
+        ) : null}
+
+        {error instanceof Error && !data ? (
           <ResultsError message={error.message} />
         ) : isLoading || !data ? (
           <div className="space-y-2" aria-label="Loading services">

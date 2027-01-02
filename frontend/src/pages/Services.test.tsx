@@ -1,5 +1,6 @@
 import {
   cleanup,
+  fireEvent,
   render,
   screen,
   waitFor,
@@ -913,14 +914,16 @@ describe("Services page", () => {
     )
   })
 
-  it("auto-refreshes default relative To=now ranges at the adaptive interval", async () => {
+  it("defaults to live refresh and bypasses HTTP cache when opened without query parameters", async () => {
     vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] })
     vi.setSystemTime(NOW_MS)
-    inertiaState.url = "https://localhost/services?from=now-15m&to=now"
+    inertiaState.url = "https://localhost/services"
     const requests: URL[] = []
+    const requestCaches: string[] = []
     server.use(
       http.get("/api/services/summary", ({ request }) => {
         requests.push(new URL(request.url))
+        requestCaches.push(request.cache)
         return HttpResponse.json(mockSummaryResponse)
       }),
     )
@@ -953,6 +956,7 @@ describe("Services page", () => {
       Number(requests[1].searchParams.get("end")) -
         Number(requests[0].searchParams.get("end")),
     ).toBe(5_000)
+    expect(requestCaches).toEqual(["no-store", "no-store"])
   })
 
   it("does not poll fixed ranges even when live=true is in the URL", async () => {
@@ -1024,6 +1028,46 @@ describe("Services page", () => {
     expect(edgeUrl.searchParams.get("live")).toBe("false")
     expect(edgeUrl.searchParams.get("from")).toBe("now-5m")
     expect(edgeUrl.searchParams.get("to")).toBe("now")
+  })
+
+  it("keeps results visible when a live refresh fails and recovers", async () => {
+    vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] })
+    vi.setSystemTime(NOW_MS)
+    inertiaState.url = "https://localhost/services"
+    let calls = 0
+    server.use(
+      http.get("/api/services/summary", () => {
+        calls += 1
+        if (calls === 2) return new HttpResponse(null, { status: 500 })
+        return HttpResponse.json(mockSummaryResponse)
+      }),
+    )
+    const { queryClient } = renderServices()
+
+    await flushUntil(() => calls === 1)
+    await settleQuery(queryClient)
+    expect(screen.getByRole("link", { name: "edge" })).toBeInTheDocument()
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument()
+
+    fireEvent.change(screen.getByRole("textbox", { name: "Search services" }), {
+      target: { value: "mixed" },
+    })
+    expect(screen.getByText("2 of 8 activity rows")).toBeInTheDocument()
+
+    advanceTimers(5_000)
+    await flushUntil(() => calls === 2)
+    await settleQuery(queryClient)
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "Couldn’t refresh services: Failed to fetch services summary. Showing the last successful result.",
+    )
+    expect(screen.getAllByRole("link", { name: "mixed" })).toHaveLength(2)
+    expect(screen.getByText("2 of 8 activity rows")).toBeInTheDocument()
+
+    advanceTimers(5_000)
+    await flushUntil(() => calls === 3)
+    await settleQuery(queryClient)
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument()
+    expect(screen.getAllByRole("link", { name: "mixed" })).toHaveLength(2)
   })
 
   it("shows loading, empty, and error states", async () => {
