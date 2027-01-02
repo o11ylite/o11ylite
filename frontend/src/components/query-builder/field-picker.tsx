@@ -9,6 +9,7 @@ import {
 } from "@/components/ui/combobox"
 import { Button } from "@/components/ui/button"
 import { FieldTypeBadge } from "@/components/field-type-badge"
+import { cn } from "@/lib/utils"
 import { type Field } from "@/types"
 
 export function FieldPicker({
@@ -16,11 +17,13 @@ export function FieldPicker({
   value,
   onSelect,
   placeholder = "Select field...",
+  triggerClassName,
 }: {
   fields: Field[]
   value: string
   onSelect: (fieldName: string) => void
   placeholder?: string
+  triggerClassName?: string
 }) {
   const selectedField = fields.find((f) => f.name === value) ?? null
 
@@ -36,14 +39,17 @@ export function FieldPicker({
           <Button
             variant="outline"
             size="sm"
-            className="min-w-[100px] justify-between font-normal"
+            className={cn(
+              "min-w-[100px] max-w-full shrink justify-between font-normal",
+              triggerClassName
+            )}
           />
         }
       >
         {selectedField ? (
-          <span className="flex items-center gap-1.5">
+          <span className="flex min-w-0 items-center gap-1.5">
             <FieldTypeBadge type={selectedField.type} />
-            {selectedField.name}
+            <span className="truncate">{selectedField.name}</span>
           </span>
         ) : (
           <span className="text-muted-foreground">{placeholder}</span>
